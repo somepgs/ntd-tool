@@ -22,12 +22,15 @@ export function renderBar() {
   let text;
   if (job.running) {
     text = job.doc_n ? `${job.kind}: ${job.doc_i} из ${job.doc_n}` : `${job.kind}…`;
+  } else if (s.index_exists && s.index_error) {
+    text = "Индекс не открылся — подробности на странице «Индекс»";
   } else if (s.index_exists) {
     text = `В индексе ${s.docs} ${plural(s.docs, "документ", "документа", "документов")}`;
   } else {
     text = "Индекс ещё не создан";
   }
   barStatus.textContent = text;
+  barStatus.title = job.note || "";
   jobline.classList.toggle("on", !!job.running);
   if (job.running) startJobPoll();
 }

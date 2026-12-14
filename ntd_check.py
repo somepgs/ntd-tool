@@ -20,8 +20,8 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from ntd_common import (TOOL_DIR, fts5_available, find_tessdata, latest_indexed, load_settings, ocr_plan,
-                        setup_console)
+from ntd_common import (TOOL_DIR, NtdError, connect_db, fts5_available, find_tessdata, latest_indexed,
+                        load_settings, ocr_plan, setup_console)
 
 OK, BAD, WARN = "  [ OK ]", "  [НЕТ ]", "  [ !! ]"
 TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_{variant}/main/{lang}.traineddata"
@@ -176,15 +176,19 @@ def main(argv=None) -> int:
     print("\n6. Индекс и реестр")
     if st.index_db.exists():
         import sqlite3
-        con = sqlite3.connect(st.index_db)
         try:
-            nd = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
-            nc = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            last = latest_indexed(con)
+            con = connect_db(st)
+            try:
+                nd = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+                nc = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+                last = latest_indexed(con)
+            finally:
+                con.close()
             print(f"{OK} индекс: документов {nd}, фрагментов {nc}; последнее обновление: {last or '—'}")
+        except NtdError as e:
+            print(f"{WARN} {e}")
         except sqlite3.Error as e:
-            print(f"{WARN} индекс повреждён или старый ({e}) → python ntd_index.py --force")
-        con.close()
+            print(f"{WARN} индекс повреждён ({e}) → python ntd_index.py --force")
     else:
         print(f"{WARN} индекса ещё нет → запустите индексацию: python ntd_index.py")
     print(f"{OK if st.registry.exists() else WARN} реестр статусов: "

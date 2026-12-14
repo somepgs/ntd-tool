@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import traceback
@@ -37,8 +38,8 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, now_human,
-                        ocr_plan, safe_filename, setup_console, stem_text)
+from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
+                        now_human, ocr_plan, safe_filename, setup_console, stem_text)
 from ntd_registry import path_key, update_fingerprints, update_registry
 
 try:
@@ -702,6 +703,94 @@ def tables_xlsx_path(st, root: Path, path: Path) -> Path:
     return st.tables_dir / (safe_filename(name, 120) + ".xlsx")
 
 
+# ---------------------------------------------------------------------------
+# Надёжность (спецификация 08): сбойный файл, пересоздание в новый файл
+# ---------------------------------------------------------------------------
+IN_PROGRESS = "in_progress"      # отметка «начат файл» в таблице meta
+CRASH_NOTE = ("Индексация прервалась на этом файле (возможно, он повреждён или слишком велик). Файл пропущен. "
+              "Повторить: «Пересоздать индекс» или python ntd_index.py --only \"{name}\" --force")
+
+
+def mark_started(con, path: Path, size: int, mtime: int) -> None:
+    """Перед разбором файла: отметка «начат файл» — сразу на диск. Если процесс упадёт, она останется."""
+    con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (IN_PROGRESS, json.dumps([str(path), size, mtime], ensure_ascii=False)))
+    con.commit()
+
+
+def clear_mark(con) -> None:
+    """Файл разобран (или ошибка разбора записана, или остановил человек): отметка не нужна. Без commit —
+    вместе с записью документа или ошибки."""
+    con.execute("DELETE FROM meta WHERE key=?", (IN_PROGRESS,))
+
+
+def take_crash_mark(con) -> str:
+    """Отметка от прошлого запуска значит: процесс упал на этом файле. Файл — в failed (пока не изменится,
+    его не трогаем). → путь файла или ''."""
+    row = con.execute("SELECT value FROM meta WHERE key=?", (IN_PROGRESS,)).fetchone()
+    if not row:
+        return ""
+    clear_mark(con)
+    try:
+        path, size, mtime = json.loads(row[0])
+    except (ValueError, TypeError):
+        con.commit()
+        return ""
+    con.execute("INSERT OR REPLACE INTO failed(path, size, mtime, error, at) VALUES(?,?,?,?,?)",
+                (path, size, mtime, CRASH_NOTE.format(name=Path(path).name), now_human()))
+    con.commit()
+    return path
+
+
+def remove_index_file(db: Path) -> None:
+    for f in (db, Path(str(db) + "-wal"), Path(str(db) + "-shm")):
+        f.unlink(missing_ok=True)
+
+
+def open_new_index(st):
+    """«Пересоздать индекс»: новый индекс — в отдельном файле рядом с прежним. Прерванное пересоздание
+    продолжается в том же файле; файл другой версии или испорченный — начинается заново."""
+    db = new_index_path(st)
+    try:
+        return connect_db(st, create=True, db=db)
+    except (NtdError, sqlite3.DatabaseError):
+        remove_index_file(db)
+        return connect_db(st, create=True, db=db)
+
+
+def _single_file(db: Path) -> None:
+    """Перевести индекс из режима WAL в обычный: всё — в одном файле, без «-wal» (иначе после замены файла
+    SQLite мог бы применить к новому индексу журнал прежнего)."""
+    con = sqlite3.connect(db, timeout=2)
+    try:
+        con.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        con.close()
+    wal = Path(str(db) + "-wal")
+    if wal.exists() and wal.stat().st_size:
+        raise sqlite3.OperationalError(f"{wal.name} ещё занят")
+
+
+def replace_index(st, new: Path, tries: int = 20, pause: float = 0.5) -> None:
+    """Новый индекс готов: заменить им прежний одной операцией (os.replace); прежний при этом удаляется.
+    В Windows прежний файл может быть на долю секунды открыт окном программы — несколько попыток с паузой."""
+    last = None
+    for _ in range(tries):
+        try:
+            _single_file(new)
+            if st.index_db.exists():
+                _single_file(st.index_db)
+            os.replace(new, st.index_db)
+            return
+        except (OSError, sqlite3.Error) as e:
+            last = e
+            time.sleep(pause)
+    raise NtdError(f"Новый индекс готов, но заменить им прежний не удалось ({last}): файл индекса занят другой "
+                   "программой (второе окно программы, поиск в терминале, антивирус, синхронизация OneDrive). "
+                   "Подождите минуту и запустите «Пересоздать индекс» ещё раз — оно закончится сразу, без "
+                   "перечитывания файлов. Прежний индекс цел.")
+
+
 def main(argv=None) -> int:
     setup_console()
     ap = argparse.ArgumentParser(description="Индексация библиотеки НТД (PDF, DOCX, TXT).")
@@ -736,10 +825,20 @@ def main(argv=None) -> int:
                           ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled and not args.no_tables,
                           ocr_all=args.ocr_all)
 
-    # --force без --only пересоздаёт индекс целиком; с --only — переиндексирует только выбранные файлы
+    # --force без --only пересоздаёт индекс целиком — в новом файле, поиск до конца идёт по прежнему
+    # (спецификация 08); --force с --only — переиндексирует только выбранные файлы
     rebuild = args.force and not args.only
+    force = args.force and not rebuild
     files = collect_files(st, args.only)
-    con = connect_db(st, create=True, rebuild=rebuild)
+    con = open_new_index(st) if rebuild else connect_db(st, create=True)
+    if rebuild:
+        n_ready = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+        print("Пересоздание индекса продолжается с места остановки: уже прочитано документов: " + str(n_ready)
+              if n_ready else "Пересоздание индекса: новый индекс строится в отдельном файле.")
+        print("Поиск работает по прежнему индексу до окончания.")
+    crashed = take_crash_mark(con)
+    if crashed:
+        print(f"  ! {crashed}: {CRASH_NOTE.format(name=Path(crashed).name)}")
     # Отпечатки файлов (SHA-256) — ключ строки реестра (ADR 0011): только у новых и изменённых файлов
     fp_done, fp_errors = update_fingerprints(con, files, prune=not args.only)
     known = {path_key(r["path"]): r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
@@ -753,9 +852,9 @@ def main(argv=None) -> int:
         key = path_key(p)
         k, f = known.get(key), failed.get(key)
         rel = str(p.relative_to(root))
-        if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (args.force or args.only):
+        if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (force or args.only):
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
-        elif (args.force or args.ocr_all or k is None or k["size"] != s.st_size
+        elif (force or args.ocr_all or k is None or k["size"] != s.st_size
               or k["mtime"] != int(s.st_mtime)):
             todo.append((root, p, s.st_size, int(s.st_mtime)))
         if k is not None and (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
@@ -798,11 +897,13 @@ def main(argv=None) -> int:
             if n >= 30 and (pno % 10 == 0 or pno == n):
                 print(f"\r    страница {pno}/{n}", end="", flush=True)
         try:
+            mark_started(con, path, size, mtime)
             res = extract_document(path, opts, progress)
             write_doc(con, root, path, res, size, mtime)
             old_failed = failed.get(path_key(path))
             for fp in {str(path), old_failed["path"] if old_failed else str(path)}:
                 con.execute("DELETE FROM failed WHERE path=?", (fp,))
+            clear_mark(con)
             con.commit()
             xlsx = tables_xlsx_path(st, root, path)
             if res["tables"]:
@@ -830,6 +931,8 @@ def main(argv=None) -> int:
             log += [f"    ! {w}" for w in res["warnings"]]
         except KeyboardInterrupt:
             con.rollback()
+            clear_mark(con)                                # остановил человек — файл не сбойный
+            con.commit()
             print("\nОстановлено. Уже обработанные документы сохранены — при следующем запуске "
                   "индексация продолжится с места остановки.")
             stopped = True
@@ -844,6 +947,7 @@ def main(argv=None) -> int:
                 log.append(f"{path}\n    ОШИБКА:\n{traceback.format_exc()}")
             con.execute("INSERT OR REPLACE INTO failed(path, size, mtime, error, at) VALUES(?,?,?,?,?)",
                         (str(path), size, mtime, str(e), now_human()))
+            clear_mark(con)
             con.commit()
 
     if done:
@@ -853,6 +957,12 @@ def main(argv=None) -> int:
                                          "FROM docs d LEFT JOIN fingerprints f ON f.path = d.path")]
     total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
     con.close()
+    if rebuild and stopped:
+        print("Пересоздание остановлено. Поиск работает по прежнему индексу; «Пересоздать индекс» продолжит "
+              "с места остановки.")
+    elif rebuild:
+        replace_index(st, new_index_path(st))             # прежний индекс заменён новым и удалён
+        print("Новый индекс готов и заменил прежний.")
     # Индекс неполный (остановили) — реестр не трогаем, иначе непрочитанные документы стали бы «файл не найден»
     reg_msg = ("реестр не обновлён: индексация остановлена — он обновится при следующем запуске" if stopped
                else update_registry(st, docs))
