@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+"""
+Разделы библиотеки (спецификация 01): папка первого уровня внутри папки библиотеки — раздел.
+
+Документы прямо в папке библиотеки — раздел с именем самой этой папки. Разделы определяются по пути
+документа в индексе, схема индекса не меняется. В тестовой библиотеке три раздела:
+«library» (5 документов в самой папке), «Пожарная безопасность» и «Ошибки» (по одному).
+"""
+import shutil
+import sqlite3
+
+import pytest
+from conftest import MAIN_PDF, run_tool
+from test_web import jcall, start_server, stop_server
+
+from ntd_common import SCHEMA_SQL, list_sections, load_settings, match_sections, section_doc_ids, section_folder
+
+FIRE = "Пожарная безопасность"
+
+
+# --- определение разделов (без индекса) ------------------------------------
+def fake_index(rows):
+    """Индекс в памяти: rows — (папка библиотеки, путь внутри неё, число фрагментов)."""
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript(SCHEMA_SQL)
+    for i, (root, rel, n) in enumerate(rows, 1):
+        con.execute("INSERT INTO docs(id, path, root, relpath, name, chunks) VALUES(?,?,?,?,?,?)",
+                    (i, f"{root}/{rel}", root, rel, rel.rsplit("/", 1)[-1], n))
+    return con
+
+
+def by_name(sections):
+    return {s["name"]: s for s in sections}
+
+
+def test_section_is_first_folder_of_the_path():
+    assert section_folder("oil/СП.pdf") == "oil"
+    assert section_folder("oil/резервуары/СП.pdf") == "oil"        # глубже первого уровня — тот же раздел
+    assert section_folder("oil\\СП.pdf") == "oil"                   # путь, записанный в Windows
+    assert section_folder("СП.pdf") == ""                           # прямо в папке библиотеки
+
+
+def test_sections_with_document_and_fragment_counts():
+    con = fake_index([("/data/norm", "general/a.pdf", 10), ("/data/norm", "general/b.pdf", 5),
+                      ("/data/norm", "oil/c.pdf", 7), ("/data/norm", "oil/резервуары/d.pdf", 1),
+                      ("/data/norm", "в корне.pdf", 3)])
+    secs = list_sections(con)
+    assert [s["name"] for s in secs] == ["general", "norm", "oil"]
+    s = by_name(secs)
+    assert (s["general"]["docs"], s["general"]["chunks"]) == (2, 15)
+    assert (s["oil"]["docs"], s["oil"]["chunks"]) == (2, 8)
+    assert (s["norm"]["docs"], s["norm"]["chunks"]) == (1, 3)      # документ прямо в папке библиотеки
+    assert s["oil"]["key"] == "/data/norm::oil" and s["norm"]["key"] == "/data/norm::"
+
+
+def test_same_section_name_in_two_library_folders_shows_folder_name():
+    con = fake_index([("/data/norm", "general/a.pdf", 1), ("/data/norm", "oil/b.pdf", 1),
+                      ("/data/other", "general/c.pdf", 1), ("/data/other", "d.pdf", 1)])
+    secs = list_sections(con, ["/data/norm", "/data/other"])
+    assert [s["name"] for s in secs] == ["norm/general", "oil", "other", "other/general"]
+
+
+def test_library_folders_with_the_same_name_show_full_path():
+    con = fake_index([("/a/НТД", "general/a.pdf", 1), ("/b/НТД", "general/b.pdf", 1)])
+    names = sorted(s["name"] for s in list_sections(con))
+    assert names == ["/a/НТД/general", "/b/НТД/general"]
+
+
+def test_sections_follow_the_order_of_library_folders():
+    con = fake_index([("/z/second", "b/1.pdf", 1), ("/a/first", "x/2.pdf", 1)])
+    assert [s["name"] for s in list_sections(con, ["/z/second", "/a/first"])] == ["b", "x"]
+    assert [s["name"] for s in list_sections(con, ["/a/first", "/z/second"])] == ["x", "b"]
+
+
+def test_sections_are_chosen_by_key_or_name():
+    con = fake_index([("/data/norm", "general/a.pdf", 1), ("/data/norm", "Объёмы/b.pdf", 1),
+                      ("/data/other", "general/c.pdf", 1), ("/data/norm", "d.pdf", 1)])
+    secs = list_sections(con)
+    found, unknown = match_sections(secs, ["/data/norm::Объёмы"])
+    assert [s["name"] for s in found] == ["Объёмы"] and not unknown
+    found, _ = match_sections(secs, ["объемы"])                     # без учёта регистра, ё = е
+    assert [s["name"] for s in found] == ["Объёмы"]
+    found, _ = match_sections(secs, ["NORM/GENERAL"])
+    assert [s["name"] for s in found] == ["norm/general"]
+    found, _ = match_sections(secs, ["general"])                    # одно имя в двух папках — оба раздела
+    assert sorted(s["name"] for s in found) == ["norm/general", "other/general"]
+    found, unknown = match_sections(secs, ["norm", "нет такого"])
+    assert [s["name"] for s in found] == ["norm"] and unknown == ["нет такого"]
+
+
+def test_document_ids_of_sections():
+    con = fake_index([("/data/norm", "general/a.pdf", 1), ("/data/norm", "oil/b.pdf", 1),
+                      ("/data/norm", "oil/c.pdf", 1)])
+    assert section_doc_ids(con, []) == (None, [])                   # ничего не выбрано — вся библиотека
+    assert section_doc_ids(con, ["oil"]) == ([2, 3], [])
+    assert section_doc_ids(con, ["oil", "general"]) == ([1, 2, 3], [])
+    assert section_doc_ids(con, ["tmc"]) == ([], ["tmc"])
+
+
+# --- окно программы: API ----------------------------------------------------
+@pytest.fixture(scope="module")
+def app(ws):
+    a = start_server(ws["cfg"])
+    yield a
+    stop_server(a)
+
+
+@pytest.fixture(scope="module")
+def secs(app):
+    return {s["name"]: s for s in jcall(app, "GET", "/api/state")[1]["sections"]}
+
+
+def search(app, **body):
+    code, r = jcall(app, "POST", "/api/search", body)
+    assert code == 200
+    return r
+
+
+def test_state_lists_sections_of_the_test_library(app, secs):
+    assert {n: s["docs"] for n, s in secs.items()} == {"library": 5, FIRE: 1, "Ошибки": 1}
+    _, state = jcall(app, "GET", "/api/state")
+    assert sum(s["chunks"] for s in secs.values()) == state["chunks"]
+    assert [s["name"] for s in state["sections"]] == ["library", "Ошибки", FIRE]
+    assert all(set(s) >= {"key", "name", "docs", "chunks", "path"} for s in secs.values())
+
+
+def test_documents_carry_their_section(app, secs):
+    _, d = jcall(app, "GET", "/api/docs")
+    by_rel = {x["relpath"]: x["section"] for x in d["docs"]}
+    assert by_rel[MAIN_PDF] == secs[FIRE]["key"]
+    assert by_rel["ТЕСТ docx-версия.docx"] == secs["library"]["key"]
+
+
+def test_search_only_in_selected_sections(app, secs):
+    every = search(app, q="резервуаров")["hits"]
+    assert {h["section"]["name"] for h in every} >= {"library", FIRE}
+    fire = search(app, q="резервуаров", sections=[secs[FIRE]["key"]])["hits"]
+    assert fire and all(h["relpath"].startswith(FIRE + "/") for h in fire)
+    assert all(h["section"] == {"key": secs[FIRE]["key"], "name": FIRE} for h in fire)
+    top = search(app, q="резервуаров", sections=[secs["library"]["key"]])["hits"]
+    assert top and all("/" not in h["relpath"] for h in top)
+    both = search(app, q="резервуаров", sections=[secs["library"]["key"], secs[FIRE]["key"]])["hits"]
+    assert len(both) == len(every)
+    assert len(search(app, q="резервуаров", sections=[])["hits"]) == len(every)      # «Все»
+
+
+def test_sections_apply_to_pattern_and_clause_search(app, secs):
+    r = search(app, q=r"не менее \d+ м", mode="re", sections=[secs[FIRE]["key"]])
+    assert r["hits"] and {h["relpath"] for h in r["hits"]} == {MAIN_PDF}
+    r = search(app, clause="4.2.3", sections=[secs["library"]["key"]])
+    assert r["hits"] and all(h["section"]["name"] == "library" for h in r["hits"])
+
+
+def test_sections_and_document_filter_combine(app, secs):
+    _, d = jcall(app, "GET", "/api/docs")
+    main = next(x["id"] for x in d["docs"] if x["relpath"] == MAIN_PDF)
+    r = search(app, q="резервуаров", doc_ids=[main], sections=[secs[FIRE]["key"]])
+    assert r["hits"] and {h["doc_id"] for h in r["hits"]} == {main}
+    r = search(app, q="резервуаров", doc_ids=[main], sections=[secs["library"]["key"]])
+    assert r["hits"] == [] and not r.get("errors")
+
+
+def test_sections_by_name_and_unknown_section(app):
+    r = search(app, q="резервуаров", sections=[FIRE])               # название тоже подходит
+    assert r["hits"] and all(h["section"]["name"] == FIRE for h in r["hits"])
+    r = search(app, q="резервуаров", sections=["нет такого раздела"])
+    assert r["hits"] == [] and "раздел" in " ".join(r["errors"]).lower()
+
+
+# --- терминал -----------------------------------------------------------------
+def test_terminal_search_in_sections(ws):
+    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--section", FIRE, "--no-html", "резервуаров")
+    assert rc == 0, out
+    assert MAIN_PDF in out and "docx-версия" not in out
+    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--section", f"library,{FIRE}", "--no-html",
+                       "резервуаров")
+    assert rc == 0 and MAIN_PDF in out and "docx-версия" in out
+    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--section", "tmc", "--no-html", "резервуаров")
+    assert rc == 1 and "tmc" in out and FIRE in out                 # подсказка: какие разделы есть
+
+
+def test_terminal_list_of_documents_in_a_section(ws):
+    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--list", "--section", "Ошибки")
+    assert rc == 0, out
+    assert "ТЕСТ пустой" in out and "docx-версия" not in out
+
+
+# --- настройки: список папок -------------------------------------------------
+@pytest.fixture
+def settings_app(ws, tmp_path):
+    cfg = tmp_path / "config.ini"
+    shutil.copy(ws["cfg"], cfg)
+    a = start_server(cfg)
+    yield a, cfg, ws["library"]
+    stop_server(a)
+
+
+def library_line(cfg):
+    return next(x for x in cfg.read_text(encoding="utf-8").splitlines() if x.startswith("library ="))
+
+
+def test_add_and_remove_library_folder(settings_app, tmp_path):
+    app, cfg, lib = settings_app
+    before = cfg.read_text(encoding="utf-8").splitlines()
+    extra = tmp_path / "НПА"
+    extra.mkdir()
+    code, r = jcall(app, "POST", "/api/settings", {"add": str(extra)})
+    assert code == 200, r
+    assert library_line(cfg) == f"library = {lib} | {extra}"
+    after = cfg.read_text(encoding="utf-8").splitlines()
+    assert len(after) == len(before) and [a for a, b in zip(before, after) if a != b] == [f"library = {lib}"]
+    assert jcall(app, "GET", "/api/state")[1]["library"] == [str(lib), str(extra)]
+    code, r = jcall(app, "POST", "/api/settings", {"remove": str(lib)})
+    assert code == 200, r
+    assert library_line(cfg) == f"library = {extra}"
+    assert jcall(app, "GET", "/api/state")[1]["library"] == [str(extra)]
+
+
+def test_add_folder_errors_are_explained(settings_app, tmp_path):
+    app, cfg, lib = settings_app
+    before = cfg.read_text(encoding="utf-8")
+    for body, words in [({"add": str(tmp_path / "нет такой")}, "не найдена"),
+                        ({"add": str(lib)}, "уже есть"),
+                        ({"add": str(lib / FIRE)}, "входит"),
+                        ({"add": ""}, "укажите"),
+                        ({"remove": str(lib)}, "единственн"),
+                        ({"remove": str(tmp_path)}, "нет в списке")]:
+        code, r = jcall(app, "POST", "/api/settings", body)
+        assert code == 409 and words in r["error"].lower(), (body, r)
+    assert cfg.read_text(encoding="utf-8") == before                  # при ошибке config.ini не меняется
+
+
+def test_adding_a_parent_folder_replaces_its_subfolder(settings_app, tmp_path):
+    app, cfg, lib = settings_app
+    code, r = jcall(app, "POST", "/api/settings", {"add": str(lib.parent)})
+    assert code == 200, r
+    assert library_line(cfg) == f"library = {lib.parent}"
+    assert str(lib) in r["note"]

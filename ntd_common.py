@@ -11,6 +11,7 @@ ntd_common.py — общие функции набора «Поиск по НТ�
   • русская морфология: слова приводятся к основе (стемминг Snowball),
     поэтому «склада», «складов», «складом» находятся по слову «склад»;
   • разбор поисковых запросов и подсветка совпадений;
+  • разделы библиотеки (папки первого уровня) и выбор, где искать;
   • поиск обозначений документов (СП РК, СН РК, ГОСТ, приказы и т. п.);
   • реестр статусов документов (реестр_НТД.xlsx).
 """
@@ -70,6 +71,7 @@ class Settings:
     open_report: bool
     web_port: int = 8765
     web_app_window: bool = True
+    library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
 
 
 def resolve_path(p: str) -> Path:
@@ -121,7 +123,9 @@ def load_settings(config_path=None) -> Settings:
         except ValueError:
             return default
 
-    library = [resolve_path(x) for x in g("paths", "library").split("|") if x.strip()]
+    library_raw = [x.strip().strip('"').strip("'") for x in g("paths", "library").split("|")]
+    library_raw = [x for x in library_raw if x]
+    library = [resolve_path(x) for x in library_raw]
     exts = tuple(
         "." + e.strip().lower().lstrip(".")
         for e in g("index", "extensions", "pdf, docx, txt").split(",")
@@ -146,6 +150,7 @@ def load_settings(config_path=None) -> Settings:
         open_report=gb("search", "open_report", True),
         web_port=max(1024, min(65000, gi("web", "port", 8765))),
         web_app_window=gb("web", "app_window", True),
+        library_raw=library_raw,
     )
 
 
@@ -340,6 +345,106 @@ def spans_list(spans_json: str):
     except ValueError:
         return []
     return sorted(((int(k), tuple(v)) for k, v in d.items()), key=lambda x: x[0])
+
+
+# ---------------------------------------------------------------------------
+# Разделы библиотеки
+# ---------------------------------------------------------------------------
+# Раздел — папка первого уровня внутри папки библиотеки (general, oil…). Документы, лежащие прямо
+# в папке библиотеки, — раздел с именем самой этой папки. Раздел определяется по пути документа
+# в индексе (docs.root + первая папка docs.relpath), поэтому схема индекса не меняется.
+# Ключ раздела — «<папка библиотеки>::<папка раздела>»: одинаковые имена в разных папках не путаются.
+_PATH_SEP_RE = re.compile(r"[\\/]")
+
+
+def section_folder(relpath: str) -> str:
+    """Первая папка пути внутри библиотеки; "" — документ лежит прямо в папке библиотеки."""
+    parts = _PATH_SEP_RE.split(relpath or "", maxsplit=1)
+    return parts[0] if len(parts) > 1 else ""
+
+
+def _folder_name(path: str) -> str:
+    """Имя последней папки пути: «C:\\ai\\norm» → «norm»; у корня диска — сам путь."""
+    return _PATH_SEP_RE.split(path.rstrip("\\/"))[-1] or path
+
+
+def _fold(s: str) -> str:
+    return (s or "").strip().casefold().replace("ё", "е")
+
+
+def list_sections(con, library=None) -> list:
+    """
+    Разделы по документам индекса — по порядку папок библиотеки (library), внутри — по алфавиту.
+    Элемент: key, name (название для показа), path (папка раздела), root, folder, docs, chunks, ids.
+    Если у разделов из разных папок одинаковое имя, название — «папка/раздел»; если и так
+    совпадает — полный путь к папке раздела.
+    """
+    groups = {}
+    for r in con.execute("SELECT id, root, relpath, chunks FROM docs ORDER BY id"):
+        root, folder = r["root"] or "", section_folder(r["relpath"])
+        key = f"{root}::{folder}"
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"key": key, "root": root, "folder": folder, "docs": 0, "chunks": 0, "ids": [],
+                               "name": folder or _folder_name(root),
+                               "path": os.path.join(root, folder) if folder else root}
+        g["docs"] += 1
+        g["chunks"] += r["chunks"] or 0
+        g["ids"].append(r["id"])
+    secs = list(groups.values())
+    for level in (1, 2):
+        seen = {}
+        for s in secs:
+            seen.setdefault(_fold(s["name"]), []).append(s)
+        for same in seen.values():
+            if len(same) < 2:
+                continue
+            for s in same:
+                if level == 2:
+                    s["name"] = s["path"]
+                elif s["folder"]:
+                    s["name"] = f"{_folder_name(s['root'])}/{s['folder']}"
+    order = {str(p): i for i, p in enumerate(library or [])}
+    secs.sort(key=lambda s: (order.get(s["root"], len(order)), _fold(s["root"]), _fold(s["name"])))
+    return secs
+
+
+def match_sections(sections: list, wanted) -> tuple:
+    """
+    Выбрать разделы по ключам или названиям (без учёта регистра, ё = е). Имя папки подходит ко всем
+    разделам с таким именем: «general» — это и «norm/general», и «other/general».
+    Возвращает (выбранные разделы по порядку списка, названия, которых нет).
+    """
+    chosen, unknown = set(), []
+    for w in wanted or []:
+        w = str(w).strip()
+        if not w:
+            continue
+        f = _fold(w)
+        hit = ([s["key"] for s in sections if s["key"] == w]
+               or [s["key"] for s in sections if _fold(s["name"]) == f]
+               or [s["key"] for s in sections if _fold(s["folder"] or _folder_name(s["root"])) == f])
+        if hit:
+            chosen.update(hit)
+        else:
+            unknown.append(w)
+    return [s for s in sections if s["key"] in chosen], unknown
+
+
+def section_doc_ids(con, wanted, sections=None) -> tuple:
+    """
+    Разделы (ключи или названия) → (id документов, названия, которых нет).
+    Ничего не выбрано — (None, []): искать во всей библиотеке.
+    """
+    if not [w for w in (wanted or []) if str(w).strip()]:
+        return None, []
+    found, unknown = match_sections(sections if sections is not None else list_sections(con), wanted)
+    return sorted(i for s in found for i in s["ids"]), unknown
+
+
+def section_names(sections: list) -> str:
+    """«general (214), oil (37)» — для подсказок в терминале."""
+    return ", ".join(f"{s['name']} ({s['docs']})" for s in sections) or "нет (индекс пуст)"
 
 
 # ---------------------------------------------------------------------------
