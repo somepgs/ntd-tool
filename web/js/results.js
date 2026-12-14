@@ -1,7 +1,8 @@
 /* Поиск по НТД — окно программы.
    Вкладка «Поиск»: список найденного, просмотр фрагмента и действия с ним. */
 import { $, $$, api, busy, copyText, esc, plural, S, toast, withToken } from "./core.js";
-import { doSearch, EXAMPLES, recent, setSeg, updateHash } from "./search.js";
+import { doSearch, updateHash } from "./search.js";
+import { EXAMPLES, recent, setSeg } from "./search-form.js";
 import { allSections, searchedSectionNames } from "./sections.js";
 
 function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }

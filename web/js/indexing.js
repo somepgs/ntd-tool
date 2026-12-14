@@ -2,7 +2,8 @@
    Вкладка «Индекс»: обновление индекса и его журнал, проверка качества поиска по эталону. */
 import { $, api, busy, esc, plural, S, toast, view, withToken } from "./core.js";
 import { renderDocs } from "./docs.js";
-import { drawWhere, fillDocSelect, repeatSearch } from "./search.js";
+import { repeatSearch } from "./search.js";
+import { drawWhere, fillDocSelect } from "./search-form.js";
 import { sectionsChanged } from "./sections.js";
 import { loadState, parseHash, renderBar } from "./state.js";
 
