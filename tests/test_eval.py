@@ -271,6 +271,8 @@ def test_synthetic_list_gives_known_recall_precision_and_documents(est, db, tmp_
     text = "\n".join(summary_lines(res))
     assert "Перечень №П1" in text and "полнота 0,500 (3 из 6" in text and "прямое 3 из 3" in text
     assert "документы 2 из 3" in text and f"точность {3 / (4 + scan):.3f}".replace(".", ",") in text
+    # «склад нефтепродуктов» — фраза словаря: все три места «прямое» стоят рядом, уровень 1 (спецификация 11, 11.5)
+    assert m["top"] == (3, 3) and "прямое на уровнях 1–2: 3 из 3" in text
     # мягкое совпадение (спецификация 11, 11.4) находит и пункты только со «складом» — связанные места
     (soft,) = evaluate(est, p, con=db, write=False)["lists"]
     assert soft["m"]["found"] == 6 and soft["m"]["docs"] == (3, 3)

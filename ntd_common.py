@@ -84,6 +84,7 @@ class Settings:
     etalon: Path = TOOL_DIR / "эталон_поиска.xlsx"      # эталонный набор вопросов (спецификация 00)
     registry_backups: int = 20                          # сколько копий реестра хранить (спецификация 07)
     soft_share: float = 0.3     # мягкое совпадение: доля «веса» слов запроса в пункте (спецификация 11, 11.4)
+    near: int = 3               # «упоминается»: не больше стольких слов между словами понятия (11.5)
 
 
 def resolve_path(p: str) -> Path:
@@ -172,6 +173,7 @@ def load_settings(config_path=None) -> Settings:
         etalon=resolve_path(g("eval", "etalon", "эталон_поиска.xlsx") or "эталон_поиска.xlsx"),
         registry_backups=max(1, gi("registry", "backups", 20)),
         soft_share=max(0.0, min(1.0, gf("search", "soft_share", 0.3))),
+        near=max(0, min(50, gi("search", "near", 3))),
     )
 
 
@@ -678,6 +680,33 @@ def make_snippet(text: str, ranges, width: int = 600):
     while end < len(text) and text[end].isalnum():
         end += 1
     return start, end
+
+
+_SENT_END = re.compile(r"[.!?;](?=\s+[А-ЯЁA-Z0-9«(])|\n")
+
+
+def sentence_bounds(text: str, ranges, width: int = 500):
+    """
+    Предложение с найденными словами — для цитаты в «Все места по документам» (спецификация 11, 11.5):
+    из предложений фрагмента — то, где больше всего совпадений; длинное — окном вокруг них. (начало, конец).
+    """
+    cuts = [0] + [m.end() for m in _SENT_END.finditer(text)] + [len(text)]
+    best = None
+    for a, b in zip(cuts, cuts[1:]):
+        n = sum(1 for x, y in ranges if x >= a and y <= b)
+        if n and (best is None or n > best[0]):
+            best = (n, a, b)
+    if best is None:
+        return make_snippet(text, ranges, width)
+    _n, a, b = best
+    while a < b and text[a].isspace():
+        a += 1
+    while b > a and text[b - 1].isspace():
+        b -= 1
+    if b - a > width:
+        sa, sb = make_snippet(text[a:b], [(x - a, y - a) for x, y in ranges if x >= a and y <= b], width)
+        return a + sa, a + sb
+    return a, b
 
 
 # ---------------------------------------------------------------------------

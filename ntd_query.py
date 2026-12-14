@@ -18,6 +18,7 @@ search_dictionary.example.csv; дальше файл — пользовател�
 from __future__ import annotations
 
 import csv
+import itertools
 import os
 import re
 from dataclasses import dataclass, field
@@ -869,6 +870,26 @@ class Plan:
         """Понятие i и его «то же» — для яруса 1 и веса понятия."""
         alts = [key_fts((self.terms[i][1],))] + [key_fts(v.key) for v in self.same[i]]
         return alts[0] if len(alts) == 1 else "(" + " OR ".join(alts) + ")"
+
+    def near_fts(self, s: Span, n: int, cap: int = 64) -> str:
+        """
+        Понятие из нескольких слов «упоминается» (11.5): его слова (или их «то же») стоят рядом — между ними
+        не больше n других слов (NEAR в FTS5; свои слова понятия в это число не входят), или в тексте есть «то же»
+        всей фразы — одним словом или словами рядом. Однобуквенные («и» в «нефти и нефтепродуктов») не нужны.
+        """
+        def group(keys) -> str:
+            toks = [t for k in keys for t in k if any(len(x) > 1 for x in t)]
+            if not toks:
+                return ""
+            if len(toks) == 1:
+                return '"' + " ".join(toks[0]) + '"'
+            return "NEAR(" + " ".join('"' + " ".join(t) + '"' for t in toks) + f", {n + len(toks) - 2})"
+
+        alts = [list(dict.fromkeys([(self.terms[i][1],)] + [v.key for v in self.same[i]]))
+                for i in range(s.start, s.end)]
+        out = [group(combo) for combo in itertools.islice(itertools.product(*alts), cap)]
+        out += [group([v.key]) for v in s.same]
+        return "(" + " OR ".join(x for x in dict.fromkeys(out) if x) + ")"
 
     def fts(self) -> str:
         """Выражение FTS5 яруса 1: все понятия, каждое — словом запроса или его «то же»."""

@@ -37,9 +37,9 @@ from pathlib import Path
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, WORD_RE, NtdError, Query,
                         connect_db, doc_labels, highlight_ranges, list_sections, load_settings, make_snippet,
                         match_sections, norm_token, now_human, now_stamp, open_file, parse_query, path_key, pdf_link,
-                        read_registry, safe_filename, section_doc_ids, section_label, section_names, setup_console,
-                        spans_list, status_info, stem_text, token_matcher)
-from ntd_query import (HEAD, REL, SAME, TEXT, key_fts, load_dictionary, match, parse_phrase, plan_query,
+                        read_registry, safe_filename, section_doc_ids, section_label, section_names, sentence_bounds,
+                        setup_console, spans_list, status_info, stem_text, token_matcher)
+from ntd_query import (HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
 
 try:
@@ -312,6 +312,112 @@ def head_of(heads: list, word: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# «Все места по документам»: уровни и группы (спецификация 11, часть 11.5)
+# ---------------------------------------------------------------------------
+LIST, BEST = "list", "best"         # вид ответа: все места по документам / лучшие совпадения
+LIST_LIMIT = 1000                   # «Все места по документам» — не больше стольких мест
+GRADE_NAMES = {1: "упоминается", 2: "в заголовке", 3: "по связанному слову", 4: "не все слова или не рядом",
+               5: "по смыслу"}
+CHECK_NOTE = "проверить, касается ли вашего вопроса"      # места уровней 3–5
+WHOLE_DOC = "Весь документ о теме вопроса"
+MAX_CONCEPT = 4                     # предмет фразы длиннее — не одно понятие: «рядом» не проверяется
+
+
+def concepts(plan, phrase=None) -> list:
+    """
+    Понятия из нескольких слов, слова которых должны стоять рядом, чтобы место «упоминалось» (11.5): фразы
+    словаря («склад нефтепродуктов») и предмет просьбы из 2–4 слов («найди, где упоминается сварочный пост»).
+    """
+    out = [s for s in plan.spans if s.end - s.start > 1]
+    n = len(plan.terms)
+    if phrase is not None and phrase.parsed and phrase.removed and 2 <= n <= MAX_CONCEPT \
+            and not any(s.start == 0 and s.end == n for s in out):
+        out.append(Span(0, n, " ".join(w for w, _st in plan.terms)))
+    return out
+
+
+def grade_hits(con, plan, spans: list, rows: list, near: int) -> None:
+    """
+    Уровень места (11.5): 1 — упоминается, 2 — в заголовке, 3 — по связанному слову, 4 — не все слова или не рядом,
+    5 — по смыслу (этап 4). Уровень — ярус, но место яруса 1, где слова понятия из нескольких слов стоят дальше
+    near других слов друг от друга, — уровень 4; apart — такие понятия.
+    """
+    for h in rows:
+        h["grade"], h["apart"] = h.get("tier", 1), []
+    t1 = [h for h in rows if h["grade"] == 1]
+    if plan is None or not spans or not t1:
+        return
+    ids = ",".join(str(int(h["id"])) for h in t1)
+    for s in spans:
+        expr = plan.near_fts(s, near)
+        if expr == "()":
+            continue
+        got = {r[0] for r in con.execute(f"SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid IN ({ids})",
+                                         (expr,))}
+        for h in t1:
+            if h["id"] not in got:
+                h["grade"] = 4
+                h["apart"].append(s.text)
+
+
+def grade_name(h) -> str:
+    g = h.get("grade") or h.get("tier") or 1
+    if g == 4:
+        return "не все слова" if h.get("missing") or not h.get("apart") else "не рядом"
+    return GRADE_NAMES.get(g, "")
+
+
+def grade_note(h) -> str:
+    """
+    Пояснение к уровню места (11.5): какие слова в заголовке, какими словами словаря найдено, каких слов нет, какие
+    далеко друг от друга; у уровней 3–5 — напоминание «проверить, касается ли вашего вопроса».
+    """
+    g = h.get("grade") or h.get("tier") or 1
+    notes = [f"«{x['word']}» — " + ("" if g == 2 else "в заголовке: ") + x["head"] for x in h.get("in_head") or []]
+    notes += [f"«{x['word']}» найдено как «{x['text']}» ({x['kind']}: {x['of'] or x['word']})"
+              for x in h.get("related") or []]
+    if h.get("missing"):
+        notes.append("нет в пункте: " + ", ".join(h["missing"]))
+    notes += [f"слова «{x}» далеко друг от друга" for x in h.get("apart") or []]
+    return "; ".join(notes) + (("; " if notes else "") + CHECK_NOTE if g >= 3 else "")
+
+
+def grade_text(h) -> str:
+    """«Чем найдено» место (11.5) — одна подпись для окна, выгрузки и терминала: уровень и пояснение к нему."""
+    note = grade_note(h)
+    return grade_name(h) + (": " + note if note else "")
+
+
+def title_has(plan, h) -> bool:
+    """Тема вопроса — в названии документа (имя файла, обозначение): все понятия запроса (11.2, п. 11)."""
+    status, _f, _r = match(plan, stem_text(f"{Path(h['name']).stem} {h.get('title') or ''}"), "")
+    return bool(status) and all(x == TEXT for x in status)
+
+
+def group_by_doc(hits: list, plan=None) -> list:
+    """
+    Места по документам (11.5): документы — по числу мест уровней 1–2, затем остальных; внутри документа —
+    по уровню, внутри уровня — как в общем списке (по оценке). [{doc_id, label, sub, relpath, level, status,
+    counts: [мест уровня 1, …, 5], whole_doc — тема в названии документа, hits: [номера мест в hits]}].
+    """
+    groups = {}
+    for i, h in enumerate(hits):
+        g = groups.get(h["doc_id"])
+        if g is None:
+            g = groups[h["doc_id"]] = {
+                "doc_id": h["doc_id"], "label": h["label"], "sub": h["sub"], "relpath": h["relpath"],
+                "level": h["level"], "status": h["status"], "counts": [0] * len(GRADE_NAMES),
+                "whole_doc": plan is not None and title_has(plan, h), "hits": [], "first": i}
+        g["hits"].append(i)
+        g["counts"][(h.get("grade") or 1) - 1] += 1
+    out = sorted(groups.values(), key=lambda g: (-(g["counts"][0] + g["counts"][1]), -sum(g["counts"][2:]), g["first"]))
+    for g in out:
+        g["hits"].sort(key=lambda i: (hits[i].get("grade") or 1, i))
+        del g["first"]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Единый поиск: окно, терминал и эталон (спецификация 10)
 # ---------------------------------------------------------------------------
 SOURCE = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
@@ -334,6 +440,7 @@ class SearchRequest:
     synonyms: bool = True               # словарь поиска (спецификация 11, 11.3); False — «Без синонимов»
     smart: bool = True                  # «Понимать фразу» (спецификация 11, 11.1); False — искать как написано
     keep: list = field(default_factory=list)   # служебные слова, которые человек вернул («вернуть»)
+    answer: str = BEST                  # LIST — «Все места по документам» (11.5): не меньше LIST_LIMIT мест
 
 
 @dataclass
@@ -350,6 +457,10 @@ class SearchResult:
     есть только в заголовке: [{word, head}]; related — чем нашлись слова яруса 3: [{word, text, kind, of, basis}].
     expansions — что добавил словарь поиска (для строки «Также искал»): [{word, text, kind, of, basis}].
     phrase — как понята фраза («Понимать фразу», 11.1): предмет, слабые и убранные слова, уточнения.
+    Для «Все места по документам» (11.5): у места grade — уровень (1 упоминается, 2 в заголовке, 3 по связанному
+    слову, 4 не все слова или не рядом), apart — понятия, слова которых далеко друг от друга, how — чем найдено
+    (grade_text), sentence — (начало, конец) предложения с найденными словами в text; groups — места
+    по документам (group_by_doc); graded — уровни осмыслены (запрос из простых слов).
     """
     query: Query | None = None
     hits: list = field(default_factory=list)
@@ -362,6 +473,8 @@ class SearchResult:
     absent: list = field(default_factory=list)  # слова запроса, которых нет ни в одном документе
     expansions: list = field(default_factory=list)  # добавлено словарём поиска (спецификация 11, 11.3)
     phrase: dict | None = None                  # разбор фразы для «Понял так» (11.1; Phrase.to_dict)
+    groups: list = field(default_factory=list)  # места по документам (11.5)
+    graded: bool = False                        # уровни мест осмыслены (запрос из простых слов, 11.5)
 
     @property
     def docs(self) -> int:
@@ -416,6 +529,7 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
     пояснения про разделы).
     """
     text, doc, clause, wanted = req.text or "", req.doc or None, req.clause or None, list(req.sections)
+    limit = max(req.limit, LIST_LIMIT) if req.answer == LIST else req.limit
     sections = list_sections(con, st.library)
     phrase = None
     if req.smart and not req.regex and text.strip():   # «Понимать фразу» (спецификация 11, 11.1)
@@ -461,10 +575,10 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
             res.expansions += [x for x in (_variant_dict(w, v) for w, v in wplan.variants())
                                if (x["word"], x["text"], x["kind"]) not in seen]
     try:
-        rows = run_search(con, wq, req.limit, req.kind, ids=ids) if wq is not None else []
+        rows = run_search(con, wq, limit, req.kind, ids=ids) if wq is not None else []
         got = {h["id"] for h in rows}
-        rows += [h for h in run_search(con, q, req.limit, req.kind, ids=ids) if h["id"] not in got][
-            :max(0, req.limit - len(rows))]
+        rows += [h for h in run_search(con, q, limit, req.kind, ids=ids) if h["id"] not in got][
+            :max(0, limit - len(rows))]
         for h in rows:
             h.update(tier=1, missing=[], head_words=[], rel=[])
         # Ярусы (спецификация 11): ярус 1 — ровно то, что дал строгий поиск по тексту пункта (со словарём —
@@ -473,10 +587,13 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
         if plan is not None and not req.all_words:
             res.soft = True
             weights, res.absent = term_weights(con, q.terms, plan)
-            rows += tier_hits(con, q, plan, req.kind, ids, {h["id"] for h in rows}, req.limit - len(rows),
+            rows += tier_hits(con, q, plan, req.kind, ids, {h["id"] for h in rows}, limit - len(rows),
                               st.soft_share, weights, soft=len(q.terms) >= 2)
         elif plan is not None and not rows:
             res.absent = term_weights(con, q.terms, plan)[1]   # ничего не нашлось — каких слов нет совсем
+        # уровни мест (11.5): ярус, но слова понятия из нескольких слов далеко друг от друга — «не рядом»
+        grade_hits(con, plan, concepts(plan, phrase) if plan is not None else [], rows, st.near)
+        res.graded = plan is not None
     except sqlite3.OperationalError as e:
         res.errors = [f"Запрос не разобран ({e}). Проверьте кавычки и знаки."]
         return res
@@ -493,11 +610,14 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
         level, status = status_info(entry)
         label, sub = doc_labels(h["name"], h["title"], entry)
         loc = location(h)
-        h.update(ranges=highlight_ranges(h["text"], hq), entry=entry, level=level, status=status, label=label,
-                 sub=sub, loc=loc, source=source_of(h), cite=cite_text(h["text"], label, sub, loc, status),
-                 section=sec_of.get(h["doc_id"], {"key": "", "name": ""}))
+        ranges = highlight_ranges(h["text"], hq)
+        h.update(ranges=ranges, entry=entry, level=level, status=status, label=label, sub=sub, loc=loc,
+                 source=source_of(h), cite=cite_text(h["text"], label, sub, loc, status),
+                 section=sec_of.get(h["doc_id"], {"key": "", "name": ""}), how=grade_text(h),
+                 sentence=sentence_bounds(h["text"], ranges))
     res.hits = rows
-    res.limited = len(rows) >= req.limit
+    res.limited = len(rows) >= limit
+    res.groups = group_by_doc(rows, plan)
     return res
 
 

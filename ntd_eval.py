@@ -39,7 +39,7 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, load_settings, now_human, now_stamp, open_file, read_registry,
                         setup_console)
 from ntd_places import split_place
-from ntd_search import SearchRequest, location, search
+from ntd_search import LIST, LIST_LIMIT, SearchRequest, grade_name, location, search
 
 HEADERS = ["№", "Раздел", "Вопрос — как вы бы искали", "Режим", "Файл 1", "Пункт 1", "Файл 2", "Пункт 2",
            "Файл 3", "Пункт 3", "Комментарий"]
@@ -54,7 +54,6 @@ HISTORY_COLS = ["Прогон", "Эталон", "Режим", "Топ", "Стр�
 LIST_SHEET = "Перечни"
 LIST_HEADERS = ["№", "Раздел", "Вопрос — как вы бы искали", "Файл", "Место", "Начало текста", "Вид", "Комментарий"]
 KINDS = ("прямое", "частный случай", "связано")
-LIST_LIMIT = 1000                   # сколько найденных мест смотреть у перечня (как в ответе окна, 11.5)
 LIST_EXAMPLE = [EXAMPLE_MARK, "", "склад нефтепродуктов", "ТЕСТ 9.99-999", "1.1", "", "прямое",
                 "Пример: строки «пример» не считаются. Одна строка — одно правильное место; строки с одним № — "
                 "один вопрос."]
@@ -447,7 +446,7 @@ def run_list(con, st, lq: ListQuestion, reg=None, all_words: bool = False, synon
     """Вопрос-перечень: все найденные места (до LIST_LIMIT) против списка правильных мест."""
     res = {"q": lq, "hits": [], "found": [[] for _ in lq.places], "correct": 0, "extras": [], "note": "",
            "prev": None}
-    r = search(con, st, SearchRequest(text=lq.text, sections=_sections(lq.section), limit=LIST_LIMIT,
+    r = search(con, st, SearchRequest(text=lq.text, sections=_sections(lq.section), answer=LIST,
                                       all_words=all_words, synonyms=synonyms, smart=smart), reg=reg)
     if r.empty:
         res["note"] = "пустой запрос"
@@ -474,9 +473,14 @@ def run_list(con, st, lq: ListQuestion, reg=None, all_words: bool = False, synon
 
 
 def list_metrics(r: dict) -> dict:
-    """Полнота (всего, по видам, по документам) и точность вопроса-перечня."""
+    """
+    Полнота (всего, по видам, по документам) и точность вопроса-перечня; top — места вида «прямое», найденные
+    на уровнях 1–2 «упоминается» и «в заголовке» (11.5): (сколько, из скольких мест «прямое» в списке).
+    """
     places, found = r["q"].places, r["found"]
     n, got = len(places), sum(1 for f in found if f)
+    direct = [f for p, f in zip(places, found) if p.kind == KINDS[0]]
+    top = (sum(1 for f in direct if any((h.get("grade") or 1) <= 2 for h in f)), len(direct))
     by_kind = {}
     for p, f in zip(places, found):
         a, b = by_kind.get(p.kind, (0, 0))
@@ -488,7 +492,7 @@ def list_metrics(r: dict) -> dict:
     return {"n": n, "found": got, "recall": got / n if n else 0.0,
             "by_kind": {k: by_kind[k] for k in KINDS if k in by_kind},
             "docs": (sum(docs.values()), len(docs)), "doc_recall": sum(docs.values()) / len(docs) if docs else 0.0,
-            "hits": hits, "correct": r["correct"], "precision": r["correct"] / hits if hits else None}
+            "hits": hits, "correct": r["correct"], "precision": r["correct"] / hits if hits else None, "top": top}
 
 
 def group_name(section: str) -> str:
@@ -625,7 +629,12 @@ def _kinds_text(by_kind: dict) -> str:
 
 
 def _list_place(h: dict) -> str:
-    return f"{h['relpath']} — {location(h)}"
+    return f"{h['relpath']} — {location(h)} — {grade_name(h)}"
+
+
+def _top_text(top: tuple) -> str:
+    """«прямое на уровнях 1–2: 56 из 57» (11.5)."""
+    return f"{KINDS[0]} на уровнях 1–2: {top[0]} из {top[1]}" if top and top[1] else ""
 
 
 def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, prev, top: int,
@@ -662,7 +671,7 @@ def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, pre
         ws[f"A{ws.max_row}"].font = bold
         ws.append(["№", "Вопрос", "Мест в списке", "Нашлось", "Полнота", "Изменение полноты", "По видам",
                    "Документы (нашлись из)", "Найдено фрагментов", "Из них правильных", "Точность",
-                   "Изменение точности", "Замечание"])
+                   "Изменение точности", "«Прямое» на уровнях 1–2", "Замечание"])
         for c in ws[ws.max_row]:
             c.font = bold
         for r in lists:
@@ -672,7 +681,8 @@ def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, pre
                        _delta(lm["recall"], pv.get("recall")), _kinds_text(lm["by_kind"]),
                        f"{lm['docs'][0]} из {lm['docs'][1]}", lm["hits"], lm["correct"],
                        "—" if prec is None else round(prec, 3),
-                       "" if prec is None else _delta(prec, pv.get("precision")), r["note"]])
+                       "" if prec is None else _delta(prec, pv.get("precision")),
+                       f"{lm['top'][0]} из {lm['top'][1]}" if lm["top"][1] else "—", r["note"]])
 
     def block(title: str, lines: list) -> None:
         if not lines:
@@ -746,7 +756,7 @@ def _list_sheets(wb, lists: list, bold, warn) -> None:
     from openpyxl.utils import get_column_letter
 
     ws = wb.create_sheet("Перечни — места")
-    ws.append(["№", "Файл", "Место", "Начало текста", "Вид", "Нашлось", "Где нашлось (авто, проверить)",
+    ws.append(["№", "Файл", "Место", "Начало текста", "Вид", "Нашлось", "Где нашлось и уровень (авто, проверить)",
                "Строка эталона", "Комментарий"])
     for c in ws[1]:
         c.font = bold
@@ -758,17 +768,18 @@ def _list_sheets(wb, lists: list, bold, warn) -> None:
             if not f:
                 ws.cell(row=ws.max_row, column=6).fill = warn
     ex = wb.create_sheet("Перечни — проверить")
-    ex.append(["№", "Документ", "Место (авто, проверить)", "Начало текста фрагмента", "Вопрос"])
+    ex.append(["№", "Документ", "Место (авто, проверить)", "Уровень", "Начало текста фрагмента", "Вопрос"])
     for c in ex[1]:
         c.font = bold
     for r in lists:
         for h in r["extras"]:
-            ex.append([r["q"].no, h["relpath"], location(h), re.sub(r"\s+", " ", h["text"])[:160], r["q"].text])
+            ex.append([r["q"].no, h["relpath"], location(h), grade_name(h), re.sub(r"\s+", " ", h["text"])[:160],
+                       r["q"].text])
     ex.append([])
     ex.append(["Найдено, но нет в списке правильных мест — проверить: может быть, тоже правильное. Подходит — "
                "допишите место на лист «Перечни» эталона. Номера пунктов и страниц определены автоматически — "
                "сверить с оригиналом."])
-    for sheet, widths in ((ws, (7, 30, 16, 40, 16, 9, 50, 9, 50)), (ex, (7, 50, 24, 90, 40))):
+    for sheet, widths in ((ws, (7, 30, 16, 40, 16, 9, 50, 9, 50)), (ex, (7, 50, 24, 18, 90, 40))):
         for i, w in enumerate(widths, 1):
             sheet.column_dimensions[get_column_letter(i)].width = w
         for row in sheet.iter_rows(min_row=2):
@@ -882,6 +893,7 @@ def summary_lines(res: dict) -> list:
         lines.append(f"Перечень №{r['q'].no}: полнота {_fmt(lm['recall'])} ({lm['found']} из {lm['n']}: "
                      f"{_kinds_text(lm['by_kind'])})"
                      + (f" — было {_fmt(was)}" if was is not None and abs(was - lm["recall"]) >= 0.0005 else "")
+                     + (f"; {_top_text(lm['top'])}" if _top_text(lm["top"]) else "")
                      + f"; документы {lm['docs'][0]} из {lm['docs'][1]}; точность "
                      + ("— (ничего не найдено)" if prec is None else
                         f"{_fmt(prec)} ({lm['correct']} из {lm['hits']} найденных)")
