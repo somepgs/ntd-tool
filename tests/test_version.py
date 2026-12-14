@@ -54,3 +54,32 @@ def test_installation_check_shows_the_version(ws):
 def test_window_reports_the_version(app):  # noqa: F811
     code, s = jcall(app, "GET", "/api/state")
     assert code == 200 and s["version"] == version_label()
+
+
+# --- текст выпуска GitHub (процесс «Выпуск», .github/workflows/release.yml) ---------------------------
+def test_release_notes_come_from_the_changelog():
+    import release_notes as rn
+    _, released = changelog()
+    v = released[0]
+    notes = rn.release_notes(v)
+    assert notes.startswith("**Pre-release**") and "## Изменения" in notes
+    assert f"ntd-tool-{v}" in notes and "--require-hashes -r requirements.txt" in notes
+    assert "](docs/" not in notes and f"/blob/v{v}/docs/" in notes          # ссылки открываются со страницы
+    assert not [x for x in notes.splitlines() if re.match(r"\s+[^-*\s\d]", x)], "остались перенесённые строки"
+    first = rn.changelog_section((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), v).splitlines()[-1]
+    assert first.strip().split()[-1] in notes                                 # раздел — до последней строки
+
+
+def test_release_notes_skip_an_unverified_build(tmp_path, monkeypatch):
+    import release_notes as rn
+    monkeypatch.setattr(rn, "app_version", lambda root=None: "0.3.0.dev0")
+    out = tmp_path / "notes.md"
+    assert rn.main([str(out)]) == 0 and not out.exists()
+
+
+def test_reflow_joins_wrapped_lines_and_keeps_lists():
+    import release_notes as rn
+    md = ("Абзац\nпродолжение.\n\n- пункт\n  продолжение\n  - вложенный\n    продолжение\n"
+          "#### Заголовок\nтекст\n```\nкод\n  как есть\n```")
+    assert rn.reflow(md) == ("Абзац продолжение.\n\n- пункт продолжение\n  - вложенный продолжение\n"
+                             "#### Заголовок\nтекст\n```\nкод\n  как есть\n```")

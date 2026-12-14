@@ -1,0 +1,75 @@
+# Выпуск на странице Releases (спецификация 09, docs/README.md «Как выходит версия»).
+# 1) Сам: после зелёных автотестов на main. Если номер версии в ntd_common.APP_VERSION — выпуск (X.Y.Z, без .dev)
+#    и такого выпуска ещё нет, создаёт метку vX.Y.Z на проверенном коммите и выпуск с пометкой Pre-release;
+#    текст — раздел версии из CHANGELOG.md (tests/release_notes.py).
+# 2) Кнопкой (вкладка Actions → «Выпуск» → Run workflow): номер выпуска, проверенного на рабочем ПК, —
+#    пометка Pre-release снимается, выпуск становится Latest.
+name: Выпуск
+
+on:
+  workflow_run:
+    workflows: ["Автотесты"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      verified:
+        description: "Номер выпуска, проверенного на рабочем ПК (например, 0.2.0)"
+        required: true
+
+permissions:
+  contents: write           # только этому процессу: создать метку и выпуск
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Создать выпуск
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Создать выпуск, если номер версии новый
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          v="$(python3 tests/release_notes.py notes.md)"
+          if [ -z "$v" ]; then
+            echo "Непроверенная сборка (.dev) — выпуска нет."
+            exit 0
+          fi
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Выпуск v$v уже есть."
+            exit 0
+          fi
+          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$v" \
+            --notes-file notes.md --prerelease
+
+  verified:
+    name: Отметить выпуск проверенным
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Снять пометку Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ inputs.verified }}
+        run: |
+          v="${V#v}"
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Нужен номер выпуска вида 0.2.0, а не «$V»."
+            exit 1
+          fi
+          gh release edit "v$v" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
