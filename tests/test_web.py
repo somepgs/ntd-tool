@@ -174,6 +174,23 @@ def test_references_and_comparison(app, ws):
     assert jcall(app, "POST", "/api/diff", {"old": "", "new": ""})[0] == 409
 
 
+def test_search_quality_check_creates_template_then_reports(app, tmp_path):
+    from etalon_synthetic import write_etalon
+    app.st.etalon = tmp_path / "эталон_поиска.xlsx"
+    assert jcall(app, "POST", "/api/eval", {}, token=False)[0] == 403
+    code, r = jcall(app, "POST", "/api/eval", {})
+    assert code == 200 and r["created"] is True and app.st.etalon.exists()
+    code, r = jcall(app, "POST", "/api/eval", {})
+    assert code == 409 and "нет ни одного заполненного вопроса" in r["error"]
+    app.st.etalon.unlink()
+    write_etalon(app.st.etalon)
+    code, r = jcall(app, "POST", "/api/eval", {})
+    assert code == 200 and r["created"] is False
+    assert r["lines"][0].startswith("Эталон: эталон_поиска.xlsx — 10 вопросов")
+    assert any("recall@10" in x for x in r["lines"]) and r["name"].endswith(".xlsx")
+    assert call(app, "GET", r["url"])[0] == 200
+
+
 def test_index_update_runs_in_background_with_clean_log(app):
     assert jcall(app, "POST", "/api/index/start", {"force": False})[0] == 200
     assert jcall(app, "POST", "/api/index/start", {"force": False})[0] == 409        # второй раз — нельзя
