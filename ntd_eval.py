@@ -10,14 +10,19 @@ ntd_eval.py — проверка качества поиска по вашему
   • MRR@10    — среднее 1/место первого правильного результата (1 — первое место, 0,5 — второе, 0 — нет).
 Показатели — всего и по разделам, с разницей против прошлого прогона.
 
+Вопросы-перечни (лист «Перечни», спецификация 11, часть 11.7): одна строка — одно правильное место. Для них
+программа берёт все найденные места (до 1000) и считает полноту (доля правильных мест, которые нашлись; главная
+цифра), полноту по документам и точность (доля найденных мест, которые правильные). Найденные места, которых нет
+в списке, выписываются в отчёт — «проверить: может быть, тоже правильное».
+
 Запуск:
     python ntd_eval.py                      — прогнать эталон (если файла нет — создать шаблон)
     python ntd_eval.py --template           — только создать шаблон (заполненный файл не затирается)
     python ntd_eval.py --etalon файл.xlsx   — другой файл эталона
     python ntd_eval.py --top 10 --mode слова
 
-Результат — results/качество_поиска_<дата>.xlsx (листы «Итог» и «По вопросам»)
-и строка в results/качество_поиска_история.csv.
+Результат — results/качество_поиска_<дата>.xlsx (листы «Итог» и «По вопросам», для перечней — ещё «Перечни —
+места» и «Перечни — проверить») и строки в results/качество_поиска_история.csv.
 
 Номера пунктов во фрагментах определены автоматически: если вопрос «не находится», проверьте и сам
 эталон, и то, как пункт распознан в индексе (поиск «п:4.2.3 док:имя файла»). Спецификация 00, ADR 0006.
@@ -43,7 +48,15 @@ EXAMPLE_MARK = "пример"
 ALL_LIBRARY = "вся библиотека"
 HISTORY_NAME = "качество_поиска_история.csv"
 HISTORY_COLS = ["Прогон", "Эталон", "Режим", "Топ", "Строка", "Группа", "Вопрос", "Вопросов", "recall",
-                "MRR", "Место"]
+                "MRR", "Место", "Точность", "Документы"]
+# Вопросы-перечни (спецификация 11, часть 11.7): одна строка — одно правильное место.
+LIST_SHEET = "Перечни"
+LIST_HEADERS = ["№", "Раздел", "Вопрос — как вы бы искали", "Файл", "Место", "Начало текста", "Вид", "Комментарий"]
+KINDS = ("прямое", "частный случай", "связано")
+LIST_LIMIT = 1000                   # сколько найденных мест смотреть у перечня (как в ответе окна, 11.5)
+LIST_EXAMPLE = [EXAMPLE_MARK, "", "склад нефтепродуктов", "ТЕСТ 9.99-999", "1.1", "", "прямое",
+                "Пример: строки «пример» не считаются. Одна строка — одно правильное место; строки с одним № — "
+                "один вопрос."]
 
 EXAMPLES = [
     [EXAMPLE_MARK, "general", "противопожарные расстояния от резервуаров до зданий", "слова",
@@ -69,6 +82,20 @@ HOWTO = [
     "Пустой пункт — подходит любое место в этом файле.",
     "Правильный ответ засчитывается, если хотя бы одно из мест (1, 2 или 3) есть в первой десятке результатов.",
     "Столбцы «Пункт» имеют текстовый формат, чтобы Excel не превратил 4.10 в 4,1. Не меняйте его.",
+    "",
+    "Лист «Перечни» — вопросы, на которые нужен полный список мест («все нормы, где упоминается склад "
+    "нефтепродуктов»). Одна строка — одно правильное место; строки с одним № — один вопрос (сам вопрос достаточно "
+    "написать в первой строке номера).",
+    "Файл — имя файла или его часть. Место — номер пункта (как в «Пункт» выше) или «стр. N». Начало текста — "
+    "необязательно: первые слова места; если заполнено, место засчитывается, только если найденный фрагмент "
+    "содержит этот текст. Нужно для мест без номера и страницы (в DOCX страниц нет) и когда номер в документе "
+    "повторяется («Параграф 1»).",
+    "Вид — «прямое» (предмет вопроса прямо упоминается; пусто — тоже «прямое»), «частный случай» (вид предмета: "
+    "нефтебаза для склада нефтепродуктов) или «связано» (касается темы другими словами). Засчитываются все три.",
+    "Для перечня программа смотрит все найденные места (до 1000) и считает полноту — долю правильных мест, "
+    "которые нашлись (главная цифра), полноту по документам и точность — долю найденных мест, которые правильные. "
+    "Найденные места, которых нет в списке, попадают в отчёт на лист «Перечни — проверить»: если место подходит, "
+    "допишите его в список.",
     "Файл эталона — ваши данные: он хранится только на вашем компьютере.",
 ]
 
@@ -90,9 +117,29 @@ class Question:
 
 
 @dataclass
+class Place:
+    """Правильное место вопроса-перечня — строка листа «Перечни»."""
+    row: int
+    file: str
+    clause: str                     # пункт или «стр. N»; "" — любое место файла (с учётом start)
+    start: str                      # начало текста; "" — не проверяется
+    kind: str                       # прямое / частный случай / связано
+    comment: str = ""
+
+
+@dataclass
+class ListQuestion:
+    no: str
+    section: str
+    text: str
+    places: list = field(default_factory=list)
+
+
+@dataclass
 class Etalon:
     path: Path
     questions: list = field(default_factory=list)
+    lists: list = field(default_factory=list)       # вопросы-перечни (ListQuestion)
     skipped: list = field(default_factory=list)     # [(строка, №, причина)]
     open_in_excel: bool = False
 
@@ -138,6 +185,24 @@ def create_template(path: Path) -> bool:
     dv.add("D2:D500")
     ws.add_data_validation(dv)
     ws.freeze_panes = "A2"
+    wl = wb.create_sheet(LIST_SHEET)
+    wl.append(LIST_HEADERS)
+    for c in wl[1]:
+        c.font = Font(bold=True)
+        c.alignment = Alignment(wrap_text=True, vertical="top")
+    wl.append(LIST_EXAMPLE)
+    for c in wl[2]:
+        c.fill = grey
+        c.font = Font(italic=True, color="666666")
+    for i, w in enumerate((7, 16, 44, 26, 14, 40, 16, 50), 1):
+        wl.column_dimensions[get_column_letter(i)].width = w
+    for r in range(2, 2001):              # «Место»: текст, как «Пункт»
+        wl[f"E{r}"].number_format = "@"
+    dvk = DataValidation(type="list", formula1='"' + ",".join(KINDS) + '"', allow_blank=True,
+                         error="Вид: «прямое», «частный случай» или «связано».", errorTitle="Вид места")
+    dvk.add("G2:G2000")
+    wl.add_data_validation(dvk)
+    wl.freeze_panes = "A2"
     h = wb.create_sheet("Как заполнять")
     for line in HOWTO:
         h.append([line])
@@ -181,27 +246,46 @@ def read_etalon(path: Path) -> Etalon:
         raise NtdError(f"Эталон {path.name} не читается как файл Excel ({e}). "
                        "Откройте его в Excel и сохраните как «Книга Excel (.xlsx)».")
     try:
-        ws = wb["Эталон"] if "Эталон" in wb.sheetnames else wb.worksheets[0]
-        rows = list(ws.iter_rows(values_only=True))
+        first = wb.worksheets[0] if wb.worksheets else None
+        if first is not None and first.title in (LIST_SHEET, "Как заполнять"):
+            first = None
+        ws = wb["Эталон"] if "Эталон" in wb.sheetnames else first
+        rows = list(ws.iter_rows(values_only=True)) if ws is not None else []
+        lrows = list(wb[LIST_SHEET].iter_rows(values_only=True)) if LIST_SHEET in wb.sheetnames else []
     finally:
         wb.close()
-    if not rows:
+    if not rows and not lrows:
         raise NtdError(f"Эталон {path.name} пуст: нет строки заголовков. Удалите файл — программа создаст шаблон.")
-    head = [_fold(_cell(x)) for x in rows[0]]
+    if rows:
+        _read_questions(et, rows)
+    if lrows:
+        _read_lists(et, lrows)
+    return et
+
+
+def _column_finder(header_row):
+    """Поиск столбца по началу заголовка: «Вопрос» находит «Вопрос — как вы бы искали»."""
+    head = [_fold(_cell(x)) for x in header_row]
 
     def col(name: str):
         f = _fold(name)
         return next((i for i, h in enumerate(head) if h == f or (h and h.startswith(f))), None)
+    return col
 
+
+def _getter(r, i) -> str:
+    return _cell(r[i]) if i is not None and i < len(r) else ""
+
+
+def _read_questions(et: Etalon, rows: list) -> None:
+    """Лист «Эталон»: обычные вопросы."""
+    path, get = et.path, _getter
+    col = _column_finder(rows[0])
     c_no, c_sec, c_q, c_mode, c_com = col("№"), col("Раздел"), col("Вопрос"), col("Режим"), col("Комментарий")
     pairs = [(col(f"Файл {k}"), col(f"Пункт {k}")) for k in (1, 2, 3)]
     if c_q is None or pairs[0][0] is None:
         raise NtdError(f"В эталоне {path.name} нет столбцов «Вопрос» и «Файл 1» в первой строке. "
                        "Сверьте заголовки с шаблоном (удалите или переименуйте файл — программа создаст новый).")
-
-    def get(r, i):
-        return _cell(r[i]) if i is not None and i < len(r) else ""
-
     for n, r in enumerate(rows[1:], start=2):
         no, text = get(r, c_no), get(r, c_q)
         answers = [(get(r, f), get(r, p)) for f, p in pairs if get(r, f)]
@@ -225,7 +309,45 @@ def read_etalon(path: Path) -> Etalon:
             continue
         et.questions.append(Question(row=n, no=no or str(n - 1), section=get(r, c_sec), text=text,
                                      mode=MODES[mode], answers=answers, comment=get(r, c_com)))
-    return et
+
+
+def _read_lists(et: Etalon, rows: list) -> None:
+    """Лист «Перечни»: одна строка — одно правильное место; строки с одним № — один вопрос."""
+    get = _getter
+    col = _column_finder(rows[0])
+    c_no, c_sec, c_q, c_file = col("№"), col("Раздел"), col("Вопрос"), col("Файл")
+    c_place, c_start, c_kind, c_com = col("Место"), col("Начало текста"), col("Вид"), col("Комментарий")
+    if c_q is None or c_file is None:
+        raise NtdError(f"На листе «{LIST_SHEET}» эталона {et.path.name} нет столбцов «Вопрос» и «Файл» в первой "
+                       "строке. Сверьте заголовки с шаблоном (лист «Как заполнять»).")
+    groups: dict = {}
+    for n, r in enumerate(rows[1:], start=2):
+        no, text, file = get(r, c_no), get(r, c_q), get(r, c_file)
+        clause, start, kind = get(r, c_place), get(r, c_start), _fold(get(r, c_kind)) or KINDS[0]
+        if not any((no, text, file, clause, start)):
+            continue
+        if _fold(no) == EXAMPLE_MARK:
+            continue
+        key = no or text
+        label = f"{LIST_SHEET}, №{key}" if key else LIST_SHEET
+        if not key:
+            et.skipped.append((n, label, "нет номера и вопроса"))
+            continue
+        lq = groups.get(key)
+        if lq is None and not text:
+            et.skipped.append((n, label, "нет вопроса: напишите его в первой строке этого номера"))
+            continue
+        if not file:
+            et.skipped.append((n, label, "не указан файл (столбец «Файл»)"))
+            continue
+        if kind not in KINDS:
+            et.skipped.append((n, label, f"неизвестный вид «{get(r, c_kind)}» — нужен «прямое», «частный случай» "
+                                         "или «связано»"))
+            continue
+        if lq is None:
+            lq = groups[key] = ListQuestion(no=key, section=get(r, c_sec), text=text)
+        lq.places.append(Place(row=n, file=file, clause=clause, start=start, kind=kind, comment=get(r, c_com)))
+    et.lists = list(groups.values())
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +393,17 @@ def first_correct(hits: list, answers: list):
     return None
 
 
+def _flat(s: str) -> str:
+    return re.sub(r"\s+", " ", _fold(s)).strip()
+
+
+def place_matches(hit: dict, place: Place) -> bool:
+    """Фрагмент — это место перечня: файл и пункт — как у обычного вопроса, начало текста (если есть) — внутри."""
+    if not answer_matches(hit, place.file, place.clause):
+        return False
+    return not place.start or _flat(place.start) in _flat(hit.get("text") or "")
+
+
 # ---------------------------------------------------------------------------
 # Прогон
 # ---------------------------------------------------------------------------
@@ -294,6 +427,53 @@ def run_question(con, st, q: Question, top: int, mode: str | None = None, reg=No
     res["hits"] = r.hits
     res["rank"] = first_correct(r.hits, q.answers) if r.hits else None
     return res
+
+
+def run_list(con, st, lq: ListQuestion, reg=None) -> dict:
+    """Вопрос-перечень: все найденные места (до LIST_LIMIT) против списка правильных мест."""
+    res = {"q": lq, "hits": [], "found": [[] for _ in lq.places], "correct": 0, "extras": [], "note": "",
+           "prev": None}
+    r = search(con, st, SearchRequest(text=lq.text, sections=_sections(lq.section), limit=LIST_LIMIT), reg=reg)
+    if r.empty:
+        res["note"] = "пустой запрос"
+    elif r.missing:
+        res["note"] = f"раздела нет в индексе: {', '.join(r.missing)}"
+    elif r.errors:
+        res["note"] = "; ".join(r.errors)
+    if r.limited:
+        res["note"] = "; ".join(x for x in (res["note"], f"найдено не меньше {LIST_LIMIT} — взяты первые {LIST_LIMIT}")
+                                if x)
+    res["hits"] = r.hits
+    for h in r.hits:
+        ok = False
+        for i, p in enumerate(lq.places):
+            if place_matches(h, p):
+                res["found"][i].append(h)
+                ok = True
+        if ok:
+            res["correct"] += 1
+        else:
+            res["extras"].append(h)
+    res["m"] = list_metrics(res)
+    return res
+
+
+def list_metrics(r: dict) -> dict:
+    """Полнота (всего, по видам, по документам) и точность вопроса-перечня."""
+    places, found = r["q"].places, r["found"]
+    n, got = len(places), sum(1 for f in found if f)
+    by_kind = {}
+    for p, f in zip(places, found):
+        a, b = by_kind.get(p.kind, (0, 0))
+        by_kind[p.kind] = (a + bool(f), b + 1)
+    docs: dict = {}
+    for p, f in zip(places, found):
+        docs[_fold(p.file)] = docs.get(_fold(p.file), False) or bool(f)
+    hits = len(r["hits"])
+    return {"n": n, "found": got, "recall": got / n if n else 0.0,
+            "by_kind": {k: by_kind[k] for k in KINDS if k in by_kind},
+            "docs": (sum(docs.values()), len(docs)), "doc_recall": sum(docs.values()) / len(docs) if docs else 0.0,
+            "hits": hits, "correct": r["correct"], "precision": r["correct"] / hits if hits else None}
 
 
 def group_name(section: str) -> str:
@@ -335,7 +515,10 @@ def _fmt(x: float) -> str:
 
 
 def read_previous(history: Path, etalon_name: str, mode_label: str, top: int):
-    """Последний прошлый прогон с тем же эталоном, режимом и топом: (прогон, {группа: m}, {вопрос: место})."""
+    """
+    Последний прошлый прогон с тем же эталоном, режимом и топом:
+    (прогон, {группа: m}, {вопрос: место}, {перечень: {"recall", "precision"}}).
+    """
     if not history.exists():
         return None
     try:
@@ -348,7 +531,7 @@ def read_previous(history: Path, etalon_name: str, mode_label: str, top: int):
     if not rows:
         return None
     last = rows[-1]["Прогон"]
-    tot, ranks = {}, {}
+    tot, ranks, lists = {}, {}, {}
     for r in rows:
         if r["Прогон"] != last:
             continue
@@ -356,29 +539,54 @@ def read_previous(history: Path, etalon_name: str, mode_label: str, top: int):
             tot[r["Группа"]] = {"recall": _num(r["recall"]), "mrr": _num(r["MRR"])}
         elif r["Строка"] == "вопрос":
             ranks[_qkey(r["Группа"], r["Вопрос"])] = int(r["Место"]) if (r["Место"] or "").isdigit() else None
-    return last, tot, ranks
+        elif r["Строка"] == "перечень":
+            lists[_qkey(r["Группа"], r["Вопрос"])] = {"recall": _num(r["recall"]),
+                                                      "precision": _num(r.get("Точность") or "")}
+    return last, tot, ranks, lists
+
+
+def _old_history_aside(history: Path, run_id: str) -> str:
+    """История со старым набором столбцов откладывается в отдельный файл, новая начинается заново."""
+    if not history.exists():
+        return ""
+    with open(history, encoding="utf-8-sig", newline="") as f:
+        head = next(csv.reader(f, delimiter=";"), [])
+    if head == HISTORY_COLS:
+        return ""
+    aside = history.with_name(f"{history.stem}_до_{run_id}.csv")
+    history.replace(aside)
+    return (f"Столбцы истории прогонов изменились: прежняя история сохранена в {aside.name}, "
+            f"новая начата в {history.name}.")
 
 
 def append_history(history: Path, run_id: str, etalon_name: str, mode_label: str, top: int,
-                   m: dict, results: list) -> str:
-    """Дописать прогон в историю. Возвращает "" или предупреждение (файл занят)."""
-    new = not history.exists()
+                   m: dict, results: list, lists=()) -> str:
+    """Дописать прогон в историю. Возвращает "" или предупреждение (файл занят, столбцы изменились)."""
+    note = ""
     try:
         history.parent.mkdir(parents=True, exist_ok=True)
+        note = _old_history_aside(history, run_id)
+        new = not history.exists()
         with open(history, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
             w = csv.writer(f, delimiter=";")
             if new:
                 w.writerow(HISTORY_COLS)
-            for g, v in m.items():
-                w.writerow([run_id, etalon_name, mode_label, top, "итог", g, "", v["n"], _fmt(v["recall"]),
-                            _fmt(v["mrr"]), ""])
+            if results:
+                for g, v in m.items():
+                    w.writerow([run_id, etalon_name, mode_label, top, "итог", g, "", v["n"], _fmt(v["recall"]),
+                                _fmt(v["mrr"]), "", "", ""])
             for r in results:
                 w.writerow([run_id, etalon_name, mode_label, top, "вопрос", group_name(r["q"].section),
-                            r["q"].text, 1, "", "", r["rank"] or ""])
+                            r["q"].text, 1, "", "", r["rank"] or "", "", ""])
+            for r in lists:
+                lm = r["m"]
+                w.writerow([run_id, etalon_name, mode_label, top, "перечень", group_name(r["q"].section),
+                            r["q"].text, lm["n"], _fmt(lm["recall"]), "", lm["found"],
+                            "" if lm["precision"] is None else _fmt(lm["precision"]), _fmt(lm["doc_recall"])])
     except PermissionError:
-        return (f"История прогонов не дописана: файл {history.name} открыт в другой программе. "
-                "Закройте его — следующий прогон запишется как обычно.")
-    return ""
+        return "; ".join(x for x in (note, f"История прогонов не дописана: файл {history.name} открыт в другой "
+                                           "программе. Закройте его — следующий прогон запишется как обычно.") if x)
+    return note
 
 
 # ---------------------------------------------------------------------------
@@ -397,8 +605,16 @@ def _delta(now: float, before) -> str:
     return ("▲ " if d > 0 else "▼ ") + _fmt(abs(d))
 
 
+def _kinds_text(by_kind: dict) -> str:
+    return ", ".join(f"{k} {a} из {b}" for k, (a, b) in by_kind.items())
+
+
+def _list_place(h: dict) -> str:
+    return f"{h['relpath']} — {location(h)}"
+
+
 def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, prev, top: int,
-                 became=(), lost=()) -> None:
+                 became=(), lost=(), lists=()) -> None:
     openpyxl = _openpyxl()
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -411,19 +627,37 @@ def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, pre
     ws["A1"].font = Font(bold=True, size=13)
     for k, v in info.items():
         ws.append([k, v])
-    ws.append([])
-    ws.append(["Раздел", "Вопросов", "Найдено в первых " + str(top), f"recall@{top}", f"MRR@{top}",
-               "Изменение recall", "Изменение MRR"])
-    for c in ws[ws.max_row]:
-        c.font = bold
-    ptot = prev[1] if prev else {}
-    for g, v in m.items():
-        p = ptot.get(g) or {}
-        ws.append([g, v["n"], v["found"], round(v["recall"], 3), round(v["mrr"], 3),
-                   _delta(v["recall"], p.get("recall")), _delta(v["mrr"], p.get("mrr"))])
-        if g == "Всего":
-            for c in ws[ws.max_row]:
-                c.font = bold
+    if results:
+        ws.append([])
+        ws.append(["Раздел", "Вопросов", "Найдено в первых " + str(top), f"recall@{top}", f"MRR@{top}",
+                   "Изменение recall", "Изменение MRR"])
+        for c in ws[ws.max_row]:
+            c.font = bold
+        ptot = prev[1] if prev else {}
+        for g, v in m.items():
+            p = ptot.get(g) or {}
+            ws.append([g, v["n"], v["found"], round(v["recall"], 3), round(v["mrr"], 3),
+                       _delta(v["recall"], p.get("recall")), _delta(v["mrr"], p.get("mrr"))])
+            if g == "Всего":
+                for c in ws[ws.max_row]:
+                    c.font = bold
+    if lists:
+        ws.append([])
+        ws.append([f"Вопросы-перечни: все найденные места (до {LIST_LIMIT}); полнота — главная цифра"])
+        ws[f"A{ws.max_row}"].font = bold
+        ws.append(["№", "Вопрос", "Мест в списке", "Нашлось", "Полнота", "Изменение полноты", "По видам",
+                   "Документы (нашлись из)", "Найдено фрагментов", "Из них правильных", "Точность",
+                   "Изменение точности", "Замечание"])
+        for c in ws[ws.max_row]:
+            c.font = bold
+        for r in lists:
+            lm, pv = r["m"], r["prev"] or {}
+            prec = lm["precision"]
+            ws.append([r["q"].no, r["q"].text, lm["n"], lm["found"], round(lm["recall"], 3),
+                       _delta(lm["recall"], pv.get("recall")), _kinds_text(lm["by_kind"]),
+                       f"{lm['docs'][0]} из {lm['docs'][1]}", lm["hits"], lm["correct"],
+                       "—" if prec is None else round(prec, 3),
+                       "" if prec is None else _delta(prec, pv.get("precision")), r["note"]])
 
     def block(title: str, lines: list) -> None:
         if not lines:
@@ -482,11 +716,50 @@ def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, pre
             c.alignment = Alignment(wrap_text=True, vertical="top")
     ws2.freeze_panes = "A2"
     ws2.auto_filter.ref = ws2.dimensions
+    if lists:
+        _list_sheets(wb, lists, bold, warn)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         wb.save(path)
     except PermissionError:
         raise NtdError(f"Не удалось записать отчёт {path.name}: нет доступа к папке {path.parent}.")
+
+
+def _list_sheets(wb, lists: list, bold, warn) -> None:
+    """Листы отчёта для перечней: каждое правильное место (нашлось или нет) и найденное сверх списка."""
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
+
+    ws = wb.create_sheet("Перечни — места")
+    ws.append(["№", "Файл", "Место", "Начало текста", "Вид", "Нашлось", "Где нашлось (авто, проверить)",
+               "Строка эталона", "Комментарий"])
+    for c in ws[1]:
+        c.font = bold
+    for r in lists:
+        for p, f in zip(r["q"].places, r["found"]):
+            ws.append([r["q"].no, p.file, p.clause, p.start, p.kind, "да" if f else "нет",
+                       "\n".join(_list_place(h) for h in f[:3]) + (f"\n… и ещё {len(f) - 3}" if len(f) > 3 else ""),
+                       p.row, p.comment])
+            if not f:
+                ws.cell(row=ws.max_row, column=6).fill = warn
+    ex = wb.create_sheet("Перечни — проверить")
+    ex.append(["№", "Документ", "Место (авто, проверить)", "Начало текста фрагмента", "Вопрос"])
+    for c in ex[1]:
+        c.font = bold
+    for r in lists:
+        for h in r["extras"]:
+            ex.append([r["q"].no, h["relpath"], location(h), re.sub(r"\s+", " ", h["text"])[:160], r["q"].text])
+    ex.append([])
+    ex.append(["Найдено, но нет в списке правильных мест — проверить: может быть, тоже правильное. Подходит — "
+               "допишите место на лист «Перечни» эталона. Номера пунктов и страниц определены автоматически — "
+               "сверить с оригиналом."])
+    for sheet, widths in ((ws, (7, 30, 16, 40, 16, 9, 50, 9, 50)), (ex, (7, 50, 24, 90, 40))):
+        for i, w in enumerate(widths, 1):
+            sheet.column_dimensions[get_column_letter(i)].width = w
+        for row in sheet.iter_rows(min_row=2):
+            for c in row:
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+        sheet.freeze_panes = "A2"
 
 
 # ---------------------------------------------------------------------------
@@ -509,7 +782,7 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
     warnings = []
     if et.open_in_excel:
         warnings.append("Эталон открыт в Excel: проверены сохранённые изменения. Несохранённые — не учтены.")
-    if not et.questions:
+    if not et.questions and not et.lists:
         raise NtdError(f"В эталоне {etalon.name} нет ни одного заполненного вопроса (строки «пример» не "
                        "считаются). Впишите вопросы и правильные места, сохраните файл и запустите снова.")
     own = con is None
@@ -517,6 +790,7 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
     try:
         reg = read_registry(st)              # статусы — один раз на весь прогон
         results = [run_question(con, st, q, top, mode, reg=reg) for q in et.questions]
+        lists = [run_list(con, st, lq, reg=reg) for lq in et.lists]
     finally:
         if own:
             con.close()
@@ -526,6 +800,8 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
     prev = read_previous(history, etalon.name, mode_label, top)
     became, lost = [], []
     if prev:
+        for r in lists:
+            r["prev"] = prev[3].get(_qkey(group_name(r["q"].section), r["q"].text))
         for r in results:
             k = _qkey(group_name(r["q"].section), r["q"].text)
             if k in prev[2]:
@@ -535,8 +811,8 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
                     lost.append(r)
     out = {"created": False, "etalon": etalon, "questions": len(results), "metrics": m, "prev": prev,
            "became": became, "lost": lost, "not_found": [r for r in results if not r["rank"]],
-           "skipped": et.skipped, "results": results, "report": None, "warnings": warnings, "top": top,
-           "mode": mode_label}
+           "skipped": et.skipped, "results": results, "lists": lists, "report": None, "warnings": warnings,
+           "top": top, "mode": mode_label}
     if write:
         base = stamp = now_stamp()
         report = st.results_dir / f"качество_поиска_{stamp}.xlsx"
@@ -547,22 +823,51 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
             n += 1
         info = {"Дата": now_human(), "Эталон": str(etalon), "Вопросов": len(results),
                 "Режим": mode_label, "Первых результатов": top}
-        write_report(report, info, et, results, m, prev, top, became, lost)
+        if lists:
+            info["Вопросов-перечней"] = len(lists)
+        write_report(report, info, et, results, m, prev, top, became, lost, lists)
         out["report"] = report
-        w = append_history(history, stamp, etalon.name, mode_label, top, m, results)
+        w = append_history(history, stamp, etalon.name, mode_label, top, m, results, lists)
         if w:
             warnings.append(w)
     return out
 
 
+def _count(n: int, one: str, few: str, many: str) -> str:
+    """«1 вопрос», «2 вопроса», «5 вопросов»."""
+    k = n % 100
+    word = many if 11 <= k <= 14 else one if k % 10 == 1 else few if 2 <= k % 10 <= 4 else many
+    return f"{n} {word}"
+
+
 def summary_lines(res: dict) -> list:
     """Итог для терминала и окна."""
     top = res["top"]
-    m, prev = res["metrics"], res["prev"]
+    m, prev, lists = res["metrics"], res["prev"], res.get("lists") or []
     groups = ", ".join(f"{g} {v['n']}" for g, v in m.items() if g != "Всего")
-    lines = [f"Эталон: {res['etalon'].name} — {res['questions']} вопросов ({groups})"]
+    lines = [f"Эталон: {res['etalon'].name} — {_count(res['questions'], 'вопрос', 'вопроса', 'вопросов')}"
+             + (f" ({groups})" if res["questions"] else "")
+             + (f" и {_count(len(lists), 'вопрос-перечень', 'вопроса-перечня', 'вопросов-перечней')}"
+                if lists else "")]
     if prev:
         lines.append(f"Сравнение с прогоном {prev[0]}.")
+    for r in lists:
+        lm, pv = r["m"], r["prev"] or {}
+        prec = lm["precision"]
+        was = pv.get("recall")
+        lines.append(f"Перечень №{r['q'].no}: полнота {_fmt(lm['recall'])} ({lm['found']} из {lm['n']}: "
+                     f"{_kinds_text(lm['by_kind'])})"
+                     + (f" — было {_fmt(was)}" if was is not None and abs(was - lm["recall"]) >= 0.0005 else "")
+                     + f"; документы {lm['docs'][0]} из {lm['docs'][1]}; точность "
+                     + ("— (ничего не найдено)" if prec is None else
+                        f"{_fmt(prec)} ({lm['correct']} из {lm['hits']} найденных)")
+                     + (f". {r['note']}" if r["note"] else ""))
+    if lists and any(r["extras"] for r in lists):
+        lines.append("Найдено сверх списка — на листе «Перечни — проверить» отчёта: может быть, тоже правильное.")
+    if not res["questions"]:
+        if res["skipped"]:
+            lines.append(f"Строки эталона пропущены: {len(res['skipped'])} (причины — в отчёте, лист «Итог»).")
+        return lines
     lines.append(f"{'':<24} {'recall@' + str(top):>12} {'MRR@' + str(top):>12}")
     for g, v in m.items():
         p = (prev[1].get(g) if prev else None) or {}

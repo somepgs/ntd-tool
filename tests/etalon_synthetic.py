@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ntd_eval import HEADERS
+from ntd_eval import HEADERS, LIST_HEADERS, LIST_SHEET
 
 MAIN = "ТЕСТ 9.99-999"
 SECTION = "Пожарная безопасность"
@@ -35,7 +35,25 @@ ROWS = [
 ]
 
 
-def write_etalon(path: Path, rows=ROWS) -> Path:
+# Вопрос-перечень (спецификация 11, часть 11.7): одна строка — одно правильное место.
+# № | Раздел | Вопрос | Файл | Место | Начало текста | Вид | Комментарий
+LIST_QUESTION = "склад нефтепродуктов"
+LIST_ROWS = [
+    ["пример", "", "склад", MAIN, "4.1", "", "прямое", "не считается"],
+    ["П1", "", LIST_QUESTION, MAIN, "стр. 1", "Тестовый  документ", "прямое",
+     "заголовок документа: по странице и началу текста (п. 1.1 — тоже стр. 1, но не засчитывается)"],
+    ["П1", "", "", MAIN, "1.1", "", "", "пустой вид — «прямое»; вопрос — из первой строки номера"],
+    ["П1", "", LIST_QUESTION, "docx-версия", "", "1.1 настоящий документ", "прямое", "в DOCX страниц нет"],
+    ["П1", "", LIST_QUESTION, MAIN, "А.1", "", "связано", "«складов ГСМ» — строгий поиск не находит"],
+    ["П1", "", LIST_QUESTION, MAIN, "6.1", "", "связано", "«Резервуары склада»"],
+    ["П1", "", LIST_QUESTION, "переносы", "7.1", "", "связано", "документ, которого нет в ответе"],
+    ["П1", "", LIST_QUESTION, "", "4.1", "", "прямое", "нет файла — пропуск"],
+    ["П1", "", LIST_QUESTION, MAIN, "4.1", "", "прямой", "неизвестный вид — пропуск"],
+]
+
+
+def write_etalon(path: Path, rows=ROWS, lists=None) -> Path:
+    """Эталон на листе «Эталон»; lists — строки листа «Перечни» (None — листа нет)."""
     import openpyxl
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -43,5 +61,10 @@ def write_etalon(path: Path, rows=ROWS) -> Path:
     ws.append(HEADERS)
     for r in rows:
         ws.append(r)
+    if lists is not None:
+        wl = wb.create_sheet(LIST_SHEET)
+        wl.append(LIST_HEADERS)
+        for r in lists:
+            wl.append(r)
     wb.save(path)
     return Path(path)
