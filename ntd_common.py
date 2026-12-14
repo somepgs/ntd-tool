@@ -442,6 +442,15 @@ def section_doc_ids(con, wanted, sections=None) -> tuple:
     return sorted(i for s in found for i in s["ids"]), unknown
 
 
+def section_label(key: str) -> str:
+    """Название раздела по его ключу «папка библиотеки::подпапка» — для сообщений (ключ людям не показываем)."""
+    key = str(key or "")
+    if "::" not in key:
+        return key
+    root, folder = key.rsplit("::", 1)
+    return folder or _folder_name(root)
+
+
 def section_names(sections: list) -> str:
     """«general (214), oil (37)» — для подсказок в терминале."""
     return ", ".join(f"{s['name']} ({s['docs']})" for s in sections) or "нет (индекс пуст)"

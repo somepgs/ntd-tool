@@ -133,6 +133,8 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 }
 .hit-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .nohits { padding: 18px; color: var(--ink-2); font-size: 14px; }
+.nohits-all { display: block; margin-top: 10px; }
+.nohits-all button { margin-left: 6px; }
 
 .tag { font-size: 12px; line-height: 1.35; padding: 1px 7px; border-radius: 3px; border: 1px solid currentColor; white-space: nowrap; }
 .tag.ocr { color: var(--amber); background: var(--amber-wash); }

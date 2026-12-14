@@ -10,6 +10,8 @@
     state: null, docs: null, hits: [], sel: -1, ndocs: 0, limited: false, errors: [], searched: false,
     mode: "words", kind: "", docId: "", clause: "", q: "", lastQ: { q: "", mode: "words" },
     sections: null,   // выбранные разделы библиотеки (ключи); null — все
+    lastSec: "null",  // в каких разделах искал последний поиск (JSON) — чтобы заметить, что выбор поменяли
+    searchSeq: 0,     // номер последнего поиска: ответ на более ранний, пришедший позже, не показываем
     logLines: [], logSeq: 0, jobPoll: null, closed: false,
   };
 
@@ -130,6 +132,8 @@
     S.sections = (sel.length === all.length || (keys.length && !sel.length)) ? null : sel;
   }
   function normalizeSections() {
+    // Пока индекс обновляется, список разделов в нём неполный — выбор не трогаем, иначе он потеряется.
+    if (S.state && S.state.job && S.state.job.running) return;
     const before = JSON.stringify(S.sections);
     setSections(S.sections);
     if (JSON.stringify(S.sections) !== before) saveSectionChoice();
@@ -192,6 +196,18 @@
     if (!act || !act.length) return "";
     return act.map((k) => sectionByKey(k)).filter(Boolean).map((s) => encodeURIComponent(s.name)).join(",");
   }
+  // Выбор разделов поменяли после последнего поиска (на «Документах», по ссылке «Искать в нём»…).
+  const sectionsChanged = () => S.searched && JSON.stringify(activeSections()) !== S.lastSec;
+
+  // Названия разделов, в которых искал последний поиск; "" — искал во всей библиотеке.
+  function searchedSectionNames() {
+    let keys = null;
+    try { keys = JSON.parse(S.lastSec); } catch (e) { keys = null; }
+    if (!Array.isArray(keys) || !keys.length) return "";
+    const names = keys.map((k) => (sectionByKey(k) || {}).name).filter(Boolean);
+    return names.length > 3 ? `выбрано ${names.length}` : names.join(", ");
+  }
+
   function sectionsFromHash(raw) {
     const m = /(?:^|&)sec=([^&]*)/.exec(raw || "");
     if (!m) return null;
@@ -360,6 +376,7 @@
       paintSections($("#where"));
       await fillDocSelect();
       if (S.searched && ($("#q").value.trim() || $("#fclause").value.trim())) doSearch();
+      else if (S.searched) clearResults();
       else updateHash();
     });
     $("#mode").addEventListener("click", (e) => {
@@ -389,6 +406,7 @@
     });
     const hits = $("#hits");
     hits.addEventListener("click", (e) => {
+      if (e.target.closest('button[data-act="search-all"]')) { searchEverywhere(); return; }
       const b = e.target.closest(".hit");
       if (b) select(Number(b.dataset.i));
     });
@@ -432,6 +450,10 @@
     const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched);
     if (changed && (q || S.clause)) {
       await doSearch(Number(params.get("sel") || 0));
+    } else if (q === null && sectionsChanged()) {
+      // Разделы поменяли на другой странице — старые результаты им уже не соответствуют.
+      if (S.lastQ.q || S.clause) await doSearch();
+      else clearResults();
     } else {
       renderHits();
       if (S.hits.length) select(Math.max(0, S.sel), false, false);
@@ -451,9 +473,11 @@
     }
     S.q = q;
     S.lastQ = { q, mode: S.mode };
+    const my = ++S.searchSeq;
     const rsum = $("#rsum");
     rsum.hidden = false;
     const sections = activeSections();
+    S.lastSec = JSON.stringify(sections);
     if (sections && !sections.length) {
       S.searched = true;
       S.errors = ["Не выбран ни один раздел. Отметьте нужные разделы в строке «Где искать» или нажмите «Все»."];
@@ -468,6 +492,7 @@
       q, mode: S.mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
       sections: sections || [],
     });
+    if (my !== S.searchSeq) return;   // пока ждали ответ, начат новый поиск — этот ответ уже не нужен
     S.searched = true;
     if (res.error) {
       S.errors = [res.error];
@@ -484,6 +509,25 @@
     else renderPreviewEmpty();
     if (q && !S.errors.length) remember(q, S.mode);
     updateHash();
+  }
+
+  // Убрать результаты, которые больше не соответствуют условиям поиска.
+  function clearResults() {
+    S.searchSeq++;                     // ответ уже отправленного поиска тоже не нужен
+    S.searched = false; S.hits = []; S.sel = -1; S.errors = [];
+    S.lastQ = { q: "", mode: S.mode };
+    renderHits();
+    renderPreviewEmpty();
+    updateHash();
+  }
+
+  // «Искать во всей библиотеке» — когда в выбранных разделах ничего не нашлось.
+  async function searchEverywhere() {
+    S.sections = null;
+    saveSectionChoice();
+    paintSections($("#where"));
+    await fillDocSelect();
+    doSearch();
   }
 
   function updateHash() {
@@ -517,13 +561,17 @@
       return;
     }
     const n = S.hits.length;
+    const scoped = searchedSectionNames();
     if (!n) {
-      rsum.textContent = "Ничего не найдено.";
-      ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.</li>`;
+      rsum.textContent = scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.";
+      ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.` +
+        (scoped ? `<span class="nohits-all">Искали только в выбранных разделах. <button type="button" data-act="search-all">Искать во всей библиотеке</button></span>` : "") +
+        `</li>`;
       return;
     }
     rsum.textContent = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
       `${plural(S.ndocs, "документе", "документах", "документах")}` +
+      (scoped ? ` — в разделах: ${scoped}` : "") +
       (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
     const manySections = allSections().length > 1;
     ul.innerHTML = S.hits.map((h, i) => {
@@ -665,8 +713,9 @@
   // ======================================================================
   // ДОКУМЕНТЫ
   // ======================================================================
-  async function renderDocs() {
+  async function renderDocs(keepFilter = "") {
     await loadState();
+    if (parseHash().name !== "docs") return;   // пока ждали, открыли другую страницу
     view.innerHTML = `<section class="page">
       <div class="page-head"><h1>Документы</h1>
         <div class="tools">
@@ -679,15 +728,19 @@
       <div id="dlist" class="loading">Загружаю список…</div>
       <p class="note">Статус и обозначение заполняются в реестре Excel: «Статус в РК», «Дата проверки», «Чем подтверждён статус». Сохраните реестр — здесь он обновится сам. Пометку «(авто)» у обозначения уберите, когда проверите его.</p>
     </section>`;
+    const page = $(".page", view);
     const docs = await loadDocs(true);
-    $("#dfilter").addEventListener("input", (e) => drawDocTable(e.target.value));
-    $("#dsecs").addEventListener("click", (e) => {
+    if (!page.isConnected) return;             // пока ждали список, страницу открыли заново — там свои кнопки
+    const filter = $("#dfilter", page);
+    filter.value = keepFilter;
+    filter.addEventListener("input", (e) => drawDocTable(e.target.value));
+    $("#dsecs", page).addEventListener("click", (e) => {
       if (!onSectionClick(e)) return;
-      paintSections($("#dsecs"));
-      drawDocTable($("#dfilter").value);
+      paintSections($("#dsecs", page));
+      drawDocTable(filter.value);
     });
-    view.querySelector(".page").addEventListener("click", onDocsAction);
-    drawDocTable("");
+    page.addEventListener("click", onDocsAction);
+    drawDocTable(keepFilter);
     if (!docs.length) {
       $("#dlist").innerHTML = (S.state && S.state.index_exists === false)
         ? `<div class="empty"><h2>Документов пока нет</h2><p>Укажите папку с нормативами в <a href="#/settings">настройках</a> и обновите <a href="#/index">индекс</a>.</p></div>`
@@ -731,8 +784,8 @@
     if (secs.length > 1) {
       const known = new Set(secs.map((s) => s.key));
       const group = (name, path, ds, total) => `<tbody class="grp"><tr class="grp-h"><th colspan="8">` +
-        `<span class="g-name">${esc(name)}</span><span class="g-cnt">${f ? `${ds.length} из ${total}` : total} ` +
-        `${plural(total, "документ", "документа", "документов")}</span>${path ? `<span class="g-path">${esc(path)}</span>` : ""}</th></tr>` +
+        `<span class="g-name">${esc(name)}</span><span class="g-cnt">${f ? `${ds.length} из ${total} ` +
+        plural(total, "документа", "документов", "документов") : `${total} ` + plural(total, "документ", "документа", "документов")}</span>${path ? `<span class="g-path">${esc(path)}</span>` : ""}</th></tr>` +
         ds.map(row).join("") + `</tbody>`;
       body = secs.map((s) => {
         const ds = docs.filter((d) => d.section === s.key);
@@ -757,7 +810,7 @@
     else if (act === "find") {
       includeSectionOf(id);
       S.docId = String(id);
-      S.searched = false; S.hits = []; S.sel = -1;
+      S.searched = false; S.hits = []; S.sel = -1; S.searchSeq++;
       location.hash = "#/search";
       setTimeout(() => { const q = $("#q"); if (q) q.focus(); }, 50);
     } else if (act === "open") {
@@ -854,7 +907,11 @@
         : d.exit_code === 2 ? "Индекс обновлён, но часть файлов не открылась — смотрите журнал"
         : "Индексация завершилась с ошибкой — смотрите журнал";
       toast(msg, d.exit_code !== 0 && d.exit_code !== 2);
-      if (parseHash().name === "index") renderIndex();
+      // Разделы и документы могли поменяться — обновить открытую страницу.
+      const page = parseHash().name;
+      if (page === "index") renderIndex();
+      else if (page === "search") { drawWhere(); fillDocSelect(); }
+      else if (page === "docs") renderDocs($("#dfilter") ? $("#dfilter").value : "");
     }
   }
 

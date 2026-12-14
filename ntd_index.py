@@ -717,7 +717,8 @@ def main(argv=None) -> int:
     bad = [str(p) for p in st.library if not p.is_dir()]
     if bad:
         raise NtdError("Папка с нормативами не найдена: " + "; ".join(bad) +
-                       f"\nИсправьте путь в {st.config_path.name} (строка library = ...).")
+                       "\nУберите её в окне программы («Настройки» → «Папки библиотеки» → «Убрать») "
+                       f"или исправьте путь в {st.config_path.name} (строка library = ...).")
 
     ocr_on, langs, tessdata, ocr_note = ocr_plan(st)
     if args.no_ocr:
@@ -731,9 +732,9 @@ def main(argv=None) -> int:
     # --force без --only пересоздаёт индекс целиком; с --only — переиндексирует только выбранные файлы
     con = connect_db(st, create=True, rebuild=args.force and not args.only)
     files = collect_files(st, args.only)
-    known = {r["path"]: r for r in con.execute("SELECT id, path, size, mtime FROM docs")}
+    known = {r["path"]: r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
     failed = {r["path"]: r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
-    todo, skipped_failed = [], []
+    todo, skipped_failed, moved = [], [], 0
     for root, p in files:
         try:
             s = p.stat()
@@ -746,6 +747,12 @@ def main(argv=None) -> int:
         k = known.get(str(p))
         if args.force or args.ocr_all or k is None or k["size"] != s.st_size or k["mtime"] != int(s.st_mtime):
             todo.append((root, p, s.st_size, int(s.st_mtime)))
+        elif (k["root"], k["relpath"]) != (str(root), str(p.relative_to(root))):
+            # Список папок библиотеки изменился (например, добавлена папка выше): файл тот же,
+            # перечитывать его не нужно — только запомнить, в какой папке и в каком разделе он теперь.
+            con.execute("UPDATE docs SET root=?, relpath=? WHERE id=?", (str(root), str(p.relative_to(root)), k["id"]))
+            moved += 1
+    con.commit()
     removed = []
     if not args.only:
         present = {str(p) for _, p in files}
@@ -756,6 +763,9 @@ def main(argv=None) -> int:
 
     print(f"Библиотека: {'; '.join(str(p) for p in st.library)}")
     print(f"Файлов: {len(files)} | к индексации: {len(todo)} | удалено из индекса: {len(removed)}")
+    if moved:
+        print(f"Папки библиотеки изменились: разделы уточнены у {moved} "
+              f"{'документа' if moved % 10 == 1 and moved % 100 != 11 else 'документов'} (без перечитывания)")
     if skipped_failed:
         print(f"Пропущено файлов, которые не открылись в прошлый раз и с тех пор не менялись: "
               f"{len(skipped_failed)} (список — в index_log.txt; повторить: ключ --force)")

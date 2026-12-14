@@ -44,7 +44,8 @@ from pathlib import Path
 
 from ntd_common import (CONFIG_EXAMPLE, TOOL_DIR, NtdError, connect_db, doc_labels, highlight_ranges,
                         latest_indexed, list_sections, load_settings, make_snippet, ocr_plan, parse_query,
-                        read_registry, resolve_path, section_doc_ids, spans_list, status_info, token_matcher)
+                        read_registry, resolve_path, section_doc_ids, section_label, spans_list, status_info,
+                        token_matcher)
 from ntd_search import KIND_LABEL, doc_report, esc_hl, location, render_region, run_search
 
 try:
@@ -251,7 +252,9 @@ def save_library(st, value, check=None) -> list:
     path = st.config_path
     src = path if path.exists() else path.with_name(CONFIG_EXAMPLE)   # нет config.ini — берём шаблон с пояснениями
     text = src.read_text(encoding="utf-8-sig") if src.exists() else "[paths]\n"
-    rx = re.compile(r"(?m)^[ \t]*library[ \t]*=.*$")
+    # Строка library в любом написании, которое понимает configparser («Library =», «library:»),
+    # вместе со строками-продолжениями (значение, перенесённое на следующие строки с отступом).
+    rx = re.compile(r"(?mi)^[ \t]*library[ \t]*[=:].*(?:\n[ \t]+[^\s;#].*)*$")
     if rx.search(text):
         text = rx.sub(lambda m: line, text, count=1)
     elif re.search(r"(?m)^\[paths\][ \t]*$", text):
@@ -294,9 +297,19 @@ def add_library_folder(st, folder: str) -> tuple:
             raise NtdError(f"Папка {new} уже входит в папку библиотеки {raw}: её документы и так просматриваются, "
                            "а подпапки первого уровня становятся разделами. Добавлять её не нужно.")
         (dropped if _is_inside(cur, path) else keep).append(raw)
+    # Ни одной папки из списка нет на диске — это папка-пример из шаблона (первый запуск) или старый путь:
+    # новая папка её заменяет, иначе индекс не обновится. Если хоть одна папка есть, остальные не трогаем
+    # (сетевой диск мог быть временно отключён) — убрать их можно кнопкой «Убрать».
+    absent = [raw for raw in keep if not resolve_path(raw).is_dir()]
+    if keep and len(absent) == len(keep):
+        keep = []
     parts = save_library(st, keep + [new], check=[new])
-    note = ("Убрано из списка, потому что входит в добавленную папку: " + "; ".join(dropped)) if dropped else ""
-    return parts, note
+    notes = []
+    if absent and not keep:
+        notes.append("Заменена папка, которой нет на диске: " + "; ".join(absent))
+    if dropped:
+        notes.append("Убрано из списка, потому что входит в добавленную папку: " + "; ".join(dropped))
+    return parts, ". ".join(notes)
 
 
 def remove_library_folder(st, folder: str) -> list:
@@ -706,9 +719,12 @@ class Handler(BaseHTTPRequestHandler):
             sections = list_sections(con, self.app.st.library)
             sec_ids, unknown = section_doc_ids(con, wanted, sections)
             if sec_ids is not None and not sec_ids:
-                return self._json({"errors": ["Выбранных разделов нет в индексе: " + ", ".join(unknown) +
-                                              ". Нажмите «Все» в строке «Где искать» или отметьте разделы заново."],
-                                   "hits": []})
+                names = ", ".join(dict.fromkeys(section_label(x) for x in unknown))
+                msg = (f"Выбранные разделы ещё не прочитаны: {names}. Идёт обновление индекса — дождитесь его "
+                       "окончания или нажмите «Все» в строке «Где искать»." if self.app.job.running else
+                       f"Выбранных разделов нет в индексе: {names}. Нажмите «Все» в строке «Где искать» "
+                       "или отметьте разделы заново.")
+                return self._json({"errors": [msg], "hits": []})
             if sec_ids is not None:
                 ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
             hits = run_search(con, q, limit, kind, ids=ids)

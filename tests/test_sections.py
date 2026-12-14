@@ -10,10 +10,12 @@ import shutil
 import sqlite3
 
 import pytest
-from conftest import MAIN_PDF, run_tool
+from conftest import MAIN_PDF, run_tool, write_config
 from test_web import jcall, start_server, stop_server
 
-from ntd_common import SCHEMA_SQL, list_sections, load_settings, match_sections, section_doc_ids, section_folder
+from ntd_common import (SCHEMA_SQL, connect_db, list_sections, load_settings, match_sections, section_doc_ids,
+                        section_folder)
+from ntd_web import add_library_folder, remove_library_folder
 
 FIRE = "Пожарная безопасность"
 
@@ -168,6 +170,12 @@ def test_sections_by_name_and_unknown_section(app):
     assert r["hits"] == [] and "раздел" in " ".join(r["errors"]).lower()
 
 
+def test_unknown_section_error_shows_a_readable_name(app):
+    r = search(app, q="резервуаров", sections=["C:\\ai\\norm::oil"])  # ключ раздела, которого нет в индексе
+    err = " ".join(r["errors"])
+    assert r["hits"] == [] and "oil" in err and "::" not in err and "norm" not in err
+
+
 # --- терминал -----------------------------------------------------------------
 def test_terminal_search_in_sections(ws):
     rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--section", FIRE, "--no-html", "резервуаров")
@@ -237,3 +245,81 @@ def test_adding_a_parent_folder_replaces_its_subfolder(settings_app, tmp_path):
     assert code == 200, r
     assert library_line(cfg) == f"library = {lib.parent}"
     assert str(lib) in r["note"]
+
+
+def make_cfg(tmp_path, library_line):
+    """config.ini с произвольной строкой папок — как будто пользователь правил файл сам."""
+    cfg = write_config(tmp_path / "config.ini", "X", tmp_path)
+    text = cfg.read_text(encoding="utf-8").replace("library = X", library_line)
+    cfg.write_text(text, encoding="utf-8")
+    return cfg
+
+
+def test_first_folder_replaces_the_template_folder_that_does_not_exist(tmp_path):
+    # Первый запуск: config.ini из шаблона, там папка-пример, которой нет на диске.
+    real = tmp_path / "НТД"
+    real.mkdir()
+    cfg = make_cfg(tmp_path, f"library = {tmp_path / 'нет такой'}")
+    parts, note = add_library_folder(load_settings(cfg), str(real))
+    assert parts == [str(real)]
+    assert library_line(cfg) == f"library = {real}"
+    assert "нет такой" in note and "нет на диске" in note
+    # Если хотя бы одна папка из списка есть, ничего не выбрасывается без спроса.
+    other = tmp_path / "НПА"
+    other.mkdir()
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace(f"library = {real}",
+                   f"library = {real} | {tmp_path / 'сетевой диск'}"), encoding="utf-8")
+    parts, note = add_library_folder(load_settings(cfg), str(other))
+    assert parts == [str(real), str(tmp_path / "сетевой диск"), str(other)] and not note
+
+
+@pytest.mark.parametrize("line", ["Library = {a}", "library: {a}", "  LIBRARY={a}"])
+def test_library_line_is_found_in_any_spelling(tmp_path, line):
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir(), b.mkdir()
+    cfg = make_cfg(tmp_path, line.format(a=a))
+    add_library_folder(load_settings(cfg), str(b))
+    lines = [x for x in cfg.read_text(encoding="utf-8").splitlines() if x.strip().lower().startswith("library")]
+    assert lines == [f"library = {a} | {b}"]
+    assert load_settings(cfg).library_raw == [str(a), str(b)]
+
+
+def test_library_value_on_several_lines_is_replaced_whole(tmp_path):
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir(), b.mkdir()
+    cfg = make_cfg(tmp_path, f"library = {a} |\n    {b}")
+    assert load_settings(cfg).library_raw == [str(a), str(b)]
+    remove_library_folder(load_settings(cfg), str(b))
+    text = cfg.read_text(encoding="utf-8")
+    assert f"library = {a}\n" in text and str(b) not in text
+    assert load_settings(cfg).library_raw == [str(a)]
+
+
+def test_sections_follow_a_changed_folder_list_without_rebuilding(tmp_path):
+    # Была папка norm/oil, стала norm: уже прочитанные документы переезжают в новые разделы
+    # при обычном обновлении индекса, без пересоздания.
+    norm = tmp_path / "norm"
+    for rel in ("oil/rus/a.txt", "oil/kz/b.txt", "general/g.txt"):
+        f = norm / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("Резервуары для нефтепродуктов. Тестовый текст " + rel, encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    cfg = write_config(work / "config.ini", norm / "oil", work, ocr=False)
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    st = load_settings(cfg)
+    con = connect_db(st)
+    assert sorted(s["name"] for s in list_sections(con, st.library)) == ["kz", "rus"]
+    con.close()
+    add_library_folder(st, str(norm))
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    assert "к индексации: 1" in out                                   # заново читается только новый файл
+    st = load_settings(cfg)
+    con = connect_db(st)
+    secs = {s["name"]: s for s in list_sections(con, st.library)}
+    rel = sorted(r[0].replace("\\", "/") for r in con.execute("SELECT relpath FROM docs"))
+    con.close()
+    assert sorted(secs) == ["general", "oil"] and secs["oil"]["docs"] == 2
+    assert rel == ["general/g.txt", "oil/kz/b.txt", "oil/rus/a.txt"]
