@@ -29,12 +29,14 @@ import re
 import sqlite3
 import sys
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, NtdError,
+from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, NtdError, Query,
                         connect_db, doc_labels, highlight_ranges, list_sections, load_settings, make_snippet,
                         match_sections, now_human, now_stamp, open_file, parse_query, path_key, pdf_link, read_registry,
-                        safe_filename, section_names, setup_console, spans_list, status_info, token_matcher)
+                        safe_filename, section_doc_ids, section_label, section_names, setup_console, spans_list,
+                        status_info, token_matcher)
 
 try:
     import pymupdf
@@ -138,6 +140,121 @@ def location(h) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Единый поиск: окно, терминал и эталон (спецификация 10)
+# ---------------------------------------------------------------------------
+SOURCE = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
+          "table": "таблица, извлечена автоматически — сверить"}
+EXT_SOURCE = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX"}
+
+
+@dataclass
+class SearchRequest:
+    """Запрос поиска — одно описание для окна, терминала и эталона."""
+    text: str = ""                      # слова, фразы, ИЛИ, исключения, «док:», «п:», «re:»
+    regex: str | None = None            # шаблон (режим «шаблон» окна и эталона, ключ --regex)
+    doc: str | None = None              # текст в имени или обозначении документа (ключ --doc)
+    clause: str | None = None           # номер пункта
+    sections: list = field(default_factory=list)   # разделы — ключи или названия; пусто — вся библиотека
+    doc_ids: list | None = None         # только эти документы (None — все)
+    kind: str | None = None             # text / ocr / table
+    limit: int = 50
+
+
+@dataclass
+class SearchResult:
+    """
+    Результат поиска — данные, а не HTML. Найденный фрагмент (hits[i]) — строка индекса (id, doc_id, page,
+    page_end, clause, kind, text, spans, path, relpath, name, title, ext, score) и то, что из неё следует:
+    ranges — позиции подсветки в text; label, sub — подписи документа; entry — строка реестра; level,
+    status — статус в РК; loc — место (страница, пункт); source — откуда текст и пометка «сверить»;
+    cite — текст цитаты; section — {key, name}.
+    """
+    query: Query | None = None
+    hits: list = field(default_factory=list)
+    errors: list = field(default_factory=list)   # поиска не было: ошибка в запросе или нет разделов
+    note: str = ""                              # искали, но не во всех выбранных разделах
+    missing: list = field(default_factory=list)  # выбранные разделы, которых нет в индексе
+    empty: bool = False                         # пустой запрос
+    limited: bool = False                       # найдено не меньше limit — показаны лучшие
+
+    @property
+    def docs(self) -> int:
+        return len({h["doc_id"] for h in self.hits})
+
+
+def cite_text(text: str, label: str, sub: str, loc: str, status: str) -> str:
+    """Текст цитаты — один для окна, HTML-отчёта и терминала: с файлом, местом и напоминанием сверить."""
+    return (f"«{text}»\n— файл «{label}»" + (f" ({sub})" if sub else "") + f", {loc}.\n"
+            f"[Сверить с оригиналом. Статус документа: {status}.]")
+
+
+def source_of(h) -> str:
+    """Откуда текст фрагмента; у распознанного и извлечённого автоматически — «сверить»."""
+    return SOURCE.get(h["kind"]) or EXT_SOURCE.get(h["ext"], "текстовый файл")
+
+
+def missing_sections_text(names: list, indexing: bool, searched: bool) -> str:
+    """Пояснение про выбранные разделы, которых нет в индексе. indexing — идёт обновление индекса (окно)."""
+    listed, one = ", ".join(names), len(names) == 1
+    if not searched:
+        return (f"Выбранные разделы ещё не прочитаны: {listed}. Идёт обновление индекса — дождитесь его "
+                "окончания или нажмите «Все» в строке «Где искать»." if indexing else
+                f"Выбранных разделов нет в индексе: {listed}. Нажмите «Все» в строке «Где искать» "
+                "или отметьте разделы заново.")
+    if indexing:
+        return (f"Раздел «{listed}» ещё не прочитан, в нём не искали" if one else
+                f"Разделы ещё не прочитаны, в них не искали: {listed}") + " — поиск повторится после обновления индекса."
+    return (f"Раздела «{listed}» нет в индексе, в нём не искали." if one else
+            f"Разделов нет в индексе, в них не искали: {listed}.")
+
+
+def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> SearchResult:
+    """
+    Поиск целиком: разбор запроса, разделы → документы (отсутствующие разделы — по одним правилам),
+    поиск (run_search), подсветка, подписи и статус документа, место, пометка источника, текст цитаты.
+    reg — статусы из реестра (None — прочитать); indexing — идёт обновление индекса (меняет только текст
+    пояснения про разделы).
+    """
+    q = parse_query(req.text or "", regex=req.regex or None, doc=req.doc or None, clause=req.clause or None)
+    res = SearchResult(query=q)
+    if q.errors:
+        res.errors = list(q.errors)
+        return res
+    if q.is_empty():
+        res.empty = True
+        return res
+    sections = list_sections(con, st.library)
+    sec_ids, unknown = section_doc_ids(con, req.sections, sections)
+    res.missing = list(dict.fromkeys(section_label(x) for x in unknown))
+    if sec_ids is not None and not sec_ids:
+        res.errors = [missing_sections_text(res.missing, indexing, searched=False)]
+        return res
+    if sec_ids is not None and res.missing:
+        res.note = missing_sections_text(res.missing, indexing, searched=True)
+    ids = req.doc_ids
+    if sec_ids is not None:
+        ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
+    try:
+        rows = run_search(con, q, req.limit, req.kind, ids=ids)
+    except sqlite3.OperationalError as e:
+        res.errors = [f"Запрос не разобран ({e}). Проверьте кавычки и знаки."]
+        return res
+    reg = read_registry(st) if reg is None else reg
+    sec_of = {i: {"key": s["key"], "name": s["name"]} for s in sections for i in s["ids"]}
+    for h in rows:
+        entry = reg.get(path_key(h["path"])) or {}
+        level, status = status_info(entry)
+        label, sub = doc_labels(h["name"], h["title"], entry)
+        loc = location(h)
+        h.update(ranges=highlight_ranges(h["text"], q), entry=entry, level=level, status=status, label=label,
+                 sub=sub, loc=loc, source=source_of(h), cite=cite_text(h["text"], label, sub, loc, status),
+                 section=sec_of.get(h["doc_id"], {"key": "", "name": ""}))
+    res.hits = rows
+    res.limited = len(rows) >= req.limit
+    return res
+
+
+# ---------------------------------------------------------------------------
 # Вывод в терминал
 # ---------------------------------------------------------------------------
 def colorize(text: str, ranges, a: int, b: int) -> str:
@@ -153,20 +270,17 @@ def colorize(text: str, ranges, a: int, b: int) -> str:
     return "".join(out)
 
 
-def print_hits(hits, q, reg, show: int = 10) -> None:
+def print_hits(res: SearchResult, show: int = 10) -> None:
+    hits = res.hits
     for i, h in enumerate(hits[:show], 1):
-        text = h["text"]
-        rng = highlight_ranges(text, q)
+        text, rng = h["text"], h["ranges"]
         a, b = make_snippet(text, rng, 360)
         snip = ("…" if a > 0 else "") + colorize(text, rng, a, b) + ("…" if b < len(text) else "")
-        entry = reg.get(path_key(h["path"]))
-        lvl, label = status_info(entry)
-        main_label, sub = doc_labels(h["name"], h["title"], entry)
-        col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(lvl, ANSI_DIM)
+        col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(h["level"], ANSI_DIM)
         kind = f"  [{KIND_LABEL[h['kind']]}]" if h["kind"] in KIND_LABEL else ""
-        print(f"\n{ANSI_BOLD}[{i}] {main_label}{ANSI_RESET} — {location(h)}{kind}  "
-              f"{col}({label}){ANSI_RESET}")
-        print(f"{ANSI_DIM}    {h['relpath']}" + (f" · {sub}" if sub else "") + ANSI_RESET)
+        print(f"\n{ANSI_BOLD}[{i}] {h['label']}{ANSI_RESET} — {h['loc']}{kind}  "
+              f"{col}({h['status']}){ANSI_RESET}")
+        print(f"{ANSI_DIM}    {h['relpath']}" + (f" · {h['sub']}" if h["sub"] else "") + ANSI_RESET)
         print("    " + snip.replace("\n", "\n    "))
     if len(hits) > show:
         print(f"\n… и ещё {len(hits) - show}. Все результаты — в HTML-отчёте.")
@@ -277,7 +391,8 @@ def html_page(title: str, subtitle: str, body: str) -> str:
             f"<div>{subtitle}</div></header><div class='wrap'>{body}</div></body></html>")
 
 
-def build_html(hits, q, query_text: str, reg, st, with_images: bool = True) -> Path:
+def build_html(res: SearchResult, query_text: str, st, with_images: bool = True) -> Path:
+    hits, q = res.hits, res.query
     cache, parts = {}, []
     parts.append("<div class='note'><b>Это автоматический поиск.</b> Цитату для работы сверяйте по "
                  "оригиналу (картинка страницы ниже и ссылка открывают PDF). Номер пункта определён "
@@ -297,20 +412,14 @@ def build_html(hits, q, query_text: str, reg, st, with_images: bool = True) -> P
         parts.append("<div class='box'>Ничего не найдено. Попробуйте меньше слов, другое слово или "
                      "окончание со звёздочкой (молниезащит*).</div>")
     for i, h in enumerate(hits, 1):
-        text = h["text"]
-        rng = highlight_ranges(text, q)
+        text, rng = h["text"], h["ranges"]
         a, b = make_snippet(text, rng, 700)
         snip = ("…" if a else "") + esc_hl(text[a:b], [(x - a, y - a) for x, y in rng if x >= a and y <= b]) + \
                ("…" if b < len(text) else "")
-        entry = reg.get(path_key(h["path"]))
-        lvl, label = status_info(entry)
-        title, sub = doc_labels(h["name"], h["title"], entry)
+        lvl, label, title, sub, loc, cite = h["level"], h["status"], h["label"], h["sub"], h["loc"], h["cite"]
         link = pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
         kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
                 if h["kind"] in KIND_LABEL else "")
-        loc = location(h)
-        cite = (f"«{text}»\n— файл «{title}»" + (f" ({sub})" if sub else "") + f", {loc}.\n"
-                f"[Сверить с оригиналом. Статус документа: {label}.]")
         parts.append(f"<div class='hit' id='h{i}'><div class='meta'><b>{i}.</b> "
                      f"<a href='{html.escape(link)}' title='Открыть файл'><b>{html.escape(title)}</b></a>"
                      f" — {html.escape(loc)}{kind}<span class='badge st-{lvl}'>{html.escape(label)}</span></div>"
@@ -431,20 +540,19 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
 # ---------------------------------------------------------------------------
 # Основная логика
 # ---------------------------------------------------------------------------
-def do_search(con, st, text: str, args, reg, ids=None) -> None:
-    q = parse_query(text, regex=args.regex, doc=args.doc, clause=args.clause)
-    for e in q.errors:
+def do_search(con, st, text: str, args, reg, sections=None) -> None:
+    """Поиск из терминала: аргументы → SearchRequest → единый поиск → вывод и HTML-отчёт."""
+    limit = args.limit or st.max_results
+    res = search(con, st, SearchRequest(text=text, regex=args.regex, doc=args.doc, clause=args.clause,
+                                        sections=list(sections or []), kind=args.kind, limit=limit), reg=reg)
+    for e in res.errors:
         print("! " + e)
-    if q.errors:
+    if res.errors:
         return
-    if q.is_empty():
+    if res.empty:
         print("Пустой запрос. Подсказка: ?")
         return
-    try:
-        hits = run_search(con, q, args.limit or st.max_results, args.kind, ids=ids)
-    except sqlite3.OperationalError as e:
-        print(f"! Не удалось выполнить запрос ({e}). Проверьте кавычки и знаки в запросе.")
-        return
+    q = res.query
     shown = text or (f"re: {args.regex}" if args.regex else "") or ""
     if q.doc_filter and "док:" not in shown:
         shown += f"  [док: {q.doc_filter}]"
@@ -452,17 +560,19 @@ def do_search(con, st, text: str, args, reg, ids=None) -> None:
         shown += f"  [п. {q.clause}]"
     if getattr(args, "section_names", ""):
         shown += f"  [разделы: {args.section_names}]"
-    print(f"\nНайдено: {len(hits)}" + (" (показаны лучшие)" if len(hits) >= (args.limit or st.max_results) else ""))
-    print_hits(hits, q, reg)
+    if res.note:
+        print("! " + res.note)
+    print(f"\nНайдено: {len(res.hits)}" + (" (показаны лучшие)" if res.limited else ""))
+    print_hits(res)
     if not args.no_html:
-        path = build_html(hits, q, shown.strip(), reg, st, with_images=not args.no_images)
+        path = build_html(res, shown.strip(), st, with_images=not args.no_images)
         print(f"\nHTML-отчёт: {path}")
         if st.open_report and not args.no_open:
             open_file(path)
 
 
-def main(argv=None) -> int:
-    setup_console()
+def cli_args(argv=None):
+    """Ключи командной строки терминала."""
     ap = argparse.ArgumentParser(description="Поиск по индексу НТД. Без параметров — интерактивный режим.")
     ap.add_argument("query", nargs="*", help="поисковый запрос")
     ap.add_argument("-r", "--regex", help="регулярное выражение (числа, шаблоны)")
@@ -483,12 +593,19 @@ def main(argv=None) -> int:
     if bad:
         ap.error("неизвестные параметры: " + " ".join(bad))
     args.query = list(args.query) + unknown     # «-слово» (исключение) попадает сюда
+    return args
+
+
+def main(argv=None) -> int:
+    setup_console()
+    args = cli_args(argv)
 
     st = load_settings(args.config)
     con = connect_db(st)
     reg = read_registry(st)
     ids, chosen = pick_sections(con, st, args.section)
     args.section_names = ", ".join(s["name"] for s in chosen)
+    keys = [s["key"] for s in chosen]
     if args.list:
         list_docs(con, reg, ids, st)
         return 0
@@ -501,7 +618,7 @@ def main(argv=None) -> int:
         return 0
     text = " ".join(args.query).strip()
     if text or args.regex or args.clause:
-        do_search(con, st, text, args, reg, ids)
+        do_search(con, st, text, args, reg, keys)
         return 0
     n_docs = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
     print(f"Поиск по НТД — в индексе документов: {n_docs}.")
@@ -520,7 +637,7 @@ def main(argv=None) -> int:
             print(HELP_TEXT)
             continue
         reg = read_registry(st)          # реестр могли поправить в Excel — перечитываем
-        do_search(con, st, s, args, reg, ids)
+        do_search(con, st, s, args, reg, keys)
         print()
     return 0
 
