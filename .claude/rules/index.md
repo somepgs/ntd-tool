@@ -20,3 +20,6 @@ paths:
 - Тестовые документы — только генератор `tests/make_test_docs.py`; реальные документы в репозиторий не класть
   (настоящие нормы для эталона — в папке проекта `etalon/`, [ADR 0013](../../docs/decisions/0013-nastoyashchie-normy-dlya-etalona.md)).
 - Битый файл не должен останавливать индексацию.
+- Поиск — только через `ntd_search.search` (`SearchRequest` → `SearchResult`): окно, терминал и эталон не
+  собирают запрос, разделы, подсветку и цитату сами. Новое поле поиска — в `SearchRequest`/`search`
+  ([спецификация 10](../../docs/specs/10-edinyy-poisk.md)); проверяет `tests/test_unified_search.py`.

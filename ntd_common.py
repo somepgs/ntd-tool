@@ -34,7 +34,7 @@ TOOL_DIR = Path(__file__).resolve().parent
 SCHEMA_VERSION = "2"   # 2 — таблица fingerprints (отпечатки файлов, спецификация 07)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0.dev0"
 
 
 def version_label(v: str = APP_VERSION) -> str:

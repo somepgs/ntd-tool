@@ -7,10 +7,9 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from ntd_common import (TOOL_DIR, NtdError, doc_labels, highlight_ranges, latest_indexed, list_sections,
-                        make_snippet, ocr_plan, parse_query, path_key, section_doc_ids, section_label, spans_list,
-                        status_info, token_matcher, version_label)
-from ntd_search import KIND_LABEL, esc_hl, location, render_region, run_search
+from ntd_common import (TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet, ocr_plan,
+                        parse_query, path_key, spans_list, status_info, token_matcher, version_label)
+from ntd_search import SearchRequest, esc_hl, render_region, search
 
 try:
     import pymupdf
@@ -61,83 +60,43 @@ def api_docs(req, qs):
 
 
 def api_search(req, b):
+    """JSON окна → SearchRequest → единый поиск (спецификация 10) → JSON. HTML-разметка подсветки — здесь."""
     text = str(b.get("q") or "").strip()
-    mode = "re" if b.get("mode") == "re" else "words"
-    clause = str(b.get("clause") or "").strip() or None
-    q = parse_query("" if mode == "re" else text, regex=(text or None) if mode == "re" else None,
-                    clause=clause)
-    if q.errors:
-        return req.reply({"errors": q.errors, "hits": []})
-    if q.is_empty():
-        return req.reply({"errors": ["Введите, что найти: слова, фразу в кавычках или номер пункта."],
-                          "hits": []})
+    regex_mode = b.get("mode") == "re"
     ids = b.get("doc_ids")
-    ids = [int(x) for x in ids] if isinstance(ids, list) and ids else None
-    kind = b.get("kind") if b.get("kind") in ("text", "ocr", "table") else None
-    limit = max(5, min(int(b.get("limit") or req.app.st.max_results), 500))
     wanted = b.get("sections")
-    wanted = [str(x) for x in wanted if str(x).strip()] if isinstance(wanted, list) else []
+    r = SearchRequest(
+        text="" if regex_mode else text, regex=(text or None) if regex_mode else None,
+        clause=str(b.get("clause") or "").strip() or None,
+        sections=[str(x) for x in wanted if str(x).strip()] if isinstance(wanted, list) else [],
+        doc_ids=[int(x) for x in ids] if isinstance(ids, list) and ids else None,
+        kind=b.get("kind") if b.get("kind") in ("text", "ocr", "table") else None,
+        limit=max(5, min(int(b.get("limit") or req.app.st.max_results), 500)))
     con = req.app.db()
     try:
-        sections = list_sections(con, req.app.st.library)
-        sec_ids, unknown = section_doc_ids(con, wanted, sections)
-        if sec_ids is not None and not sec_ids:
-            names = ", ".join(dict.fromkeys(section_label(x) for x in unknown))
-            msg = (f"Выбранные разделы ещё не прочитаны: {names}. Идёт обновление индекса — дождитесь его "
-                   "окончания или нажмите «Все» в строке «Где искать»." if req.app.job.running else
-                   f"Выбранных разделов нет в индексе: {names}. Нажмите «Все» в строке «Где искать» "
-                   "или отметьте разделы заново.")
-            return req.reply({"errors": [msg], "hits": []})
-        note = ""
-        if sec_ids is not None and unknown:
-            # Часть выбранных разделов есть, часть — нет: ищем в тех, что есть, и говорим, где не искали.
-            names = list(dict.fromkeys(section_label(x) for x in unknown))
-            one, listed = len(names) == 1, ", ".join(names)
-            if req.app.job.running:
-                note = (f"Раздел «{listed}» ещё не прочитан, в нём не искали" if one else
-                        f"Разделы ещё не прочитаны, в них не искали: {listed}") + \
-                    " — поиск повторится после обновления индекса."
-            else:
-                note = (f"Раздела «{listed}» нет в индексе, в нём не искали." if one else
-                        f"Разделов нет в индексе, в них не искали: {listed}.")
-        if sec_ids is not None:
-            ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
-        hits = run_search(con, q, limit, kind, ids=ids)
-    except sqlite3.OperationalError as e:
-        return req.reply({"errors": [f"Запрос не разобран ({e}). Проверьте кавычки и знаки."], "hits": []})
+        res = search(con, req.app.st, r, reg=req.app.registry(), indexing=req.app.job.running)
     finally:
         con.close()
-    reg = req.app.registry()
-    sec_of = {i: {"key": s["key"], "name": s["name"]} for s in sections for i in s["ids"]}
+    if res.empty:
+        return req.reply({"errors": ["Введите, что найти: слова, фразу в кавычках или номер пункта."], "hits": []})
+    if res.errors:
+        return req.reply({"errors": res.errors, "hits": []})
     out = []
-    for h in hits:
-        t = h["text"]
-        rng = highlight_ranges(t, q)
+    for h in res.hits:
+        t, rng = h["text"], h["ranges"]
         a, z = make_snippet(t, rng, 420)
         snip = ("…" if a else "") + esc_hl(t[a:z], [(x - a, y - a) for x, y in rng if x >= a and y <= z]) + \
                ("…" if z < len(t) else "")
-        entry = reg.get(path_key(h["path"])) or {}
-        lvl, label = status_info(entry)
-        main, sub = doc_labels(h["name"], h["title"], entry)
-        loc = location(h)
-        if h["kind"] in KIND_LABEL:
-            source = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
-                      "table": "таблица, извлечена автоматически — сверить"}[h["kind"]]
-        else:
-            source = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX"}.get(h["ext"], "текстовый файл")
-        cite = (f"«{t}»\n— файл «{main}»" + (f" ({sub})" if sub else "") + f", {loc}.\n"
-                f"[Сверить с оригиналом. Статус документа: {label}.]")
+        entry = h["entry"]
         spans = spans_list(h["spans"]) if h["ext"] == ".pdf" else []
-        out.append({"id": h["id"], "doc_id": h["doc_id"], "label": main, "sub": sub, "relpath": h["relpath"],
-                    "ext": h["ext"], "page": h["page"] or 0, "page_end": h["page_end"] or 0,
-                    "clause": h["clause"] or "", "loc": loc, "kind": h["kind"], "source": source,
-                    "status": {"level": lvl, "label": label, "text": entry.get("status") or "не проверен",
+        out.append({"id": h["id"], "doc_id": h["doc_id"], "label": h["label"], "sub": h["sub"],
+                    "relpath": h["relpath"], "ext": h["ext"], "page": h["page"] or 0, "page_end": h["page_end"] or 0,
+                    "clause": h["clause"] or "", "loc": h["loc"], "kind": h["kind"], "source": h["source"],
+                    "status": {"level": h["level"], "label": h["status"], "text": entry.get("status") or "не проверен",
                                "date": entry.get("date", ""), "from": entry.get("source", "")},
-                    "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": cite,
-                    "images": [s[0] for s in spans[:2]],
-                    "section": sec_of.get(h["doc_id"], {"key": "", "name": ""})})
-    return req.reply({"hits": out, "limited": len(hits) >= limit,
-                      "docs": len({h["doc_id"] for h in hits}), "note": note})
+                    "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": h["cite"],
+                    "images": [s[0] for s in spans[:2]], "section": h["section"]})
+    return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note})
 
 
 def api_snapshot(req, qs):

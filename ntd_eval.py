@@ -27,14 +27,13 @@ from __future__ import annotations
 import argparse
 import csv
 import re
-import sqlite3
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ntd_common import (NtdError, connect_db, load_settings, now_human, now_stamp, open_file, parse_query,
-                        section_doc_ids, setup_console)
-from ntd_search import location, run_search
+from ntd_common import (NtdError, connect_db, load_settings, now_human, now_stamp, open_file, read_registry,
+                        setup_console)
+from ntd_search import SearchRequest, location, search
 
 HEADERS = ["№", "Раздел", "Вопрос — как вы бы искали", "Режим", "Файл 1", "Пункт 1", "Файл 2", "Пункт 2",
            "Файл 3", "Пункт 3", "Комментарий"]
@@ -279,29 +278,21 @@ def _sections(section: str) -> list:
     return [x.strip() for x in (section or "").split(",") if x.strip()]
 
 
-def run_question(con, q: Question, top: int, mode: str | None = None) -> dict:
-    """Найти вопрос так же, как окно: тот же разбор запроса, тот же поиск, фильтр раздела."""
+def run_question(con, st, q: Question, top: int, mode: str | None = None, reg=None) -> dict:
+    """Найти вопрос так же, как окно: та же функция поиска (спецификация 10), те же правила для разделов."""
     mode = mode or q.mode
     res = {"q": q, "mode": mode, "rank": None, "hits": [], "note": ""}
-    query = parse_query("", regex=q.text) if mode == "шаблон" else parse_query(q.text)
-    if query.errors:
-        res["note"] = "; ".join(query.errors)
-        return res
-    if query.is_empty():
+    pattern = mode == "шаблон"
+    r = search(con, st, SearchRequest(text="" if pattern else q.text, regex=q.text if pattern else None,
+                                      sections=_sections(q.section), limit=top), reg=reg)
+    if r.empty:
         res["note"] = "пустой запрос"
-        return res
-    ids, unknown = section_doc_ids(con, _sections(q.section))
-    if unknown:
-        res["note"] = f"раздела нет в индексе: {', '.join(unknown)}"
-        if not ids:
-            return res
-    try:
-        hits = run_search(con, query, top, ids=ids)
-    except sqlite3.OperationalError as e:
-        res["note"] = f"запрос не разобран ({e})"
-        return res
-    res["hits"] = hits
-    res["rank"] = first_correct(hits, q.answers)
+    elif r.missing:
+        res["note"] = f"раздела нет в индексе: {', '.join(r.missing)}"
+    elif r.errors:
+        res["note"] = "; ".join(r.errors)
+    res["hits"] = r.hits
+    res["rank"] = first_correct(r.hits, q.answers) if r.hits else None
     return res
 
 
@@ -524,7 +515,8 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
     own = con is None
     con = con or connect_db(st)
     try:
-        results = [run_question(con, q, top, mode) for q in et.questions]
+        reg = read_registry(st)              # статусы — один раз на весь прогон
+        results = [run_question(con, st, q, top, mode, reg=reg) for q in et.questions]
     finally:
         if own:
             con.close()
