@@ -1,7 +1,7 @@
 /* Поиск по НТД — окно программы.
    Вкладка «Поиск»: список найденного, просмотр фрагмента и действия с ним. */
 import { $, $$, api, busy, copyText, esc, plural, S, toast, withToken } from "./core.js";
-import { doSearch, updateHash } from "./search.js";
+import { doSearch, lastSearchBody, updateHash } from "./search.js";
 import { EXAMPLES, fillDocSelect, recent, setSeg } from "./search-form.js";
 import { allSections, paintSections, saveSectionChoice, searchedSectionNames, setSections } from "./sections.js";
 
@@ -80,6 +80,10 @@ export function onSummaryAction(e) {
     renderHits();
     const shown = $(`#hits .hit[data-i="${keep}"]`);
     if (S.hits.length) select(shown ? keep : firstShown(), false);
+    return;
+  }
+  if (b.dataset.act.startsWith("places-")) {   // выгрузка всех мест (спецификация 11, 11.5)
+    exportPlaces(b);
     return;
   }
   if (!S.phrase) return;
@@ -173,6 +177,23 @@ export function renderHits() {
   }).join("");
 }
 
+// «Копировать список», «Сохранить в Excel», «Отчёт HTML»: программа ищет то же и выгружает все места.
+async function exportPlaces(b) {
+  const format = { "places-copy": "text", "places-xlsx": "xlsx", "places-html": "html" }[b.dataset.act];
+  busy(b, true, format === "html" ? "Готовлю отчёт…" : format === "xlsx" ? "Сохраняю…" : "Копирую…");
+  const r = await api("/api/places", { ...lastSearchBody(), format });
+  busy(b, false);
+  if (r.error) { toast(r.error, true); return; }
+  if (format === "text") {
+    toast((await copyText(r.text)) ? "Список мест скопирован" : "Не удалось скопировать — сохраните в Excel", false);
+  } else if (format === "xlsx") {
+    const o = await api("/api/open", { what: "result", name: r.name });
+    toast(o.error ? `Сохранено в папку результатов: ${r.name}. ${o.error}` : `Сохранено: ${r.name} — открываю в Excel`, !!o.error);
+  } else {
+    window.open(withToken(r.url), "_blank", "noopener");
+  }
+}
+
 // Переключатель «Все места по документам / Лучшие совпадения» и фильтр уровней (спецификация 11, 11.5)
 function viewHTML() {
   const seg = (act, v, cur, text, title) =>
@@ -182,10 +203,14 @@ function viewHTML() {
       seg("levels", "all", S.levels, "Все уровни", "Все найденные места") +
       seg("levels", "top", S.levels, "Только упоминания", "Уровни 1–2: предмет в тексте пункта или в заголовке над ним") +
       `</span>` : "";
+  const out = S.answer === "list" && S.hits.length
+    ? `<span class="rout"><button type="button" class="small" data-act="places-copy" title="Документ, место, уровень, цитата — текстом">Копировать список</button>` +
+      `<button type="button" class="small" data-act="places-xlsx" title="Все места — в файл Excel в папке результатов">Сохранить в Excel</button>` +
+      `<button type="button" class="small" data-act="places-html" title="Все места по документам с картинками страниц">Отчёт HTML</button></span>` : "";
   return `<span class="rview"><span class="seg small" role="radiogroup" aria-label="Как показать найденное">` +
     seg("answer", "list", S.answer, "Все места по документам", "Все места, которые могут касаться вопроса, по документам") +
     seg("answer", "best", S.answer, "Лучшие совпадения", "Список по убыванию оценки — когда нужен один пункт") +
-    `</span>${levels}</span>`;
+    `</span>${levels}</span>${out}`;
 }
 
 function levelCounts(counts) {

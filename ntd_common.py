@@ -682,7 +682,8 @@ def make_snippet(text: str, ranges, width: int = 600):
     return start, end
 
 
-_SENT_END = re.compile(r"[.!?;](?=\s+[А-ЯЁA-Z0-9«(])|\n")
+_SENT_END = re.compile(r"(?<!\d)[.!?;](?=\s+[А-ЯЁA-Z0-9«(])|\n")   # «1223. Текст» и «4.2.3 Текст» — не конец
+_NUM_ONLY = re.compile(r"\s*[\d.]*\d[.)]?\s*")                        # строка из одного номера: «6», «1223.»
 
 
 def sentence_bounds(text: str, ranges, width: int = 500):
@@ -690,7 +691,11 @@ def sentence_bounds(text: str, ranges, width: int = 500):
     Предложение с найденными словами — для цитаты в «Все места по документам» (спецификация 11, 11.5):
     из предложений фрагмента — то, где больше всего совпадений; длинное — окном вокруг них. (начало, конец).
     """
-    cuts = [0] + [m.end() for m in _SENT_END.finditer(text)] + [len(text)]
+    cuts = [0]
+    for m in _SENT_END.finditer(text):
+        if not _NUM_ONLY.fullmatch(text[cuts[-1]:m.end()]):     # номер пункта на своей строке — с текстом за ним
+            cuts.append(m.end())
+    cuts.append(len(text))
     best = None
     for a, b in zip(cuts, cuts[1:]):
         n = sum(1 for x, y in ranges if x >= a and y <= b)

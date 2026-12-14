@@ -41,8 +41,9 @@ def window(app, body):  # noqa: F811
 
 
 def report_cites(cfg, args) -> list:
-    """Тексты цитат из HTML-отчёта терминала — по порядку найденного."""
-    rc, out = run_tool("ntd_search.py", "--config", cfg, "--no-open", "--no-images", "-n", str(LIMIT), *args)
+    """Тексты цитат из HTML-отчёта терминала («Лучшие совпадения») — по порядку найденного."""
+    rc, out = run_tool("ntd_search.py", "--config", cfg, "--no-open", "--no-images", "--answer", "best",
+                       "-n", str(LIMIT), *args)
     assert rc == 0, out
     page = Path(re.search(r"^HTML-отчёт: (.+)$", out, re.M).group(1).strip()).read_text(encoding="utf-8")
     return [html.unescape(t) for t in re.findall(r"<textarea id='cite\d+' hidden>(.*?)</textarea>", page, re.S)]

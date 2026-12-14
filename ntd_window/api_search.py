@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import urllib.parse
 from pathlib import Path
 
 from ntd_common import (TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet, ocr_plan,
                         parse_query, path_key, spans_list, status_info, token_matcher, version_label)
-from ntd_search import (BEST, LIST, LIST_LIMIT, SearchRequest, esc_hl, grade_name, grade_note, render_region,
-                        search)
+from ntd_search import (BEST, LIST, LIST_LIMIT, SearchRequest, build_places_html, esc_hl, grade_name, grade_note,
+                        places_text, places_xlsx, render_region, search)
 
 try:
     import pymupdf
@@ -60,8 +61,8 @@ def api_docs(req, qs):
     return req.reply({"docs": out})
 
 
-def api_search(req, b):
-    """JSON окна → SearchRequest → единый поиск (спецификация 10) → JSON. HTML-разметка подсветки — здесь."""
+def _request(req, b) -> SearchRequest:
+    """JSON окна → SearchRequest (одни правила для поиска и выгрузки мест)."""
     text = str(b.get("q") or "").strip()
     regex_mode = b.get("mode") == "re"
     ids = b.get("doc_ids")
@@ -78,11 +79,22 @@ def api_search(req, b):
         smart=b.get("smart") is not False,
         keep=[str(x) for x in b.get("keep") if str(x).strip()][:50] if isinstance(b.get("keep"), list) else [],
         answer=answer)
+    return r
+
+
+def _search(req, r: SearchRequest):
     con = req.app.db()
     try:
-        res = search(con, req.app.st, r, reg=req.app.registry(), indexing=req.app.job.running)
+        return search(con, req.app.st, r, reg=req.app.registry(), indexing=req.app.job.running)
     finally:
         con.close()
+
+
+def api_search(req, b):
+    """JSON окна → SearchRequest → единый поиск (спецификация 10) → JSON. HTML-разметка подсветки — здесь."""
+    r = _request(req, b)
+    answer = r.answer
+    res = _search(req, r)
     if res.empty:
         return req.reply({"errors": ["Введите, что найти: слова, фразу в кавычках или номер пункта."], "hits": [],
                           "phrase": res.phrase})
@@ -162,3 +174,32 @@ def file_doc(req, doc_id: int):
         return req.reply_error(404, "Файл не найден. Возможно, его переместили — обновите индекс.")
     ctype = {".pdf": "application/pdf"}.get(row["ext"], "application/octet-stream")
     return req.reply_file(Path(row["path"]), ctype, "inline" if row["ext"] == ".pdf" else "attachment")
+
+
+def api_places(req, b):
+    """
+    Выгрузка «Все места по документам» (спецификация 11, 11.5): тот же поиск, что в окне, — текст для «Копировать
+    список» (format=text), файл Excel (xlsx) или HTML-отчёт (html) в папке результатов.
+    """
+    fmt = b.get("format")
+    if fmt not in ("text", "xlsx", "html"):
+        raise NtdError("Неизвестный вид выгрузки.")
+    r = _request(req, dict(b, answer=LIST))
+    res = _search(req, r)
+    if res.empty or res.errors or not res.hits:
+        raise NtdError(" ".join(res.errors) or "Нечего выгружать: ничего не найдено.")
+    shown = (r.text or (f"re: {r.regex}" if r.regex else "") or f"п. {r.clause}").strip()
+    if fmt == "text":
+        return req.reply({"text": places_text(res, shown)})
+    st = req.app.st
+    if fmt == "xlsx":
+        path = places_xlsx(res, st, shown)
+    else:
+        token = req.app.token
+
+        def link(h):
+            page = h["page"] if h["ext"] == ".pdf" else None
+            return f"/file/{h['doc_id']}?t={token}" + (f"#page={page}" if page else "")
+        with req.app.render_lock:
+            path = build_places_html(res, shown, st, link=link)
+    return req.reply({"name": path.name, "url": f"/results/{urllib.parse.quote(path.name)}"})
