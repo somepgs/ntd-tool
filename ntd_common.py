@@ -82,6 +82,7 @@ class Settings:
     library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
     etalon: Path = TOOL_DIR / "эталон_поиска.xlsx"      # эталонный набор вопросов (спецификация 00)
     registry_backups: int = 20                          # сколько копий реестра хранить (спецификация 07)
+    soft_share: float = 0.3     # мягкое совпадение: доля «веса» слов запроса в пункте (спецификация 11, 11.4)
 
 
 def resolve_path(p: str) -> Path:
@@ -133,6 +134,12 @@ def load_settings(config_path=None) -> Settings:
         except ValueError:
             return default
 
+    def gf(sec, key, default):
+        try:
+            return float(g(sec, key, str(default)).replace(",", "."))
+        except ValueError:
+            return default
+
     library_raw = [x.strip().strip('"').strip("'") for x in g("paths", "library").split("|")]
     library_raw = [x for x in library_raw if x]
     library = [resolve_path(x) for x in library_raw]
@@ -163,6 +170,7 @@ def load_settings(config_path=None) -> Settings:
         library_raw=library_raw,
         etalon=resolve_path(g("eval", "etalon", "эталон_поиска.xlsx") or "эталон_поиска.xlsx"),
         registry_backups=max(1, gi("registry", "backups", 20)),
+        soft_share=max(0.0, min(1.0, gf("search", "soft_share", 0.3))),
     )
 
 
@@ -506,6 +514,8 @@ class Query:
     doc_filter: str = ""
     clause: str = ""
     errors: list = field(default_factory=list)
+    terms: list = field(default_factory=list)      # [(слово, (основы…))] понятия — для мягкого совпадения
+    plain: bool = True                             # только простые слова: без кавычек, ИЛИ, -слова, слова*
 
     def is_empty(self) -> bool:
         return not (self.fts or self.regex or self.clause)
@@ -571,12 +581,20 @@ def parse_query(text: str = "", regex: str | None = None, doc: str | None = None
         expr = _term_to_fts(tok, q)
         if not expr:
             continue
+        simple = not neg and not tok.startswith('"') and not tok.endswith("*")
         if neg:
             negs.append(expr)
         elif pending_or and groups:
             groups[-1].append(expr)
+            q.plain = False
         else:
             groups.append([expr])
+        if simple:              # слово или слова через дефис («горюче-смазочных») — одно понятие
+            stems = tuple(norm_token(w) for w in WORD_RE.findall(tok))
+            if all(stems != st for _, st in q.terms):
+                q.terms.append((tok.strip(".,;:!?()«»"), stems))
+        else:
+            q.plain = False
         pending_or = False
     if groups:
         q.fts = " AND ".join(g[0] if len(g) == 1 else "(" + " OR ".join(g) + ")" for g in groups)

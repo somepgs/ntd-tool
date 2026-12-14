@@ -23,19 +23,26 @@ export function renderHits() {
   }
   const n = S.hits.length;
   const scoped = searchedSectionNames();
+  const absent = S.absent.length
+    ? (S.absent.length === 1 ? "Этого слова нет ни в одном документе: " : "Этих слов нет ни в одном документе: ") +
+      S.absent.join(", ") + "."
+    : "";
   if (!n) {
     rsum.textContent = (scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
-      (S.note ? " " + S.note : "");
+      (S.note ? " " + S.note : "") + (absent ? " " + absent : "");
     ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.` +
       (scoped ? `<span class="nohits-all">Искали только в выбранных разделах. <button type="button" data-act="search-all">Искать во всей библиотеке</button></span>` : "") +
       `</li>`;
     return;
   }
+  const full = S.hits.filter((h) => h.tier === 1).length;
   const found = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
     `${plural(S.ndocs, "документе", "документах", "документах")}` +
+    (S.soft ? `: со всеми словами — ${full}, с частью слов — ${n - full}` : "") +
     (scoped ? ` — в разделах: ${scoped}` : "") +
     (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
-  rsum.textContent = found + (S.note ? (/[.!?]$/.test(found) ? " " : ". ") + S.note : "");
+  const more = [S.note, absent].filter(Boolean).join(" ");
+  rsum.textContent = found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "");
   const manySections = allSections().length > 1;
   ul.innerHTML = S.hits.map((h, i) => {
     const tags = [];
@@ -45,9 +52,13 @@ export function renderHits() {
     if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
     if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
     tags.push(`<span class="tag st-${h.status.level}">${esc(statusShort(h.status))}</span>`);
-    return `<li><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
+    const line = h.tier > 1 && (i === 0 || S.hits[i - 1].tier === 1)
+      ? `<li class="tier-line" role="presentation">Ниже — пункты, где есть не все слова запроса</li>` : "";
+    const miss = h.missing && h.missing.length
+      ? `<span class="hit-miss">Нет в пункте: ${esc(h.missing.join(", "))}</span>` : "";
+    return line + `<li><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
       `<span class="hit-top"><span class="hit-doc" title="${esc(h.relpath)}">${esc(h.label)}</span>` +
-      `<span class="hit-loc">${esc(h.loc)}</span></span>` +
+      `<span class="hit-loc">${esc(h.loc)}</span></span>` + miss +
       `<span class="hit-snip">${h.snippet}</span>` +
       `<span class="hit-tags">${tags.join("")}</span></button></li>`;
   }).join("");
