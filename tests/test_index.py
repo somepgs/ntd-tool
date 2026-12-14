@@ -132,3 +132,13 @@ def test_force_with_only_reindexes_one_file_and_keeps_others(ws, st):
         assert {r["relpath"] for r in con.execute("SELECT relpath FROM docs")} == INDEXED
     finally:
         con.close()
+
+
+def test_clause_numbers_above_999():
+    """Правила пожарной безопасности и ПУЭ нумеруют пункты сплошь, больше 999 (1260., 2203.)."""
+    from ntd_index import detect_clause
+    assert detect_clause("1260. Склады для хранения баллонов с горючими газами размещаются") == "1260"
+    assert detect_clause("2203. Классификация взрывоопасных зон приведена") == "2203"
+    assert detect_clause("590. Склады ограждаются") == "590"          # трёхзначные — как раньше
+    assert detect_clause("12345. Слишком длинный номер") is None       # пятизначный — не пункт
+    assert detect_clause("2021. году внесены изменения") is None       # дата без заглавной буквы — не пункт
