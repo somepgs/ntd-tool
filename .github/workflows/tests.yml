@@ -1,0 +1,44 @@
+# Автотесты на GitHub: запускаются сами при каждом пуше в main и в каждом запросе на слияние (PR).
+# Результат — зелёная галочка или красный крестик рядом с коммитом и в PR.
+# Windows — главная платформа (рабочий ПК), Linux — дополнительная проверка.
+# Python: 3.14 — как на рабочем ПК, 3.11 — нижняя граница поддержки (ADR 0007).
+name: Автотесты
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:        # кнопка «Run workflow» на вкладке Actions
+
+permissions:
+  contents: read            # только чтение кода, никаких прав на запись
+
+concurrency:                # новый пуш в ту же ветку отменяет старый, ещё не законченный прогон
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false      # если упал один вариант, остальные всё равно доходят до конца
+      matrix:
+        include:
+          - { os: windows-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.11" }
+          - { os: ubuntu-latest,  python: "3.14" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Установить библиотеки
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+      - name: Автотесты
+        run: python -m pytest -p no:cacheprovider
