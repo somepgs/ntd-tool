@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from ntd_common import (TOOL_DIR, NtdError, doc_labels, highlight_ranges, latest_indexed, list_sections,
-                        make_snippet, ocr_plan, parse_query, section_doc_ids, section_label, spans_list,
+                        make_snippet, ocr_plan, parse_query, path_key, section_doc_ids, section_label, spans_list,
                         status_info, token_matcher)
 from ntd_search import KIND_LABEL, esc_hl, location, render_region, run_search
 
@@ -46,9 +46,9 @@ def api_docs(req, qs):
     reg = req.app.registry()
     sec_of = {i: s["key"] for s in list_sections(con, req.app.st.library) for i in s["ids"]}
     out = []
-    for r in con.execute("SELECT id, relpath, name, title, ext, pages, chunks, tables, ocr_pages, "
+    for r in con.execute("SELECT id, path, relpath, name, title, ext, pages, chunks, tables, ocr_pages, "
                          "images_no_text, indexed_at, warnings FROM docs ORDER BY relpath"):
-        entry = reg.get(r["relpath"].lower())
+        entry = reg.get(path_key(r["path"]))
         lvl, label = status_info(entry)
         main, sub = doc_labels(r["name"], r["title"], entry)
         out.append({"id": r["id"], "label": main, "sub": sub, "relpath": r["relpath"], "ext": r["ext"],
@@ -116,7 +116,7 @@ def api_search(req, b):
         a, z = make_snippet(t, rng, 420)
         snip = ("…" if a else "") + esc_hl(t[a:z], [(x - a, y - a) for x, y in rng if x >= a and y <= z]) + \
                ("…" if z < len(t) else "")
-        entry = reg.get(h["relpath"].lower()) or {}
+        entry = reg.get(path_key(h["path"])) or {}
         lvl, label = status_info(entry)
         main, sub = doc_labels(h["name"], h["title"], entry)
         loc = location(h)

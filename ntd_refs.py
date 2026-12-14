@@ -27,7 +27,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, designation_base, find_designations, load_settings,
-                        norm_name_for_match, now_stamp, open_file, read_registry, setup_console, status_info)
+                        norm_name_for_match, now_stamp, open_file, path_key, read_registry, setup_console, status_info)
 
 NOT_FILES = ("Закон РК", "Кодекс РК", "Приказ", "Постановление")
 
@@ -50,7 +50,7 @@ def main(argv=None) -> int:
     st = load_settings(args.config)
     con = connect_db(st)
     reg = read_registry(st)
-    docs = {r["id"]: dict(r) for r in con.execute("SELECT id, relpath, name, title FROM docs")}
+    docs = {r["id"]: dict(r) for r in con.execute("SELECT id, path, relpath, name, title FROM docs")}
     if args.doc:
         f = args.doc.casefold()
         ids = {i for i, d in docs.items() if f in f"{d['relpath']} {d['title'] or ''}".casefold()}
@@ -62,7 +62,7 @@ def main(argv=None) -> int:
 
     def confirmed_designation(d) -> str:
         """Обозначение, подтверждённое вами в реестре (без пометки «(авто)»)."""
-        v = (reg.get(d["relpath"].lower()) or {}).get("designation", "")
+        v = (reg.get(path_key(d["path"])) or {}).get("designation", "")
         return "" if v.endswith("(авто)") else v
 
     # сопоставление — по имени файла и подтверждённому обозначению (автоопределённому не доверяем)
@@ -100,7 +100,7 @@ def main(argv=None) -> int:
         exact = [d for name, d in library if key in name]
         if exact:
             s["lib"] = "есть: " + "; ".join(d["relpath"] for d in exact[:3])
-            s["status"] = status_info(reg.get(exact[0]["relpath"].lower()))[1]
+            s["status"] = status_info(reg.get(path_key(exact[0]["path"])))[1]
             continue
         base = designation_base(key)
         other = [d for name, d in library if base != key and base in name]
