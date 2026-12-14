@@ -423,14 +423,14 @@ def _sections(section: str) -> list:
 
 
 def run_question(con, st, q: Question, top: int, mode: str | None = None, reg=None, all_words: bool = False,
-                 synonyms: bool = True) -> dict:
+                 synonyms: bool = True, smart: bool = True) -> dict:
     """Найти вопрос так же, как окно: та же функция поиска (спецификация 10), те же правила для разделов."""
     mode = mode or q.mode
     res = {"q": q, "mode": mode, "rank": None, "hits": [], "note": ""}
     pattern = mode == "шаблон"
     r = search(con, st, SearchRequest(text="" if pattern else q.text, regex=q.text if pattern else None,
                                       sections=_sections(q.section), limit=top, all_words=all_words,
-                                      synonyms=synonyms), reg=reg)
+                                      synonyms=synonyms, smart=smart and not pattern), reg=reg)
     if r.empty:
         res["note"] = "пустой запрос"
     elif r.missing:
@@ -442,12 +442,13 @@ def run_question(con, st, q: Question, top: int, mode: str | None = None, reg=No
     return res
 
 
-def run_list(con, st, lq: ListQuestion, reg=None, all_words: bool = False, synonyms: bool = True) -> dict:
+def run_list(con, st, lq: ListQuestion, reg=None, all_words: bool = False, synonyms: bool = True,
+             smart: bool = True) -> dict:
     """Вопрос-перечень: все найденные места (до LIST_LIMIT) против списка правильных мест."""
     res = {"q": lq, "hits": [], "found": [[] for _ in lq.places], "correct": 0, "extras": [], "note": "",
            "prev": None}
     r = search(con, st, SearchRequest(text=lq.text, sections=_sections(lq.section), limit=LIST_LIMIT,
-                                      all_words=all_words, synonyms=synonyms), reg=reg)
+                                      all_words=all_words, synonyms=synonyms, smart=smart), reg=reg)
     if r.empty:
         res["note"] = "пустой запрос"
     elif r.missing:
@@ -781,15 +782,16 @@ def _list_sheets(wb, lists: list, bold, warn) -> None:
 # ---------------------------------------------------------------------------
 ALL_WORDS_LABEL = "все слова обязательно"
 NO_SYNONYMS_LABEL = "без синонимов"
+NO_SMART_LABEL = "без разбора фразы"
 
 
 def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = None,
-             con=None, write: bool = True, all_words: bool = False, synonyms: bool = True) -> dict:
+             con=None, write: bool = True, all_words: bool = False, synonyms: bool = True, smart: bool = True) -> dict:
     """
     Прогнать эталон. Возвращает словарь: created (создан шаблон, прогона не было), etalon, questions,
     metrics, prev, became, lost, not_found, skipped, report, warnings. all_words — прежний строгий поиск
-    без яруса «не все слова» (спецификация 11, 11.4); synonyms=False — без словаря поиска (11.3): для замера
-    «до и после».
+    без яруса «не все слова» (спецификация 11, 11.4); synonyms=False — без словаря поиска (11.3); smart=False —
+    без разбора фразы (11.1): для замера «до и после».
     """
     etalon = Path(etalon) if etalon else st.etalon
     if mode is not None and mode not in MODES:
@@ -809,15 +811,15 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
     con = con or connect_db(st)
     try:
         reg = read_registry(st)              # статусы — один раз на весь прогон
-        results = [run_question(con, st, q, top, mode, reg=reg, all_words=all_words, synonyms=synonyms)
-                   for q in et.questions]
-        lists = [run_list(con, st, lq, reg=reg, all_words=all_words, synonyms=synonyms) for lq in et.lists]
+        opts = {"all_words": all_words, "synonyms": synonyms, "smart": smart}
+        results = [run_question(con, st, q, top, mode, reg=reg, **opts) for q in et.questions]
+        lists = [run_list(con, st, lq, reg=reg, **opts) for lq in et.lists]
     finally:
         if own:
             con.close()
     m = metrics(results)
     mode_label = ((mode or "по эталону") + (f", {ALL_WORDS_LABEL}" if all_words else "")
-                  + ("" if synonyms else f", {NO_SYNONYMS_LABEL}"))
+                  + ("" if synonyms else f", {NO_SYNONYMS_LABEL}") + ("" if smart else f", {NO_SMART_LABEL}"))
     history = st.results_dir / HISTORY_NAME
     prev = read_previous(history, etalon.name, mode_label, top)
     became, lost = [], []
@@ -919,6 +921,8 @@ def main(argv=None) -> int:
                     help="прежний строгий поиск: только пункты со всеми словами (для сравнения «до и после»)")
     ap.add_argument("--no-synonyms", action="store_true",
                     help="без словаря поиска (сокращений и связанных слов) — для сравнения «до и после»")
+    ap.add_argument("--no-smart", action="store_true",
+                    help="без разбора фразы: искать все слова как написано — для сравнения «до и после»")
     ap.add_argument("--template", action="store_true", help="только создать шаблон эталона")
     ap.add_argument("--no-open", action="store_true", help="не открывать отчёт автоматически")
     ap.add_argument("--config", help="другой файл настроек вместо config.ini")
@@ -932,7 +936,8 @@ def main(argv=None) -> int:
         else:
             print(f"Эталон уже есть, не трогаю: {etalon}")
         return 0
-    res = evaluate(st, etalon, args.top, args.mode, all_words=args.all_words, synonyms=not args.no_synonyms)
+    res = evaluate(st, etalon, args.top, args.mode, all_words=args.all_words, synonyms=not args.no_synonyms,
+                   smart=not args.no_smart)
     if res["created"]:
         print(f"Эталона ещё не было — создан шаблон: {etalon}\n"
               "Впишите свои вопросы и правильные места (подсказки — на листе «Как заполнять»), "

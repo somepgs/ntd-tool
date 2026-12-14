@@ -72,16 +72,19 @@ def api_search(req, b):
         doc_ids=[int(x) for x in ids] if isinstance(ids, list) and ids else None,
         kind=b.get("kind") if b.get("kind") in ("text", "ocr", "table") else None,
         limit=max(5, min(int(b.get("limit") or req.app.st.max_results), 500)),
-        all_words=b.get("all_words") is True, synonyms=b.get("synonyms") is not False)
+        all_words=b.get("all_words") is True, synonyms=b.get("synonyms") is not False,
+        smart=b.get("smart") is not False,
+        keep=[str(x) for x in b.get("keep") if str(x).strip()][:50] if isinstance(b.get("keep"), list) else [])
     con = req.app.db()
     try:
         res = search(con, req.app.st, r, reg=req.app.registry(), indexing=req.app.job.running)
     finally:
         con.close()
     if res.empty:
-        return req.reply({"errors": ["Введите, что найти: слова, фразу в кавычках или номер пункта."], "hits": []})
+        return req.reply({"errors": ["Введите, что найти: слова, фразу в кавычках или номер пункта."], "hits": [],
+                          "phrase": res.phrase})
     if res.errors:
-        return req.reply({"errors": res.errors, "hits": []})
+        return req.reply({"errors": res.errors, "hits": [], "phrase": res.phrase})
     out = []
     for h in res.hits:
         t, rng = h["text"], h["ranges"]
@@ -100,7 +103,7 @@ def api_search(req, b):
                     "tier": h["tier"], "missing": h["missing"], "in_head": h["in_head"], "related": h["related"],
                     "place": h["place"] or "", "heads": h["heads"]})
     return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note, "soft": res.soft,
-                      "absent": res.absent, "expansions": res.expansions})
+                      "absent": res.absent, "expansions": res.expansions, "phrase": res.phrase})
 
 
 def api_snapshot(req, qs):

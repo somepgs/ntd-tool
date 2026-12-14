@@ -1,13 +1,14 @@
 /* Поиск по НТД — окно программы.
    Вкладка «Поиск»: форма поиска, примеры, «Недавние», список «Документ», строка «Где искать». */
 import { $, $$, esc, S } from "./core.js";
-import { onPreviewAction, select } from "./results.js";
+import { onPreviewAction, onSummaryAction, select } from "./results.js";
 import { clearResults, doSearch, searchEverywhere, updateHash } from "./search.js";
 import { activeSections, allSections, onSectionClick, paintSections, sectionsRowHTML } from "./sections.js";
 import { loadDocs } from "./state.js";
 
 export const EXAMPLES = [
   { q: "противопожарное расстояние резервуар", mode: "words" },
+  { q: "найди все пункты, где упоминается склад нефтепродуктов", mode: "words" },
   { q: "\"категория помещения\"", mode: "words" },
   { q: "молниезащит* заземлени*", mode: "words" },
   { q: "склад ИЛИ хранилище -жилой", mode: "words" },
@@ -48,6 +49,7 @@ export function searchHTML() {
       <button type="button" role="radio" data-v="ocr" aria-checked="false">Распознанное со сканов</button>
     </div>
     <label>Пункт <input id="fclause" size="9" placeholder="4.2.3"></label>
+    <label title="Не искать служебные слова («найди», «нормы», «точные ссылки»); «в ПУЭ», «п. 7.4», «в разделе …» — фильтры"><input type="checkbox" id="fsmart" checked> Понимать фразу</label>
     <label title="Без пунктов, где есть не все слова запроса"><input type="checkbox" id="fall"> Все слова обязательно</label>
     <label title="Не искать сокращения, равнозначные и связанные слова из словаря поиска"><input type="checkbox" id="fsyn"> Без синонимов</label>
     <button type="button" class="link" id="fclear">Сбросить фильтры</button>
@@ -55,6 +57,7 @@ export function searchHTML() {
   <div class="help" id="help" hidden>
     <table>
       <tr><td><code>склад резервуар</code></td><td>сначала пункты со всеми словами, ниже — где есть не все слова (галочка «Все слова обязательно» оставит только первые); окончания не важны</td></tr>
+      <tr><td><code>найди нормы, где упоминается склад ГСМ в ПУЭ</code></td><td>фраза (галочка «Понимать фразу»): «найди», «нормы», «где упоминается» не ищутся; «в ПУЭ», «п. 7.4», «в разделе …» — фильтры; «требования», «правила» — желательно, но не обязательно. Как поняла программа — в строке «Понял так»</td></tr>
       <tr><td><code>"категория помещения"</code></td><td>точная фраза</td></tr>
       <tr><td><code>склад ИЛИ хранилище</code></td><td>любое из слов</td></tr>
       <tr><td><code>молниезащита -здание</code></td><td>без пунктов со словом «здание»</td></tr>
@@ -136,9 +139,11 @@ export function bindSearch() {
   $("#fdoc").addEventListener("change", (e) => { S.docId = e.target.value; if (S.searched) doSearch(); });
   $("#fall").addEventListener("change", (e) => { S.allWords = e.target.checked; if (S.searched) doSearch(); });
   $("#fsyn").addEventListener("change", (e) => { S.noSyn = e.target.checked; if (S.searched) doSearch(); });
+  $("#fsmart").addEventListener("change", (e) => { S.smart = e.target.checked; S.keep = []; if (S.searched) doSearch(); });
   $("#fclear").addEventListener("click", () => {
-    S.docId = ""; S.kind = ""; S.clause = ""; S.allWords = false; S.noSyn = false;
+    S.docId = ""; S.kind = ""; S.clause = ""; S.allWords = false; S.noSyn = false; S.smart = true; S.keep = [];
     $("#fdoc").value = ""; $("#fclause").value = ""; $("#fall").checked = false; $("#fsyn").checked = false;
+    $("#fsmart").checked = true;
     setSeg("kind", "");
     if (S.searched && $("#q").value.trim()) doSearch();
   });
@@ -148,6 +153,7 @@ export function bindSearch() {
     e.currentTarget.setAttribute("aria-expanded", String(!h.hidden));
   });
   const hits = $("#hits");
+  $("#rsum").addEventListener("click", onSummaryAction);
   hits.addEventListener("click", (e) => {
     if (e.target.closest('button[data-act="search-all"]')) { searchEverywhere(); return; }
     const b = e.target.closest(".hit");

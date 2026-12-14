@@ -34,6 +34,10 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_heads", "#/search?q=" + quote("вентиляции сеткой"), 1440),       # слово в заголовке, полное место (11.2)
     ("search_dictionary", "#/search?q=" + quote("склад нефтепродуктов"), 1440),  # словарь поиска (11.3)
     ("search_dictionary_related", "#/search?q=" + quote("склад нефтепродуктов") + "&sel=8", 1440),  # ярус 3
+    ("search_phrase", "#/search?q=" + quote("Найди все пункты, где упоминается склад нефтепродуктов"), 1440),  # 11.1
+    ("search_phrase_filters", "#/search?q=" + quote("какие требования к ограждению резервуаров п. 4"), 1440),
+    ("search_phrase_edit", "#/search?q=" + quote("какие требования к ограждению резервуаров п. 4"), 1440),  # «Изменить»
+    ("search_help", "#/search", 1440),                                         # «Как искать»
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -80,6 +84,12 @@ def main() -> int:
                 page.on("console", lambda m, n=name: m.type == "error" and errors.append(f"{n}: {m.text}"))
                 page.goto(f"http://127.0.0.1:{app.port}/{frag}", wait_until="load")
                 page.wait_for_timeout(1500)      # «тишины» в сети не бывает: окно постоянно шлёт сигнал «я открыто»
+                if name == "search_phrase_edit":
+                    page.click("button[data-act=edit-plan]")
+                    page.wait_for_timeout(1500)
+                if name == "search_help":
+                    page.click("#helpBtn")
+                    page.wait_for_timeout(300)
                 if name == "index_eval":
                     page.click("button[data-act=eval]")
                     page.wait_for_selector("#evalOut pre", timeout=60000)
