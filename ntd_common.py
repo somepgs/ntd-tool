@@ -11,6 +11,7 @@ ntd_common.py — общие функции набора «Поиск по НТ�
   • русская морфология: слова приводятся к основе (стемминг Snowball),
     поэтому «склада», «складов», «складом» находятся по слову «склад»;
   • разбор поисковых запросов и подсветка совпадений;
+  • разделы библиотеки (папки первого уровня) и выбор, где искать;
   • поиск обозначений документов (СП РК, СН РК, ГОСТ, приказы и т. п.);
   • реестр статусов документов (реестр_НТД.xlsx).
 """
@@ -26,6 +27,7 @@ import shutil
 import sqlite3
 import sys
 import webbrowser
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,6 +72,7 @@ class Settings:
     open_report: bool
     web_port: int = 8765
     web_app_window: bool = True
+    library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
 
 
 def resolve_path(p: str) -> Path:
@@ -121,7 +124,9 @@ def load_settings(config_path=None) -> Settings:
         except ValueError:
             return default
 
-    library = [resolve_path(x) for x in g("paths", "library").split("|") if x.strip()]
+    library_raw = [x.strip().strip('"').strip("'") for x in g("paths", "library").split("|")]
+    library_raw = [x for x in library_raw if x]
+    library = [resolve_path(x) for x in library_raw]
     exts = tuple(
         "." + e.strip().lower().lstrip(".")
         for e in g("index", "extensions", "pdf, docx, txt").split(",")
@@ -146,6 +151,7 @@ def load_settings(config_path=None) -> Settings:
         open_report=gb("search", "open_report", True),
         web_port=max(1024, min(65000, gi("web", "port", 8765))),
         web_app_window=gb("web", "app_window", True),
+        library_raw=library_raw,
     )
 
 
@@ -340,6 +346,115 @@ def spans_list(spans_json: str):
     except ValueError:
         return []
     return sorted(((int(k), tuple(v)) for k, v in d.items()), key=lambda x: x[0])
+
+
+# ---------------------------------------------------------------------------
+# Разделы библиотеки
+# ---------------------------------------------------------------------------
+# Раздел — папка первого уровня внутри папки библиотеки (general, oil…). Документы, лежащие прямо
+# в папке библиотеки, — раздел с именем самой этой папки. Раздел определяется по пути документа
+# в индексе (docs.root + первая папка docs.relpath), поэтому схема индекса не меняется.
+# Ключ раздела — «<папка библиотеки>::<папка раздела>»: одинаковые имена в разных папках не путаются.
+_PATH_SEP_RE = re.compile(r"[\\/]")
+
+
+def section_folder(relpath: str) -> str:
+    """Первая папка пути внутри библиотеки; "" — документ лежит прямо в папке библиотеки."""
+    parts = _PATH_SEP_RE.split(relpath or "", maxsplit=1)
+    return parts[0] if len(parts) > 1 else ""
+
+
+def _folder_name(path: str) -> str:
+    """Имя последней папки пути: «C:\\ai\\norm» → «norm»; у корня диска — сам путь."""
+    return _PATH_SEP_RE.split(path.rstrip("\\/"))[-1] or path
+
+
+def _fold(s: str) -> str:
+    return (s or "").strip().casefold().replace("ё", "е")
+
+
+def list_sections(con, library=None) -> list:
+    """
+    Разделы по документам индекса — по порядку папок библиотеки (library), внутри — по алфавиту.
+    Элемент: key, name (название для показа), path (папка раздела), root, folder, docs, chunks, ids.
+    Если у разделов из разных папок одинаковое имя, название — «папка/раздел»; если и так
+    совпадает — полный путь к папке раздела.
+    """
+    groups = {}
+    for r in con.execute("SELECT id, root, relpath, chunks FROM docs ORDER BY id"):
+        root, folder = r["root"] or "", section_folder(r["relpath"])
+        key = f"{root}::{folder}"
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"key": key, "root": root, "folder": folder, "docs": 0, "chunks": 0, "ids": [],
+                               "name": folder or _folder_name(root),
+                               "path": os.path.join(root, folder) if folder else root}
+        g["docs"] += 1
+        g["chunks"] += r["chunks"] or 0
+        g["ids"].append(r["id"])
+    secs = list(groups.values())
+    for level in (1, 2):
+        seen = {}
+        for s in secs:
+            seen.setdefault(_fold(s["name"]), []).append(s)
+        for same in seen.values():
+            if len(same) < 2:
+                continue
+            for s in same:
+                if level == 2:
+                    s["name"] = s["path"]
+                elif s["folder"]:
+                    s["name"] = f"{_folder_name(s['root'])}/{s['folder']}"
+    order = {str(p): i for i, p in enumerate(library or [])}
+    secs.sort(key=lambda s: (order.get(s["root"], len(order)), _fold(s["root"]), _fold(s["name"])))
+    return secs
+
+
+def match_sections(sections: list, wanted) -> tuple:
+    """
+    Выбрать разделы по ключам или названиям (без учёта регистра, ё = е). Имя папки подходит ко всем
+    разделам с таким именем: «general» — это и «norm/general», и «other/general».
+    Возвращает (выбранные разделы по порядку списка, названия, которых нет).
+    """
+    chosen, unknown = set(), []
+    for w in wanted or []:
+        w = str(w).strip()
+        if not w:
+            continue
+        f = _fold(w)
+        hit = ([s["key"] for s in sections if s["key"] == w]
+               or [s["key"] for s in sections if _fold(s["name"]) == f]
+               or [s["key"] for s in sections if _fold(s["folder"] or _folder_name(s["root"])) == f])
+        if hit:
+            chosen.update(hit)
+        else:
+            unknown.append(w)
+    return [s for s in sections if s["key"] in chosen], unknown
+
+
+def section_doc_ids(con, wanted, sections=None) -> tuple:
+    """
+    Разделы (ключи или названия) → (id документов, названия, которых нет).
+    Ничего не выбрано — (None, []): искать во всей библиотеке.
+    """
+    if not [w for w in (wanted or []) if str(w).strip()]:
+        return None, []
+    found, unknown = match_sections(sections if sections is not None else list_sections(con), wanted)
+    return sorted(i for s in found for i in s["ids"]), unknown
+
+
+def section_label(key: str) -> str:
+    """Название раздела по его ключу «папка библиотеки::подпапка» — для сообщений (ключ людям не показываем)."""
+    key = str(key or "")
+    if "::" not in key:
+        return key
+    root, folder = key.rsplit("::", 1)
+    return folder or _folder_name(root)
+
+
+def section_names(sections: list) -> str:
+    """«general (214), oil (37)» — для подсказок в терминале."""
+    return ", ".join(f"{s['name']} ({s['docs']})" for s in sections) or "нет (индекс пуст)"
 
 
 # ---------------------------------------------------------------------------
@@ -641,6 +756,89 @@ def status_info(entry):
     return "warn", label
 
 
+def _registry_human_data(row) -> bool:
+    """В строке реестра есть то, что вписал человек: статус, дата, источник, примечание, проверенное обозначение."""
+    vals = [("" if c.value is None else str(c.value).strip()) for c in row[1:6]] + [""] * 5
+    return any(vals[1:5]) or (vals[0] != "" and not vals[0].endswith("(авто)"))
+
+
+def rename_registry_rows(st: Settings, renames: dict) -> dict:
+    """
+    Путь документа в библиотеке стал другим (изменился список папок библиотеки): перенести его строки реестра
+    на новый путь, чтобы не потерять статус, который вписал человек. renames — {старый путь: новый}.
+
+    Все переносы делаются разом (цепочки и обмены путями не зависят от порядка). Строка не переносится («конфликт»,
+    документ остаётся на старом пути), если:
+      «строка» — на новом пути уже есть строка с данными человека: решает человек, оставив в реестре одну строку;
+      «два»    — на этот путь переезжают сразу два документа;
+      «очередь» — на новом пути строка документа, который сам пока остаётся на месте: переедет следом за ним.
+    Пустые строки, оставшиеся на новом пути от прошлых запусков, очищаются (не удаляются: иначе ссылки и
+    объединённые ячейки Excel съехали бы на соседние строки). → {"moved": сколько документов,
+    "conflicts": [(старый, новый, причина)], "error": "" или почему реестр не сохранить — тогда не перенесено ничего}.
+    """
+    out = {"moved": 0, "conflicts": [], "error": ""}
+    ren = {str(o): str(n) for o, n in (renames or {}).items() if str(o).lower() != str(n).lower()}
+    if not ren or not st.registry.exists():
+        return out
+    try:
+        import openpyxl
+        from openpyxl.cell.cell import MergedCell
+    except ImportError:          # без openpyxl реестр не читается вовсе — статусы и так не показываются
+        return out
+    try:
+        wb = openpyxl.load_workbook(st.registry)
+    except Exception as e:  # noqa: BLE001 — реестр занят или повреждён: перенос откладываем, а не теряем
+        out["error"] = f"реестр {st.registry.name} не открылся ({e.__class__.__name__})"
+        return out
+    ws = wb.worksheets[0]
+    rows = {}
+    for row in ws.iter_rows(min_row=2):
+        key = str(row[0].value or "").strip().lower()
+        if key:
+            rows.setdefault(key, []).append(row)
+    olds = {o.lower(): (o, n) for o, n in ren.items() if o.lower() in rows}
+    go = set(olds)
+
+    def blocked(o, targets) -> str:
+        t = olds[o][1].lower()
+        if targets[t] > 1:
+            return "два"         # на один путь переезжают два документа
+        if t in go:
+            return ""            # строки на новом пути сами уезжают
+        if t in olds:
+            return "очередь"     # там строка документа, который сам остаётся на месте
+        return "строка" if any(_registry_human_data(r) for r in rows.get(t, [])) else ""
+
+    why = {}
+    while True:                  # убираем конфликты, пока набор переносов не перестанет меняться
+        targets = Counter(olds[o][1].lower() for o in go)
+        bad = {o: b for o in go if (b := blocked(o, targets))}
+        if not bad:
+            break
+        why.update(bad)
+        go -= set(bad)
+    out["conflicts"] = [(*olds[o], why[o]) for o in sorted(set(olds) - go)]
+    if not go:
+        return out
+    stale = [r for o in go if olds[o][1].lower() not in go for r in rows.get(olds[o][1].lower(), [])]
+    for o in go:
+        for r in rows[o]:
+            r[0].value = olds[o][1]
+    for r in stale:              # пустые строки на новом пути (данных человека в них нет — проверено выше)
+        for c in r:
+            if not isinstance(c, MergedCell):
+                c.value = None
+                c.hyperlink = None
+    try:
+        wb.save(st.registry)
+    except PermissionError:
+        out["error"] = f"реестр {st.registry.name} нельзя сохранить (открыт в Excel или только для чтения)"
+        out["conflicts"] = []
+        return out
+    out["moved"] = len(go)
+    return out
+
+
 def update_registry(st: Settings, docs) -> str:
     """Добавляет в реестр новые документы, отмечает исчезнувшие файлы. Данные пользователя не трогает."""
     try:
@@ -691,8 +889,8 @@ def update_registry(st: Settings, docs) -> str:
         st.registry.parent.mkdir(parents=True, exist_ok=True)
         wb.save(st.registry)
     except PermissionError:
-        return (f"реестр НЕ обновлён: файл {st.registry.name} открыт в Excel — "
-                f"закройте его и запустите индексацию ещё раз")
+        return (f"реестр НЕ обновлён: файл {st.registry.name} открыт в Excel или доступен только для чтения — "
+                f"закройте его (или снимите «только чтение») и запустите индексацию ещё раз")
     msg = f"реестр {st.registry.name}: добавлено {added}"
     if missing:
         msg += f", файлов не найдено {missing}"

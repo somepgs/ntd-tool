@@ -90,6 +90,22 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-top: 12px; font-size: 14px; color: var(--ink-2); }
 .filters label { display: inline-flex; align-items: center; gap: 8px; }
 .filters select { max-width: 340px; }
+/* где искать: разделы библиотеки */
+.where { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 12px; font-size: 14px; color: var(--ink-2); }
+.where-h { margin-right: 4px; }
+.secall, .secchip { padding: 5px 11px; font-size: 13.5px; border-radius: 14px; gap: 6px; }
+.secall[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
+.secchip .box {
+  width: 14px; height: 14px; border: 1.5px solid var(--ink-3); border-radius: 3px; background: #fff;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 11px; line-height: 1; color: #fff;
+}
+.secchip[aria-pressed="true"] { border-color: var(--blue); background: var(--blue-wash); color: var(--blue-ink); }
+.secchip[aria-pressed="true"] .box { background: var(--blue); border-color: var(--blue); }
+.secchip[aria-pressed="true"] .box::before { content: "\2713"; }
+.secchip .cnt { font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.secchip[aria-pressed="true"] .cnt { color: var(--blue); }
+.page .where { margin: 0 0 14px; }
+
 .help { margin-top: 12px; max-width: 1240px; border-top: 1px solid var(--rule-2); padding-top: 12px; font-size: 14px; color: var(--ink-2); }
 .help table { border-collapse: collapse; }
 .help td { padding: 3px 18px 3px 0; vertical-align: top; }
@@ -117,6 +133,8 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 }
 .hit-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .nohits { padding: 18px; color: var(--ink-2); font-size: 14px; }
+.nohits-all { display: block; margin-top: 10px; }
+.nohits-all button { margin-left: 6px; }
 
 .tag { font-size: 12px; line-height: 1.35; padding: 1px 7px; border-radius: 3px; border: 1px solid currentColor; white-space: nowrap; }
 .tag.ocr { color: var(--amber); background: var(--amber-wash); }
@@ -125,6 +143,7 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 .tag.st-bad { color: #fff; background: var(--red); border-color: var(--red); }
 .tag.st-warn { color: var(--amber); background: var(--amber-wash); }
 .tag.st-unknown { color: var(--ink-3); }
+.tag.sec { color: var(--ink-2); background: var(--paper); border-color: var(--rule); }
 
 mark { background: var(--marker); color: inherit; padding: 0 1px; border-radius: 2px; }
 .mk { font-family: var(--ui); font-size: 0.88em; color: var(--red); }
@@ -201,6 +220,26 @@ table.reg .acts button, table.reg .acts .btn { padding: 5px 10px; font-size: 13p
 .d-name { display: block; font-weight: 600; }
 .d-sub, .d-path { display: block; font-size: 12.5px; color: var(--ink-2); overflow-wrap: anywhere; }
 .d-warn { display: block; font-size: 12.5px; color: var(--red); margin-top: 2px; }
+table.reg tbody.grp tr.grp-h th {
+  padding: 12px 10px 6px; font-size: 14px; color: var(--ink); background: var(--paper);
+  border-top: 2px solid var(--ink); border-bottom: 1px solid var(--rule);
+}
+table.reg tbody.grp:first-of-type tr.grp-h th { border-top: 0; }
+.g-name { font-weight: 600; margin-right: 10px; }
+.g-cnt { font-weight: 400; color: var(--ink-2); font-size: 13px; }
+.g-path { display: block; font-weight: 400; font-size: 12px; color: var(--ink-3); overflow-wrap: anywhere; margin-top: 2px; }
+
+/* настройки: папки библиотеки */
+.libs { list-style: none; margin: 0 0 12px; padding: 0; max-width: 900px; border-top: 1px solid var(--rule-2); }
+.libs li { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--rule-2); }
+.lib-main { min-width: 0; }
+.lib-path { display: block; font-family: var(--mono); font-size: 14px; overflow-wrap: anywhere; }
+.lib-secs { display: block; margin-top: 3px; font-size: 13px; color: var(--ink-2); }
+.lib-secs .bad { color: var(--red); }
+.lib-none { color: var(--ink-2); }
+.lib-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; max-width: 900px; }
+.lib-add .pickrow { flex: 1 1 100%; }
+.note.warn { color: var(--amber); }
 
 /* индекс */
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 8px 22px; margin: 0 0 18px; font-size: 14.5px; }

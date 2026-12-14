@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import traceback
@@ -38,7 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings,
-                        now_human, ocr_plan, safe_filename, setup_console, stem_text, update_registry)
+                        now_human, ocr_plan, rename_registry_rows, safe_filename, setup_console, stem_text,
+                        update_registry)
 
 try:
     import pymupdf
@@ -645,8 +647,10 @@ def save_tables_xlsx(tables, out_path: Path, src_name: str) -> None:
 # Индексация
 # ---------------------------------------------------------------------------
 def collect_files(st, only: str | None = None):
-    files = []
-    for root in st.library:
+    files, seen = [], set()
+    # Если одна папка библиотеки лежит внутри другой, файл учитывается один раз — от внешней папки
+    # (иначе при каждом обновлении документ «перескакивал» бы из раздела в раздел).
+    for root in sorted(st.library, key=lambda r: len(r.parts)):
         if not root.is_dir():
             continue
         for dirpath, _dirs, names in os.walk(root, onerror=lambda e: None):
@@ -656,9 +660,107 @@ def collect_files(st, only: str | None = None):
                     continue
                 if only and only.lower() not in nm.lower():
                     continue
+                key = path_key(p)
+                if key in seen:
+                    continue
+                seen.add(key)
                 files.append((root, p))
     files.sort(key=lambda x: str(x[1]).lower())
     return files
+
+
+def path_key(p) -> str:
+    """Путь файла для сравнения: в Windows регистр букв в пути не важен."""
+    return os.path.normcase(str(p))
+
+
+def previous_docs(st) -> dict:
+    """{path_key: (папка библиотеки, путь в библиотеке)} из существующего индекса (перед пересозданием)."""
+    if not st.index_db.exists():
+        return {}
+    try:
+        con = sqlite3.connect(st.index_db)
+        try:
+            return {path_key(p): (r, rel) for p, r, rel in con.execute("SELECT path, root, relpath FROM docs")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+
+
+def _pairs(pairs) -> str:
+    text = "; ".join(f"«{old}» → «{new}»" for old, new in pairs[:5])
+    return text + (f" и ещё {len(pairs) - 5}" if len(pairs) > 5 else "")
+
+
+def move_registry_rows(st, moving: dict) -> tuple:
+    """
+    moving — {path_key: (прежняя папка библиотеки, прежний путь в библиотеке, новый путь в библиотеке)}.
+    Переносит строки реестра. → (ключи документов, которые остаются на прежнем месте, текст для журнала).
+    """
+    if not moving:
+        return set(), ""
+    res = rename_registry_rows(st, {old: new for _, old, new in moving.values()})
+    if res["error"]:
+        stay = {key for key, (_, old, new) in moving.items() if old.lower() != new.lower()}
+        return stay, (f"Папки библиотеки изменились, но документы пока остаются в прежних разделах ({len(stay)}): "
+                      f"{res['error']}. Закройте реестр (или снимите с него «только чтение») и обновите индекс "
+                      "ещё раз — статусы перенесутся вместе с документами.") if stay else ""
+    held = {old.lower() for old, _new, _why in res["conflicts"]}
+    stay = {key for key, (_, old, _new) in moving.items() if old.lower() in held}
+    n = len(moving) - len(stay)
+    lines = []
+    if n:
+        lines.append(f"Папки библиотеки изменились — документы перенесены в новые разделы: {n}"
+                     + (f"; строки реестра перенесены вместе с ними: {res['moved']}" if res["moved"] else ""))
+    why = {w: [(o, nw) for o, nw, x in res["conflicts"] if x == w] for w in ("строка", "два", "очередь")}
+    if why["строка"]:
+        lines.append(f"Реестр: на новом пути уже есть другая строка со статусом или примечанием — документы "
+                     f"остаются в прежних разделах ({len(why['строка'])}), пока в реестре не останется одна строка "
+                     f"из двух (лишнюю удалите): {_pairs(why['строка'])}.")
+    if why["два"]:
+        lines.append(f"Реестр: на один и тот же путь переходят два документа из разных папок библиотеки — они "
+                     f"остаются в прежних разделах ({len(why['два'])}); переименуйте файл или папку у одного из них: "
+                     f"{_pairs(why['два'])}.")
+    if why["очередь"]:
+        lines.append(f"Ждут своей очереди ({len(why['очередь'])}): новый путь пока занят документом, который сам "
+                     f"остаётся на месте, — эти документы перенесутся сами вслед за ним, удалять ничего не нужно: "
+                     f"{_pairs(why['очередь'])}.")
+    return stay, "\n".join(lines)
+
+
+def hold_back(stay: set, moving: dict, fresh: dict) -> tuple:
+    """
+    Документ, который остаётся в прежней папке библиотеки, сохраняет прежний путь в библиотеке. Этот путь не
+    должен достаться другому документу (иначе у двух документов будет одна строка реестра и один статус):
+    переезжающий туда документ тоже остаётся на месте, новый — пока не добавляется в индекс.
+    moving — {ключ: (прежняя папка, прежний путь, новый путь)}, fresh — {ключ: путь} новых документов.
+    → (все остающиеся, сколько из них добавилось здесь, ключи отложенных новых документов).
+    """
+    stay, extra = set(stay), 0
+    while stay:
+        taken = {moving[k][1].lower() for k in stay}
+        more = {k for k, (_, old, new) in moving.items()
+                if k not in stay and old.lower() != new.lower() and new.lower() in taken}
+        if not more:
+            break
+        stay |= more
+        extra += len(more)
+    taken = {moving[k][1].lower() for k in stay}
+    return stay, extra, {k for k, rel in fresh.items() if rel.lower() in taken}
+
+
+def hold_back_note(extra: int, wait: list) -> str:
+    lines = []
+    if extra:
+        lines.append(f"Ещё документы остаются в прежних разделах ({extra}): их новый путь в библиотеке пока занят "
+                     "документом, который сам остаётся на месте, — перенесутся вслед за ним.")
+    if wait:
+        lines.append(f"Новые документы пока не добавлены в индекс ({len(wait)}): путь в библиотеке у них такой же, "
+                     "как у документа, который ещё остаётся в прежнем разделе, — добавятся, когда он переедет: "
+                     + "; ".join(f"«{rel}»" for rel in sorted(wait)[:5])
+                     + (f" и ещё {len(wait) - 5}" if len(wait) > 5 else "") + ".")
+    return "\n".join(lines)
 
 
 def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> int:
@@ -717,7 +819,8 @@ def main(argv=None) -> int:
     bad = [str(p) for p in st.library if not p.is_dir()]
     if bad:
         raise NtdError("Папка с нормативами не найдена: " + "; ".join(bad) +
-                       f"\nИсправьте путь в {st.config_path.name} (строка library = ...).")
+                       "\nУберите её в окне программы («Настройки» → «Папки библиотеки» → «Убрать») "
+                       f"или исправьте путь в {st.config_path.name} (строка library = ...).")
 
     ocr_on, langs, tessdata, ocr_note = ocr_plan(st)
     if args.no_ocr:
@@ -729,26 +832,77 @@ def main(argv=None) -> int:
                           ocr_all=args.ocr_all)
 
     # --force без --only пересоздаёт индекс целиком; с --only — переиндексирует только выбранные файлы
-    con = connect_db(st, create=True, rebuild=args.force and not args.only)
+    rebuild = args.force and not args.only
     files = collect_files(st, args.only)
-    known = {r["path"]: r for r in con.execute("SELECT id, path, size, mtime FROM docs")}
-    failed = {r["path"]: r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
-    todo, skipped_failed = [], []
+    # Документ, у которого изменилась папка библиотеки (а с ней — путь в библиотеке и раздел), переносится
+    # вместе со своей строкой реестра Excel: статус, вписанный человеком, привязан к этому пути.
+    stay_old, wait, move_note = {}, set(), ""
+    if rebuild:
+        # Перед пересозданием: старый индекс ещё есть — переносим строки реестра заранее. Что перенести нельзя,
+        # пишется под прежней папкой библиотеки (путь в библиотеке не меняется) — перенесём в следующий раз.
+        prev = previous_docs(st)
+        moving, fresh = {}, {}
+        for root, p in files:
+            key, rel = path_key(p), str(p.relative_to(root))
+            old = prev.get(key)
+            if old is None:
+                fresh[key] = rel
+            elif old[1].lower() != rel.lower():
+                moving[key] = (old[0], old[1], rel)
+        stay, move_note = move_registry_rows(st, moving)
+        stay, extra, wait = hold_back(stay, moving, fresh)
+        move_note = "\n".join(x for x in (move_note, hold_back_note(extra, [fresh[k] for k in wait])) if x)
+        stay_old = {key: (Path(moving[key][0]), moving[key][1]) for key in stay}
+    con = connect_db(st, create=True, rebuild=rebuild)
+    known = {path_key(r["path"]): r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
+    failed = {path_key(r["path"]): r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
+    todo, skipped_failed, moving, fresh = [], [], {}, {}
     for root, p in files:
         try:
             s = p.stat()
         except OSError:
             continue
-        f = failed.get(str(p))
+        key = path_key(p)
+        k, f = known.get(key), failed.get(key)
+        rel = str(p.relative_to(root))
+        if key in wait:
+            continue                                        # новый документ подождёт (см. hold_back)
         if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (args.force or args.only):
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
-            continue
-        k = known.get(str(p))
-        if args.force or args.ocr_all or k is None or k["size"] != s.st_size or k["mtime"] != int(s.st_mtime):
-            todo.append((root, p, s.st_size, int(s.st_mtime)))
+        elif (args.force or args.ocr_all or k is None or k["size"] != s.st_size
+              or k["mtime"] != int(s.st_mtime)):
+            todo.append((stay_old[key][0] if key in stay_old else root, p, s.st_size, int(s.st_mtime)))
+        if k is None:
+            fresh[key] = rel
+        elif (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
+            # Список папок библиотеки изменился (или путь записан в другом регистре): документ теперь в другой
+            # папке и, возможно, в другом разделе. Неизменённый файл не перечитываем — только запоминаем это.
+            moving[key] = (k["root"], k["relpath"], rel, k["id"], str(p), str(root))
+    if moving:
+        stay, move_note = move_registry_rows(st, {key: m[:3] for key, m in moving.items()})
+        stay, extra, wait = hold_back(stay, {key: m[:3] for key, m in moving.items()}, fresh)
+        move_note = "\n".join(x for x in (move_note, hold_back_note(extra, [fresh[k] for k in wait])) if x)
+        for key, (old_root, _old_rel, rel, doc_id, path_s, root_s) in moving.items():
+            if key in stay:      # остаётся в прежней папке библиотеки; обновляется только написание пути
+                con.execute("UPDATE docs SET path=? WHERE id=?", (path_s, doc_id))
+            else:                # переносим сразу, до перечитывания: сбой при чтении не разлучит его с реестром
+                con.execute("UPDATE docs SET path=?, root=?, relpath=? WHERE id=?", (path_s, root_s, rel, doc_id))
+        todo = [(Path(moving[path_key(p)][0]) if path_key(p) in stay else root, p, size, mtime)
+                for root, p, size, mtime in todo if path_key(p) not in wait]
+    file_of = {path_key(p): p for _r, p in files} if stay_old else {}
+    for key, (old_root, old_rel) in stay_old.items():
+        # Пересоздание: документ, оставленный в прежнем разделе, сразу записывается в индекс под прежним путём
+        # (пока без текста). Если пересоздание прервут или файл не прочитается, в следующий раз программа
+        # увидит прежний путь и перенесёт документ вместе с его строкой реестра.
+        p = file_of[key]
+        con.execute("INSERT INTO docs(path, root, relpath, name, title, ext, size, mtime, pages, chunks, tables, "
+                    "ocr_pages, images_no_text, indexed_at, warnings) VALUES(?,?,?,?,?,?,-1,-1,0,0,0,0,0,?,?)",
+                    (str(p), str(old_root), old_rel, p.name, "", p.suffix.lower(), now_human(),
+                     "Документ ещё не прочитан — обновите индекс (если не поможет, см. журнал индексации)."))
+    con.commit()
     removed = []
     if not args.only:
-        present = {str(p) for _, p in files}
+        present = {path_key(p) for _, p in files}
         removed = [k for k in known if k not in present]
         for k in removed:
             delete_doc(con, known[k]["id"])
@@ -756,6 +910,8 @@ def main(argv=None) -> int:
 
     print(f"Библиотека: {'; '.join(str(p) for p in st.library)}")
     print(f"Файлов: {len(files)} | к индексации: {len(todo)} | удалено из индекса: {len(removed)}")
+    if move_note:
+        print(move_note)
     if skipped_failed:
         print(f"Пропущено файлов, которые не открылись в прошлый раз и с тех пор не менялись: "
               f"{len(skipped_failed)} (список — в index_log.txt; повторить: ключ --force)")
@@ -775,7 +931,9 @@ def main(argv=None) -> int:
         try:
             res = extract_document(path, opts, progress)
             write_doc(con, root, path, res, size, mtime)
-            con.execute("DELETE FROM failed WHERE path=?", (str(path),))
+            old_failed = failed.get(path_key(path))
+            for fp in {str(path), old_failed["path"] if old_failed else str(path)}:
+                con.execute("DELETE FROM failed WHERE path=?", (fp,))
             con.commit()
             xlsx = tables_xlsx_path(st, root, path)
             if res["tables"]:

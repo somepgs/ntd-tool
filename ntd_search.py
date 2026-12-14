@@ -11,6 +11,7 @@ ntd_search.py — поиск по индексу НТД
     python ntd_search.py "\"категория помещения\" ИЛИ взрывопожароопасность"
     python ntd_search.py --regex "не менее\\s+\\d+(,\\d+)?\\s*м" --doc "2.02"
     python ntd_search.py --doc "СП РК 2.04" --clause 4.2.3     (показать пункт целиком)
+    python ntd_search.py --section general,oil резервуар         (искать только в этих разделах)
     python ntd_search.py --list                                  (список документов в индексе)
     python ntd_search.py --report "СП РК 2.04"                   (отчёт: где формулы-картинки, сканы, таблицы)
 
@@ -31,9 +32,9 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, NtdError,
-                        connect_db, doc_labels, highlight_ranges, load_settings, make_snippet, now_human, now_stamp,
-                        open_file, parse_query, pdf_link, read_registry, safe_filename, setup_console,
-                        spans_list, status_info, token_matcher)
+                        connect_db, doc_labels, highlight_ranges, list_sections, load_settings, make_snippet,
+                        match_sections, now_human, now_stamp, open_file, parse_query, pdf_link, read_registry,
+                        safe_filename, section_names, setup_console, spans_list, status_info, token_matcher)
 
 try:
     import pymupdf
@@ -104,6 +105,25 @@ def run_search(con, q, limit: int, kind: str | None = None, ids=None):
         if len(hits) >= limit:
             break
     return hits
+
+
+def pick_sections(con, st, values) -> tuple:
+    """
+    Ключ --section: названия разделов через запятую (можно повторять ключ).
+    Возвращает (id документов, выбранные разделы); без ключа — (None, []).
+    """
+    if not values:
+        return None, []
+    sections = list_sections(con, st.library)
+    wanted = []
+    for v in values:
+        whole, _ = match_sections(sections, [v])          # имя папки может само содержать запятую
+        wanted += [v] if whole else [x.strip() for x in v.split(",") if x.strip()]
+    found, unknown = match_sections(sections, wanted)
+    if unknown or not found:
+        raise NtdError(f"Раздел не найден: {', '.join(unknown) or '—'}.\n"
+                       f"Разделы в индексе: {section_names(sections)}.")
+    return sorted(i for s in found for i in s["ids"]), found
 
 
 def location(h) -> str:
@@ -318,11 +338,15 @@ def build_html(hits, q, query_text: str, reg, st, with_images: bool = True) -> P
 # ---------------------------------------------------------------------------
 # Список документов и отчёт по документу
 # ---------------------------------------------------------------------------
-def list_docs(con, reg) -> None:
-    rows = con.execute("SELECT * FROM docs ORDER BY relpath").fetchall()
+def list_docs(con, reg, ids=None, st=None) -> None:
+    rows = [r for r in con.execute("SELECT * FROM docs ORDER BY relpath").fetchall()
+            if ids is None or r["id"] in set(ids)]
     if not rows:
-        print("Индекс пуст.")
+        print("Индекс пуст." if ids is None else "В выбранных разделах документов нет.")
         return
+    sections = list_sections(con, st.library if st else None)
+    if len(sections) > 1:
+        print(f"Разделы библиотеки: {section_names(sections)}\n")
     print(f"{'№':>3}  {'Файл':<44} {'Обозначение':<28} {'Стр':>4} {'Фрг':>5} {'Табл':>4} "
           f"{'OCR':>4} {'Карт':>4}  Статус")
     for i, r in enumerate(rows, 1):
@@ -407,7 +431,7 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
 # ---------------------------------------------------------------------------
 # Основная логика
 # ---------------------------------------------------------------------------
-def do_search(con, st, text: str, args, reg) -> None:
+def do_search(con, st, text: str, args, reg, ids=None) -> None:
     q = parse_query(text, regex=args.regex, doc=args.doc, clause=args.clause)
     for e in q.errors:
         print("! " + e)
@@ -417,7 +441,7 @@ def do_search(con, st, text: str, args, reg) -> None:
         print("Пустой запрос. Подсказка: ?")
         return
     try:
-        hits = run_search(con, q, args.limit or st.max_results, args.kind)
+        hits = run_search(con, q, args.limit or st.max_results, args.kind, ids=ids)
     except sqlite3.OperationalError as e:
         print(f"! Не удалось выполнить запрос ({e}). Проверьте кавычки и знаки в запросе.")
         return
@@ -426,6 +450,8 @@ def do_search(con, st, text: str, args, reg) -> None:
         shown += f"  [док: {q.doc_filter}]"
     if q.clause and "п:" not in shown:
         shown += f"  [п. {q.clause}]"
+    if getattr(args, "section_names", ""):
+        shown += f"  [разделы: {args.section_names}]"
     print(f"\nНайдено: {len(hits)}" + (" (показаны лучшие)" if len(hits) >= (args.limit or st.max_results) else ""))
     print_hits(hits, q, reg)
     if not args.no_html:
@@ -443,6 +469,8 @@ def main(argv=None) -> int:
     ap.add_argument("-d", "--doc", help="искать только в документах с этим текстом в имени/обозначении")
     ap.add_argument("-p", "--clause", help="номер пункта, например 4.2.3")
     ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"], help="только такие фрагменты")
+    ap.add_argument("-s", "--section", action="append", metavar="РАЗДЕЛЫ",
+                    help="искать только в этих разделах библиотеки (папках), через запятую: general,oil")
     ap.add_argument("-n", "--limit", type=int, help="сколько результатов (по умолчанию из config.ini)")
     ap.add_argument("--list", action="store_true", help="список документов в индексе")
     ap.add_argument("--report", metavar="ДОКУМЕНТ", help="HTML-отчёт по документу")
@@ -459,8 +487,10 @@ def main(argv=None) -> int:
     st = load_settings(args.config)
     con = connect_db(st)
     reg = read_registry(st)
+    ids, chosen = pick_sections(con, st, args.section)
+    args.section_names = ", ".join(s["name"] for s in chosen)
     if args.list:
-        list_docs(con, reg)
+        list_docs(con, reg, ids, st)
         return 0
     if args.report:
         path = doc_report(con, st, reg, args.report, with_images=not args.no_images)
@@ -471,10 +501,12 @@ def main(argv=None) -> int:
         return 0
     text = " ".join(args.query).strip()
     if text or args.regex or args.clause:
-        do_search(con, st, text, args, reg)
+        do_search(con, st, text, args, reg, ids)
         return 0
     n_docs = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
     print(f"Поиск по НТД — в индексе документов: {n_docs}.")
+    if chosen:
+        print(f"Ищу только в разделах: {args.section_names} (документов: {len(ids)}).")
     print(HELP_TEXT)
     while True:
         try:
@@ -488,7 +520,7 @@ def main(argv=None) -> int:
             print(HELP_TEXT)
             continue
         reg = read_registry(st)          # реестр могли поправить в Excel — перечитываем
-        do_search(con, st, s, args, reg)
+        do_search(con, st, s, args, reg, ids)
         print()
     return 0
 

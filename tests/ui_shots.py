@@ -27,6 +27,7 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search", "#/search?q=" + quote("противопожарные расстояния"), 1440),
     ("search_regex", "#/search?mode=re&q=" + quote(r"не менее \d+ м"), 1440),
     ("search_narrow", "#/search?q=" + quote("резервуары"), 1100),
+    ("search_sections", "#/search?q=" + quote("резервуаров") + "&sec=" + quote("Пожарная безопасность", safe=""), 1440),
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("tools", "#/tools", 1440),

@@ -43,8 +43,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from ntd_common import (CONFIG_EXAMPLE, TOOL_DIR, NtdError, connect_db, doc_labels, highlight_ranges,
-                        latest_indexed, load_settings, make_snippet, ocr_plan, parse_query, read_registry,
-                        resolve_path, spans_list, status_info, token_matcher)
+                        latest_indexed, list_sections, load_settings, make_snippet, ocr_plan, parse_query,
+                        read_registry, resolve_path, section_doc_ids, section_label, spans_list, status_info,
+                        token_matcher)
 from ntd_search import KIND_LABEL, doc_report, esc_hl, location, render_region, run_search
 
 try:
@@ -233,27 +234,172 @@ def open_window(url: str, app_window: bool = True) -> None:
     webbrowser.open(url)
 
 
-def save_library(st, value: str) -> list:
-    """Записать папки с нормативами в config.ini (остальные строки файла не трогаются)."""
-    parts = [x.strip().strip('"') for x in str(value).split("|") if x.strip().strip('"')]
+def save_library(st, value, check=None) -> list:
+    """
+    Записать папки с нормативами в config.ini (остальные строки файла не трогаются).
+    value — список папок или строка «A | B». check — какие папки проверить на существование
+    (по умолчанию все).
+    """
+    items = value if isinstance(value, (list, tuple)) else str(value).split("|")
+    parts = [str(x).strip().strip('"') for x in items if str(x).strip().strip('"')]
     if not parts:
         raise NtdError("Укажите папку с нормативами.")
-    missing = [x for x in parts if not resolve_path(x).is_dir()]
+    missing = [x for x in (parts if check is None else check) if not resolve_path(x).is_dir()]
     if missing:
-        raise NtdError("Папка не найдена: " + "; ".join(missing))
+        raise NtdError("Папка не найдена: " + "; ".join(missing) +
+                       ". Проверьте путь или выберите папку кнопкой «Добавить папку…».")
     line = "library = " + " | ".join(parts)
     path = st.config_path
     src = path if path.exists() else path.with_name(CONFIG_EXAMPLE)   # нет config.ini — берём шаблон с пояснениями
     text = src.read_text(encoding="utf-8-sig") if src.exists() else "[paths]\n"
-    rx = re.compile(r"(?m)^[ \t]*library[ \t]*=.*$")
-    if rx.search(text):
-        text = rx.sub(lambda m: line, text, count=1)
-    elif re.search(r"(?m)^\[paths\][ \t]*$", text):
-        text = re.sub(r"(?m)^\[paths\][ \t]*$", lambda m: m.group(0) + "\n" + line, text, count=1)
+    lines = text.split("\n")
+    lay = _paths_layout(lines)
+    if lay["library"]:
+        first, last, indent = lay["library"]
+        # Строки значения заменяются одной; пустые строки и комментарии между ними остаются как были.
+        lines[first:last + 1] = [indent + line] + [x for x in lines[first + 1:last + 1] if _is_blank_or_comment(x)]
+        text = "\n".join(lines)
+    elif lay["header"] is not None:
+        # Строки library нет — вставляем сразу после [paths] с отступом следующей значимой строки: тогда та
+        # не станет продолжением значения library (продолжение — только строка с бо́льшим отступом).
+        after = next((x for x in lines[lay["header"] + 1:] if not _is_blank_or_comment(x)), "")
+        lines.insert(lay["header"] + 1, after[:len(after) - len(after.lstrip())] + line)
+        text = "\n".join(lines)
     else:
-        text = "[paths]\n" + line + "\n\n" + text
+        # Раздела [paths] нет — дописываем его в конец: строка без отступа не может оказаться продолжением значения.
+        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + "[paths]\n" + line + "\n"
     path.write_text(text, encoding="utf-8")
     return parts
+
+
+_SECTION_RE = re.compile(r"\[(?P<name>.+)\]")
+_OPTION_RE = re.compile(r"(?P<name>.*?)\s*[=:]")
+
+
+def _is_blank_or_comment(raw: str) -> bool:
+    s = raw.strip()
+    return not s or s[0] in "#;"
+
+
+def _paths_layout(lines: list) -> dict:
+    """
+    Разбор config.ini так, как его читает configparser: имя параметра в любом регистре, «=» или «:», значение
+    может продолжаться на следующих строках с бо́льшим отступом, пустые строки и комментарии его не прерывают.
+    → {"library": (первая строка, последняя строка, отступ) или None, "header": строка [paths] или None}.
+    """
+    out = {"library": None, "header": None}
+    section, opt_indent = None, None
+    for i, raw in enumerate(lines):
+        if _is_blank_or_comment(raw):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if opt_indent is not None and indent > opt_indent:
+            continue                           # продолжение значения предыдущего параметра
+        opt_indent = None
+        m = _SECTION_RE.match(raw.strip())
+        if m:
+            section = m.group("name")
+            if section == "paths" and out["header"] is None:
+                out["header"] = i
+            continue
+        m = _OPTION_RE.match(raw.strip())
+        if m:
+            opt_indent = indent
+            if section == "paths" and out["library"] is None and m.group("name").strip().lower() == "library":
+                out["library"] = (i, _last_value_line(lines, i), raw[:indent])
+    return out
+
+
+def _last_value_line(lines: list, first: int) -> int:
+    """Последняя непустая строка значения, начинающегося в строке first (без хвостовых пустых и комментариев)."""
+    indent = len(lines[first]) - len(lines[first].lstrip())
+    last = first
+    for i in range(first + 1, len(lines)):
+        if _is_blank_or_comment(lines[i]):
+            continue
+        if len(lines[i]) - len(lines[i].lstrip()) > indent:
+            last = i
+        else:
+            break
+    return last
+
+
+def _same_folder_key(p) -> str:
+    return os.path.normcase(os.path.normpath(str(p)))
+
+
+def _is_inside(child, parent) -> bool:
+    """child лежит внутри parent (на любой глубине) и не совпадает с ним."""
+    c, p = _same_folder_key(child), _same_folder_key(parent)
+    return c != p and c.startswith(p.rstrip("\\/") + os.sep)
+
+
+def add_library_folder(st, folder: str) -> tuple:
+    """
+    Добавить папку в список папок библиотеки. Возвращает (папки, пояснение).
+    Папка внутри уже добавленной не нужна: она и так просматривается, а её подпапки — разделы.
+    Если добавить папку, в которой лежит уже добавленная, та убирается из списка (иначе документы
+    попали бы в индекс дважды).
+    """
+    new = str(folder or "").strip().strip('"')
+    if not new:
+        raise NtdError("Укажите папку: выберите её кнопкой «Добавить папку…» или впишите путь.")
+    path = resolve_path(new)
+    if not path.is_dir():
+        raise NtdError(f"Папка не найдена: {new}. Проверьте путь или выберите папку кнопкой «Добавить папку…».")
+    keep, dropped = [], []
+    for raw in st.library_raw:
+        cur = resolve_path(raw)
+        if _same_folder_key(cur) == _same_folder_key(path):
+            raise NtdError(f"Эта папка уже есть в списке: {raw}")
+        if _is_inside(path, cur):
+            raise NtdError(f"Папка {new} уже входит в папку библиотеки {raw}: её документы и так просматриваются, "
+                           "а подпапки первого уровня становятся разделами. Добавлять её не нужно.")
+        (dropped if _is_inside(cur, path) else keep).append(raw)
+    # Ни одной папки из списка нет на диске и из них ничего не прочитано в индекс — это папка-пример
+    # из шаблона (первый запуск) или опечатка: новая папка её заменяет, иначе индекс не обновится.
+    # Папку, из которой документы уже в индексе, не трогаем (сетевой диск мог быть временно отключён).
+    absent = [raw for raw in keep if not resolve_path(raw).is_dir()]
+    replaced = []
+    if keep and len(absent) == len(keep) and not (_indexed_roots(st) & {_same_folder_key(resolve_path(x)) for x in absent}):
+        replaced, keep, absent = keep, [], []
+    parts = save_library(st, keep + [new], check=[new])
+    notes = []
+    if replaced:
+        notes.append("Заменена папка, которой нет на диске: " + "; ".join(replaced))
+    if dropped:
+        notes.append("Убрано из списка, потому что входит в добавленную папку: " + "; ".join(dropped))
+    if absent:
+        notes.append("Сейчас нет на диске: " + "; ".join(absent) + ". Пока такая папка в списке, индекс не "
+                     "обновится: подключите её (сетевой диск, флешка) или нажмите у неё «Убрать», если она "
+                     "больше не нужна")
+    return parts, ". ".join(notes)
+
+
+def _indexed_roots(st) -> set:
+    """Папки библиотеки, из которых в индексе есть документы (в виде _same_folder_key)."""
+    if not st.index_db.exists():
+        return set()
+    try:
+        con = connect_db(st)
+        try:
+            return {_same_folder_key(r[0]) for r in con.execute("SELECT DISTINCT root FROM docs")}
+        finally:
+            con.close()
+    except (NtdError, sqlite3.Error):
+        return set()
+
+
+def remove_library_folder(st, folder: str) -> list:
+    """Убрать папку из списка папок библиотеки (сами файлы не трогаются)."""
+    target = _same_folder_key(resolve_path(str(folder or "").strip().strip('"')))
+    keep = [raw for raw in st.library_raw if _same_folder_key(resolve_path(raw)) != target]
+    if len(keep) == len(st.library_raw):
+        raise NtdError("Такой папки нет в списке. Закройте и откройте раздел «Настройки» заново.")
+    if not keep:
+        raise NtdError("Нельзя убрать единственную папку: программе нужна хотя бы одна. "
+                       "Сначала добавьте другую папку, потом уберите эту.")
+    return save_library(st, keep, check=[])
 
 
 # ---------------------------------------------------------------------------
@@ -597,13 +743,15 @@ class Handler(BaseHTTPRequestHandler):
              "windows": os.name == "nt", "job": self.app.job.brief(), "ocr": {"on": on, "note": note},
              "config": str(st.config_path), "tool_dir": str(TOOL_DIR), "python": sys.version.split()[0],
              "port": self.app.port, "pdf_ok": pymupdf is not None, "registry": str(st.registry),
-             "registry_exists": st.registry.exists()}
+             "registry_exists": st.registry.exists(), "sections": []}
         if d["index_exists"]:
             try:
                 con = self.app.db()
                 d["docs"] = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
                 d["chunks"] = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
                 d["last_indexed"] = latest_indexed(con)
+                d["sections"] = [{k: s[k] for k in ("key", "name", "path", "root", "folder", "docs", "chunks")}
+                                 for s in list_sections(con, st.library)]
                 con.close()
             except (NtdError, sqlite3.Error) as e:
                 d["index_error"] = str(e)
@@ -612,6 +760,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_docs(self, qs):
         con = self.app.db()
         reg = self.app.registry()
+        sec_of = {i: s["key"] for s in list_sections(con, self.app.st.library) for i in s["ids"]}
         out = []
         for r in con.execute("SELECT id, relpath, name, title, ext, pages, chunks, tables, ocr_pages, "
                              "images_no_text, indexed_at, warnings FROM docs ORDER BY relpath"):
@@ -622,7 +771,7 @@ class Handler(BaseHTTPRequestHandler):
                         "pages": r["pages"] or 0, "chunks": r["chunks"] or 0, "tables": r["tables"] or 0,
                         "ocr_pages": r["ocr_pages"] or 0, "images": r["images_no_text"] or 0,
                         "indexed_at": r["indexed_at"] or "", "warnings": r["warnings"] or "",
-                        "status": {"level": lvl, "label": label}})
+                        "status": {"level": lvl, "label": label}, "section": sec_of.get(r["id"], "")})
         con.close()
         return self._json({"docs": out})
 
@@ -641,14 +790,40 @@ class Handler(BaseHTTPRequestHandler):
         ids = [int(x) for x in ids] if isinstance(ids, list) and ids else None
         kind = b.get("kind") if b.get("kind") in ("text", "ocr", "table") else None
         limit = max(5, min(int(b.get("limit") or self.app.st.max_results), 500))
+        wanted = b.get("sections")
+        wanted = [str(x) for x in wanted if str(x).strip()] if isinstance(wanted, list) else []
         con = self.app.db()
         try:
+            sections = list_sections(con, self.app.st.library)
+            sec_ids, unknown = section_doc_ids(con, wanted, sections)
+            if sec_ids is not None and not sec_ids:
+                names = ", ".join(dict.fromkeys(section_label(x) for x in unknown))
+                msg = (f"Выбранные разделы ещё не прочитаны: {names}. Идёт обновление индекса — дождитесь его "
+                       "окончания или нажмите «Все» в строке «Где искать»." if self.app.job.running else
+                       f"Выбранных разделов нет в индексе: {names}. Нажмите «Все» в строке «Где искать» "
+                       "или отметьте разделы заново.")
+                return self._json({"errors": [msg], "hits": []})
+            note = ""
+            if sec_ids is not None and unknown:
+                # Часть выбранных разделов есть, часть — нет: ищем в тех, что есть, и говорим, где не искали.
+                names = list(dict.fromkeys(section_label(x) for x in unknown))
+                one, listed = len(names) == 1, ", ".join(names)
+                if self.app.job.running:
+                    note = (f"Раздел «{listed}» ещё не прочитан, в нём не искали" if one else
+                            f"Разделы ещё не прочитаны, в них не искали: {listed}") + \
+                        " — поиск повторится после обновления индекса."
+                else:
+                    note = (f"Раздела «{listed}» нет в индексе, в нём не искали." if one else
+                            f"Разделов нет в индексе, в них не искали: {listed}.")
+            if sec_ids is not None:
+                ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
             hits = run_search(con, q, limit, kind, ids=ids)
         except sqlite3.OperationalError as e:
             return self._json({"errors": [f"Запрос не разобран ({e}). Проверьте кавычки и знаки."], "hits": []})
         finally:
             con.close()
         reg = self.app.registry()
+        sec_of = {i: {"key": s["key"], "name": s["name"]} for s in sections for i in s["ids"]}
         out = []
         for h in hits:
             t = h["text"]
@@ -674,9 +849,10 @@ class Handler(BaseHTTPRequestHandler):
                         "status": {"level": lvl, "label": label, "text": entry.get("status") or "не проверен",
                                    "date": entry.get("date", ""), "from": entry.get("source", "")},
                         "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": cite,
-                        "images": [s[0] for s in spans[:2]]})
+                        "images": [s[0] for s in spans[:2]],
+                        "section": sec_of.get(h["doc_id"], {"key": "", "name": ""})})
         return self._json({"hits": out, "limited": len(hits) >= limit,
-                           "docs": len({h["doc_id"] for h in hits})})
+                           "docs": len({h["doc_id"] for h in hits}), "note": note})
 
     def api_snapshot(self, qs):
         if pymupdf is None:
@@ -790,9 +966,17 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": code == 0, "output": out.strip()})
 
     def api_settings(self, b):
-        parts = save_library(self.app.st, b.get("library", ""))
+        """Папки библиотеки: add — добавить одну, remove — убрать одну, library — записать весь список."""
+        note = ""
+        if "add" in b:
+            parts, note = add_library_folder(self.app.st, b.get("add"))
+        elif "remove" in b:
+            parts = remove_library_folder(self.app.st, b.get("remove"))
+        else:
+            parts = save_library(self.app.st, b.get("library", ""))
         self.app.reload_settings()
-        return self._json({"ok": True, "library": parts})
+        return self._json({"ok": True, "library": [str(p) for p in self.app.st.library], "saved": parts,
+                           "note": note, "missing": any(not p.is_dir() for p in self.app.st.library)})
 
     def api_pick(self, b):
         kind = "folder" if b.get("kind") == "folder" else "file"
