@@ -254,7 +254,8 @@ def test_read_lists_groups_rows_by_number_and_explains_bad_rows(tmp_path):
 
 
 def test_synthetic_list_gives_known_recall_precision_and_documents(est, db, tmp_path):
-    res = evaluate(est, write_etalon(tmp_path / "e.xlsx", lists=LIST_ROWS), con=db, write=False)
+    p = write_etalon(tmp_path / "e.xlsx", lists=LIST_ROWS)
+    res = evaluate(est, p, con=db, write=False, all_words=True)
     assert res["metrics"]["Всего"]["recall"] == pytest.approx(0.7)       # обычные вопросы — как раньше
     (r,) = res["lists"]
     m = r["m"]
@@ -270,11 +271,15 @@ def test_synthetic_list_gives_known_recall_precision_and_documents(est, db, tmp_
     text = "\n".join(summary_lines(res))
     assert "Перечень №П1" in text and "полнота 0,500 (3 из 6" in text and "прямое 3 из 3" in text
     assert "документы 2 из 3" in text and f"точность {3 / (4 + scan):.3f}".replace(".", ",") in text
+    # мягкое совпадение (спецификация 11, 11.4) находит и пункты только со «складом» — связанные места
+    (soft,) = evaluate(est, p, con=db, write=False)["lists"]
+    assert soft["m"]["found"] == 6 and soft["m"]["docs"] == (3, 3)
+    assert soft["m"]["correct"] >= 6 and soft["m"]["hits"] > m["hits"]
 
 
 def test_list_report_history_and_comparison(est, db, tmp_path):
     p = write_etalon(tmp_path / "e.xlsx", lists=LIST_ROWS)
-    first = evaluate(est, p, con=db)
+    first = evaluate(est, p, con=db, all_words=True)          # строгий поиск — известные цифры
     wb = openpyxl.load_workbook(first["report"])
     assert wb.sheetnames == ["Итог", "По вопросам", "Перечни — места", "Перечни — проверить"]
     places = list(wb["Перечни — места"].iter_rows(min_row=2, values_only=True))
@@ -296,7 +301,7 @@ def test_list_report_history_and_comparison(est, db, tmp_path):
     lists = [list(r) for r in LIST_ROWS] + [["П1", "", LIST_QUESTION, "docx-версия", "", "ТЕСТОВЫЙ ДОКУМЕНТ",
                                               "прямое", ""]]
     write_etalon(p, lists=lists)
-    second = evaluate(est, p, con=db)
+    second = evaluate(est, p, con=db, all_words=True)
     (r2,) = second["lists"]
     assert r2["m"]["found"] == 4 and r2["m"]["precision"] == pytest.approx(4 / (4 + scan))
     assert all("скан" in h["relpath"] for h in r2["extras"])

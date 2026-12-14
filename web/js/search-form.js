@@ -48,11 +48,12 @@ export function searchHTML() {
       <button type="button" role="radio" data-v="ocr" aria-checked="false">Распознанное со сканов</button>
     </div>
     <label>Пункт <input id="fclause" size="9" placeholder="4.2.3"></label>
+    <label title="Без пунктов, где есть не все слова запроса"><input type="checkbox" id="fall"> Все слова обязательно</label>
     <button type="button" class="link" id="fclear">Сбросить фильтры</button>
   </div>
   <div class="help" id="help" hidden>
     <table>
-      <tr><td><code>склад резервуар</code></td><td>все слова в одном пункте; окончания не важны</td></tr>
+      <tr><td><code>склад резервуар</code></td><td>сначала пункты со всеми словами, ниже — где есть не все слова (галочка «Все слова обязательно» оставит только первые); окончания не важны</td></tr>
       <tr><td><code>"категория помещения"</code></td><td>точная фраза</td></tr>
       <tr><td><code>склад ИЛИ хранилище</code></td><td>любое из слов</td></tr>
       <tr><td><code>молниезащита -здание</code></td><td>без пунктов со словом «здание»</td></tr>
@@ -132,9 +133,10 @@ export function bindSearch() {
     if (S.searched) doSearch();
   });
   $("#fdoc").addEventListener("change", (e) => { S.docId = e.target.value; if (S.searched) doSearch(); });
+  $("#fall").addEventListener("change", (e) => { S.allWords = e.target.checked; if (S.searched) doSearch(); });
   $("#fclear").addEventListener("click", () => {
-    S.docId = ""; S.kind = ""; S.clause = "";
-    $("#fdoc").value = ""; $("#fclause").value = ""; setSeg("kind", "");
+    S.docId = ""; S.kind = ""; S.clause = ""; S.allWords = false;
+    $("#fdoc").value = ""; $("#fclause").value = ""; $("#fall").checked = false; setSeg("kind", "");
     if (S.searched && $("#q").value.trim()) doSearch();
   });
   $("#helpBtn").addEventListener("click", (e) => {

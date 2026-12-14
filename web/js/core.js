@@ -8,6 +8,8 @@ export const jobline = document.getElementById("jobline");
 export const S = {
   state: null, docs: null, hits: [], sel: -1, ndocs: 0, limited: false, errors: [], searched: false,
   mode: "words", kind: "", docId: "", clause: "", q: "", lastQ: { q: "", mode: "words" },
+  allWords: false,  // «Все слова обязательно» — без пунктов, где есть не все слова (спецификация 11, 11.4)
+  soft: false, absent: [],  // был ли мягкий поиск и каких слов запроса нет ни в одном документе
   sections: null,   // выбранные разделы библиотеки (ключи); null — все
   lastSec: "null",  // в каких разделах искал последний поиск (JSON) — чтобы заметить, что выбор поменяли
   searchSeq: 0,     // номер последнего поиска: ответ на более ранний, пришедший позже, не показываем

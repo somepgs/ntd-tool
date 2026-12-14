@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import math
 import re
 import sqlite3
 import sys
@@ -45,7 +46,8 @@ except ImportError:
 
 HELP_TEXT = """
 Как писать запрос:
-  склад резервуар            все слова в одном пункте; окончания не важны (склада, складов…)
+  склад резервуар            сначала пункты со всеми словами, ниже — где есть не все слова;
+                             окончания не важны (склада, складов…); --all-words — только все слова
   "категория помещения"      точная фраза подряд
   склад ИЛИ хранилище        любое из слов
   молниезащита -здание       исключить пункты со словом «здание»
@@ -70,13 +72,17 @@ def doc_ids_for(con, filt: str):
             if f in f"{r['relpath']} {r['title'] or ''}".casefold()]
 
 
-def run_search(con, q, limit: int, kind: str | None = None, ids=None):
-    """ids — список id документов (None — все); фильтр «док:» из запроса сужает его."""
+COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.text, c.spans, "
+        "d.path, d.relpath, d.name, d.title, d.ext")
+
+
+def _filters(con, q, kind: str | None, ids):
+    """Условия WHERE для документов, вида фрагмента и пункта. None — искать негде (пустой список документов)."""
     fids = doc_ids_for(con, q.doc_filter)
     if fids is not None:
         ids = fids if ids is None else [i for i in ids if i in set(fids)]
     if ids is not None and not ids:
-        return []
+        return None
     where, params = [], []
     if ids is not None:
         where.append(f"c.doc_id IN ({','.join('?' * len(ids))})")
@@ -87,8 +93,16 @@ def run_search(con, q, limit: int, kind: str | None = None, ids=None):
     if q.clause:
         where.append("(c.clause = ? OR c.clause LIKE ? OR c.clause LIKE ?)")
         params += [q.clause, q.clause + ".%", q.clause + " /%"]
-    cols = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.text, c.spans, "
-            "d.path, d.relpath, d.name, d.title, d.ext")
+    return where, params
+
+
+def run_search(con, q, limit: int, kind: str | None = None, ids=None):
+    """ids — список id документов (None — все); фильтр «док:» из запроса сужает его."""
+    f = _filters(con, q, kind, ids)
+    if f is None:
+        return []
+    where, params = f
+    cols = COLS
     if q.fts:
         sql = (f"SELECT {cols}, bm25(chunks_fts) AS score FROM chunks_fts "
                f"JOIN chunks c ON c.id = chunks_fts.rowid JOIN docs d ON d.id = c.doc_id "
@@ -107,6 +121,87 @@ def run_search(con, q, limit: int, kind: str | None = None, ids=None):
         if len(hits) >= limit:
             break
     return hits
+
+
+# ---------------------------------------------------------------------------
+# Мягкое совпадение: ярусы вместо «все слова обязательны» (спецификация 11, часть 11.4)
+# ---------------------------------------------------------------------------
+SOFT_CAP = 20000            # сколько кандидатов (фрагментов хотя бы с одним важным словом) просматривать
+
+
+def _fts_phrase(stems) -> str:
+    return '"' + " ".join(stems) + '"'
+
+
+def term_weights(con, terms) -> tuple:
+    """
+    Вес понятия — его редкость в индексе (idf, как в BM25): чем реже слово, тем важнее. Понятия, которых нет
+    ни в одном фрагменте, веса не получают — они возвращаются отдельно (absent).
+    """
+    n = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] or 1
+    weights, absent = {}, []
+    for word, stems in terms:
+        df = con.execute("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?",
+                         [_fts_phrase(stems)]).fetchone()[0]
+        if df:
+            weights[stems] = math.log(1 + (n - df + 0.5) / (df + 0.5))
+        else:
+            absent.append(word)
+    return weights, absent
+
+
+def _has(stems_text: str, stems: tuple) -> bool:
+    return f" {' '.join(stems)} " in stems_text
+
+
+def soft_hits(con, q, kind, ids, exclude: set, need: int, share: float) -> tuple:
+    """
+    Ярус 3: фрагменты, где нашлась не меньше доли share общего веса понятий запроса (но не все понятия).
+    Выше — где нашлись более редкие и потому более важные слова; при равенстве — по оценке BM25.
+    Возвращает (фрагменты с ключами tier, missing; слова, которых нет в индексе).
+    """
+    weights, absent = term_weights(con, q.terms)
+    total = sum(weights.values())
+    if not weights or need <= 0:
+        return [], absent
+    bar = share * total - 1e-9
+    # Кандидат обязан содержать хотя бы одно «тяжёлое» понятие: без них веса не хватит до порога.
+    heavy, rest = [], total
+    for st_ in sorted(weights, key=weights.get, reverse=True):
+        heavy.append(st_)
+        rest -= weights[st_]
+        if rest < bar:
+            break
+    f = _filters(con, q, kind, ids)
+    if f is None:
+        return [], absent
+    where, params = f
+    sql = ("SELECT c.id, bm25(chunks_fts) AS score, chunks_fts.stems AS stems FROM chunks_fts "
+           "JOIN chunks c ON c.id = chunks_fts.rowid WHERE chunks_fts MATCH ?" +
+           "".join(" AND " + w for w in where) + " ORDER BY score LIMIT ?")
+    rows = con.execute(sql, [" OR ".join(_fts_phrase(x) for x in heavy)] + params + [SOFT_CAP])
+    picked = []
+    for r in rows:
+        if r["id"] in exclude:
+            continue
+        text = f" {r['stems']} "
+        cover = sum(w for x, w in weights.items() if _has(text, x))
+        if cover >= bar:
+            missing = [word for word, x in q.terms if x not in weights or not _has(text, x)]
+            picked.append((-cover, r["score"], r["id"], missing))
+    picked.sort(key=lambda t: (round(t[0], 9), t[1]))
+    picked = picked[:need]
+    if not picked:
+        return [], absent
+    byid = {r["id"]: dict(r) for r in con.execute(
+        f"SELECT {COLS} FROM chunks c JOIN docs d ON d.id = c.doc_id "
+        f"WHERE c.id IN ({','.join('?' * len(picked))})", [p[2] for p in picked])}
+    out = []
+    for _c, score, cid, missing in picked:
+        h = byid[cid]
+        h.update(score=score, tier=3, missing=missing)
+        out.append(h)
+    return out, absent
 
 
 def pick_sections(con, st, values) -> tuple:
@@ -158,6 +253,7 @@ class SearchRequest:
     doc_ids: list | None = None         # только эти документы (None — все)
     kind: str | None = None             # text / ocr / table
     limit: int = 50
+    all_words: bool = False             # «Все слова обязательно»: без яруса «не все слова» (спецификация 11, 11.4)
 
 
 @dataclass
@@ -167,7 +263,8 @@ class SearchResult:
     page_end, clause, kind, text, spans, path, relpath, name, title, ext, score) и то, что из неё следует:
     ranges — позиции подсветки в text; label, sub — подписи документа; entry — строка реестра; level,
     status — статус в РК; loc — место (страница, пункт); source — откуда текст и пометка «сверить»;
-    cite — текст цитаты; section — {key, name}.
+    cite — текст цитаты; section — {key, name}; tier — ярус (1 — все слова в пункте, 3 — не все слова,
+    спецификация 11, 11.4); missing — каких слов запроса нет в пункте.
     """
     query: Query | None = None
     hits: list = field(default_factory=list)
@@ -176,6 +273,8 @@ class SearchResult:
     missing: list = field(default_factory=list)  # выбранные разделы, которых нет в индексе
     empty: bool = False                         # пустой запрос
     limited: bool = False                       # найдено не меньше limit — показаны лучшие
+    soft: bool = False                          # был мягкий поиск (ярусы): запрос из простых слов
+    absent: list = field(default_factory=list)  # слова запроса, которых нет ни в одном документе
 
     @property
     def docs(self) -> int:
@@ -236,6 +335,20 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
         ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
     try:
         rows = run_search(con, q, req.limit, req.kind, ids=ids)
+        for h in rows:
+            h.update(tier=1, missing=[])
+        # Мягкое совпадение (11.4): ярус 1 — ровно то, что дал строгий поиск; ниже — пункты, где есть
+        # не все слова. Только для запроса из простых слов: старый синтаксис работает как раньше.
+        if q.plain and len(q.terms) >= 2 and q.regex is None and not req.all_words:
+            res.soft = True
+            if len(rows) < req.limit:
+                more, res.absent = soft_hits(con, q, req.kind, ids, {h["id"] for h in rows},
+                                             req.limit - len(rows), st.soft_share)
+                rows += more
+            else:
+                res.absent = term_weights(con, q.terms)[1]
+        elif q.plain and q.terms and q.regex is None and not rows:
+            res.absent = term_weights(con, q.terms)[1]       # ничего не нашлось — каких слов нет совсем
     except sqlite3.OperationalError as e:
         res.errors = [f"Запрос не разобран ({e}). Проверьте кавычки и знаки."]
         return res
@@ -270,9 +383,24 @@ def colorize(text: str, ranges, a: int, b: int) -> str:
     return "".join(out)
 
 
+TIER_LINE = "Ниже — пункты, где есть не все слова запроса"
+
+
+def missing_text(h) -> str:
+    """Подпись пункта яруса «не все слова» (спецификация 11, 11.4)."""
+    return "Нет в пункте: " + ", ".join(h["missing"]) if h.get("missing") else ""
+
+
+def absent_text(words) -> str:
+    return ("Этого слова нет ни в одном документе: " if len(words) == 1 else
+            "Этих слов нет ни в одном документе: ") + ", ".join(words) + "." if words else ""
+
+
 def print_hits(res: SearchResult, show: int = 10) -> None:
     hits = res.hits
     for i, h in enumerate(hits[:show], 1):
+        if h.get("tier", 1) > 1 and (i == 1 or hits[i - 2].get("tier", 1) == 1):
+            print(f"\n{ANSI_DIM}——— {TIER_LINE} ———{ANSI_RESET}")
         text, rng = h["text"], h["ranges"]
         a, b = make_snippet(text, rng, 360)
         snip = ("…" if a > 0 else "") + colorize(text, rng, a, b) + ("…" if b < len(text) else "")
@@ -281,6 +409,8 @@ def print_hits(res: SearchResult, show: int = 10) -> None:
         print(f"\n{ANSI_BOLD}[{i}] {h['label']}{ANSI_RESET} — {h['loc']}{kind}  "
               f"{col}({h['status']}){ANSI_RESET}")
         print(f"{ANSI_DIM}    {h['relpath']}" + (f" · {h['sub']}" if h["sub"] else "") + ANSI_RESET)
+        if missing_text(h):
+            print(f"    {ANSI_DIM}{missing_text(h)}{ANSI_RESET}")
         print("    " + snip.replace("\n", "\n    "))
     if len(hits) > show:
         print(f"\n… и ещё {len(hits) - show}. Все результаты — в HTML-отчёте.")
@@ -311,6 +441,8 @@ details{margin-top:6px} summary{cursor:pointer;color:#1f4fbf;font-size:13.5px}
 .snap{margin-top:8px} .snap div{font-size:12.5px;color:#666}
 .snap img{max-width:100%;border:1px solid #c8ccd4;border-radius:3px}
 button{font-size:12.5px;padding:3px 10px;margin-top:8px;cursor:pointer;border:1px solid #9aa4b2;border-radius:4px;background:#f8fafc}
+.tier{margin:22px 0 4px;padding-top:8px;border-top:2px dashed #9aa4b2;color:#555;font-size:14px}
+.miss{font-size:13px;color:#8a5a00;margin-bottom:4px}
 table.t{border-collapse:collapse;font-size:13.5px} table.t td,table.t th{border:1px solid #d5d9e0;padding:3px 8px;text-align:left;vertical-align:top}
 """
 JS = """
@@ -411,7 +543,11 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     else:
         parts.append("<div class='box'>Ничего не найдено. Попробуйте меньше слов, другое слово или "
                      "окончание со звёздочкой (молниезащит*).</div>")
+    if res.absent:
+        parts.append(f"<div class='box'>{html.escape(absent_text(res.absent))}</div>")
     for i, h in enumerate(hits, 1):
+        if h.get("tier", 1) > 1 and (i == 1 or hits[i - 2].get("tier", 1) == 1):
+            parts.append(f"<div class='tier'>{TIER_LINE}</div>")
         text, rng = h["text"], h["ranges"]
         a, b = make_snippet(text, rng, 700)
         snip = ("…" if a else "") + esc_hl(text[a:b], [(x - a, y - a) for x, y in rng if x >= a and y <= b]) + \
@@ -424,7 +560,8 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
                      f"<a href='{html.escape(link)}' title='Открыть файл'><b>{html.escape(title)}</b></a>"
                      f" — {html.escape(loc)}{kind}<span class='badge st-{lvl}'>{html.escape(label)}</span></div>"
                      f"<div class='file'>{html.escape(h['relpath'])}" + (f" · {html.escape(sub)}" if sub else "") +
-                     f"</div><div class='snip'>{snip}</div>")
+                     "</div>" + (f"<div class='miss'>{html.escape(missing_text(h))}</div>" if missing_text(h) else "")
+                     + f"<div class='snip'>{snip}</div>")
         if b - a < len(text):
             parts.append(f"<details><summary>Полный текст фрагмента ({len(text)} симв.)</summary>"
                          f"<div class='full'>{esc_hl(text, rng)}</div></details>")
@@ -544,7 +681,8 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
     """Поиск из терминала: аргументы → SearchRequest → единый поиск → вывод и HTML-отчёт."""
     limit = args.limit or st.max_results
     res = search(con, st, SearchRequest(text=text, regex=args.regex, doc=args.doc, clause=args.clause,
-                                        sections=list(sections or []), kind=args.kind, limit=limit), reg=reg)
+                                        sections=list(sections or []), kind=args.kind, limit=limit,
+                                        all_words=bool(getattr(args, "all_words", False))), reg=reg)
     for e in res.errors:
         print("! " + e)
     if res.errors:
@@ -562,7 +700,11 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
         shown += f"  [разделы: {args.section_names}]"
     if res.note:
         print("! " + res.note)
-    print(f"\nНайдено: {len(res.hits)}" + (" (показаны лучшие)" if res.limited else ""))
+    if res.absent:
+        print("! " + absent_text(res.absent))
+    full = sum(1 for h in res.hits if h.get("tier", 1) == 1)
+    print(f"\nНайдено: {len(res.hits)}" + (" (показаны лучшие)" if res.limited else "")
+          + (f" — со всеми словами: {full}, с частью слов: {len(res.hits) - full}" if res.soft else ""))
     print_hits(res)
     if not args.no_html:
         path = build_html(res, shown.strip(), st, with_images=not args.no_images)
@@ -582,6 +724,8 @@ def cli_args(argv=None):
     ap.add_argument("-s", "--section", action="append", metavar="РАЗДЕЛЫ",
                     help="искать только в этих разделах библиотеки (папках), через запятую: general,oil")
     ap.add_argument("-n", "--limit", type=int, help="сколько результатов (по умолчанию из config.ini)")
+    ap.add_argument("--all-words", action="store_true",
+                    help="только пункты, где есть все слова запроса (без пунктов с частью слов)")
     ap.add_argument("--list", action="store_true", help="список документов в индексе")
     ap.add_argument("--report", metavar="ДОКУМЕНТ", help="HTML-отчёт по документу")
     ap.add_argument("--no-html", action="store_true", help="не создавать HTML-отчёт")

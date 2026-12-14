@@ -29,6 +29,8 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_regex", "#/search?mode=re&q=" + quote(r"не менее \d+ м"), 1440),
     ("search_narrow", "#/search?q=" + quote("резервуары"), 1100),
     ("search_sections", "#/search?q=" + quote("резервуаров") + "&sec=" + quote("Пожарная безопасность", safe=""), 1440),
+    ("search_soft", "#/search?q=" + quote("склад резервуар зюзябра"), 1440),    # ярусы и «Нет в пункте» (11.4)
+    ("search_all_words", "#/search?all=1&q=" + quote("склад резервуар зюзябра"), 1440),
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)

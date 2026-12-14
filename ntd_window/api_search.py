@@ -71,7 +71,8 @@ def api_search(req, b):
         sections=[str(x) for x in wanted if str(x).strip()] if isinstance(wanted, list) else [],
         doc_ids=[int(x) for x in ids] if isinstance(ids, list) and ids else None,
         kind=b.get("kind") if b.get("kind") in ("text", "ocr", "table") else None,
-        limit=max(5, min(int(b.get("limit") or req.app.st.max_results), 500)))
+        limit=max(5, min(int(b.get("limit") or req.app.st.max_results), 500)),
+        all_words=b.get("all_words") is True)
     con = req.app.db()
     try:
         res = search(con, req.app.st, r, reg=req.app.registry(), indexing=req.app.job.running)
@@ -95,8 +96,10 @@ def api_search(req, b):
                     "status": {"level": h["level"], "label": h["status"], "text": entry.get("status") or "не проверен",
                                "date": entry.get("date", ""), "from": entry.get("source", "")},
                     "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": h["cite"],
-                    "images": [s[0] for s in spans[:2]], "section": h["section"]})
-    return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note})
+                    "images": [s[0] for s in spans[:2]], "section": h["section"],
+                    "tier": h["tier"], "missing": h["missing"]})
+    return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note, "soft": res.soft,
+                      "absent": res.absent})
 
 
 def api_snapshot(req, qs):

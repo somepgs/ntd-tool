@@ -132,6 +132,11 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
   margin-top: 6px; font: 15px/1.55 var(--doc);
 }
 .hit-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.hit-miss { display: block; margin-top: 4px; font-size: 13px; color: var(--amber); }
+.tier-line {
+  padding: 10px 16px 6px; font-size: 13px; color: var(--ink-2);
+  border-top: 2px dashed var(--rule); border-bottom: 1px solid var(--rule-2); background: var(--paper);
+}
 .nohits { padding: 18px; color: var(--ink-2); font-size: 14px; }
 .nohits-all { display: block; margin-top: 10px; }
 .nohits-all button { margin-left: 6px; }
