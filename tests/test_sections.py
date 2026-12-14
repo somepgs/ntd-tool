@@ -6,6 +6,7 @@
 документа в индексе, схема индекса не меняется. В тестовой библиотеке три раздела:
 «library» (5 документов в самой папке), «Пожарная безопасность» и «Ошибки» (по одному).
 """
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -67,7 +68,7 @@ def test_same_section_name_in_two_library_folders_shows_folder_name():
 def test_library_folders_with_the_same_name_show_full_path():
     con = fake_index([("/a/НТД", "general/a.pdf", 1), ("/b/НТД", "general/b.pdf", 1)])
     names = sorted(s["name"] for s in list_sections(con))
-    assert names == ["/a/НТД/general", "/b/НТД/general"]
+    assert names == [os.path.join("/a/НТД", "general"), os.path.join("/b/НТД", "general")]  # путь — как в системе
 
 
 def test_sections_follow_the_order_of_library_folders():
@@ -566,13 +567,13 @@ def test_registry_conflict_keeps_the_document_in_its_old_section(tmp_path):
     cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt"], norm / "oil")
     assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
     st = load_settings(cfg)
-    make_registry(st, [("rus/a.txt", "отменён"), (str(Path("oil/rus/a.txt")), "действует")])  # старая строка
+    make_registry(st, [(str(Path("rus/a.txt")), "отменён"), (str(Path("oil/rus/a.txt")), "действует")])  # старая строка
     add_library_folder(st, str(norm))
     rc, out = run_tool("ntd_index.py", "--config", cfg)
     assert rc == 0, out
     assert "уже есть другая строка" in out and "oil" in out
     assert sections_of(cfg) == {"rus": 1}                             # пока человек не решит — на старом месте
-    assert read_registry(load_settings(cfg))["rus/a.txt"]["status"] == "отменён"
+    assert read_registry(load_settings(cfg))[str(Path("rus/a.txt"))]["status"] == "отменён"
 
 
 def test_unreadable_new_version_does_not_separate_document_and_registry(tmp_path):
@@ -618,7 +619,8 @@ def test_folder_spelled_in_another_case_is_the_same_folder(tmp_path, monkeypatch
     import ntd_index
     real = tmp_path / "NORM"
     cfg = index_txt(tmp_path, ["NORM/oil/rus/a.txt"], tmp_path / "norm" / "oil")
-    (tmp_path / "norm").symlink_to(real, target_is_directory=True)
+    if not (tmp_path / "norm").exists():                             # в Windows NORM и norm — уже одна папка
+        (tmp_path / "norm").symlink_to(real, target_is_directory=True)
     assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
     st = load_settings(cfg)
     make_registry(st, [("rus/a.txt", "отменён")])
