@@ -4,6 +4,10 @@
 #     pymanager exec "-V:3.14" -m venv --clear .venv
 #     .venv\Scripts\python -m pip install --require-hashes -r requirements.txt
 # --require-hashes: pip ставит ровно эти версии и сверяет отпечатки скачанных файлов.
+dawg2-python==0.9.0 \
+    --hash=sha256:4fab6fc097bd176cd783cd8421b757348ea5a460789e53b0f6bb64831380bab5 \
+    --hash=sha256:adea0312acd1a958659e8448ce6899046c0858d0b6c8949a51eebdeb5a113e4a
+    # via pymorphy3
 et-xmlfile==2.0.0 \
     --hash=sha256:7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa \
     --hash=sha256:dab3f4764309081ce75662649be815c4c9081e88f0837825f90fd28317d4da54
@@ -399,6 +403,14 @@ psutil==7.2.2 \
     --hash=sha256:eed63d3b4d62449571547b60578c5b2c4bcccc5387148db46e0c2313dad0ee00 \
     --hash=sha256:fd04ef36b4a6d599bbdb225dd1d3f51e00105f6d48a28f006da7f9822f2606d8
     # via pymupdf
+pymorphy3==2.0.6 \
+    --hash=sha256:0254317c02ce3ea17e080b7fc9d675e44662b3a5296bae68605b7a41d25b36c3 \
+    --hash=sha256:1603df3bc9e116967c990607f5b97d42fb1c572d6839b851af3501e51d7f5493
+    # via -r requirements.in
+pymorphy3-dicts-ru==2.4.417150.4580142 \
+    --hash=sha256:39ab379d4ca905bafed50f5afc3a3de6f9643605776fbcabc4d3088d4ed382b0 \
+    --hash=sha256:718bac64c73c10c16073a199402657283d9b64c04188b694f6d3e9b0d85440f4
+    # via pymorphy3
 pymupdf==2.2 \
     --hash=sha256:593ad37f814496e359dea5c4d7532856842988bf35320cb3e25d03e9438ae236 \
     --hash=sha256:62f4e616192d86419f94ce59c9de498e5f735c682908488c1305f4acec8b0dc0 \
@@ -500,6 +512,10 @@ pyyaml==6.0.4 \
     --hash=sha256:f5c410f9e2ffc9286279a46f2e8c107edaf3b1123510af59c828a9c15b23c9db \
     --hash=sha256:f617e4e5c619fef5284335b24e3af3a77ce08dc5c389ff4b25033bb2749032b7
     # via pymupdf
+setuptools==84.2.1 ; python_full_version >= '3.12' \
+    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+    # via pymorphy3
 snowballstemmer==3.2.1 \
     --hash=sha256:694eb9753e14fb8ad77297fe440605711166191bdffe332027a36c58b5085d78 \
     --hash=sha256:9fb598dd17dafe7b3679605b40aa54452dc5fad2fb67c860fffef05f67867fe7

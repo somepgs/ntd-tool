@@ -26,6 +26,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -258,6 +259,60 @@ def norm_token(tok: str) -> str:
 
 def stem_text(text: str) -> str:
     return " ".join(norm_token(m.group()) for m in WORD_RE.finditer(text))
+
+
+# Формы слова (спецификация 02, часть 02.2): словарь pymorphy3. У некоторых форм одного слова основы Snowball
+# разные — «люди» и «человек», «молниезащита» и «молниезащите», «материалов» и «материала». Слово запроса ищется
+# и по основам других своих форм. Нет библиотеки — поиск только по основе, как раньше.
+_MORPH = None
+_morph_failed = False
+_MORPH_LOCK = threading.Lock()
+_KAZ_RE = re.compile(r"[әғқңөұүһі]")
+_RU_WORD_RE = re.compile(r"[а-яё]+")
+FORM_POS = ("NOUN", "ADJF")             # существительные и прилагательные: у глаголов формы — уже другие слова
+_OTHER_WORD = {"Supr", "Cmp2", "voct"}  # превосходная степень («высший»), звательная форма («человече»)
+
+
+def _morph():
+    """Анализатор pymorphy3 (загружается один раз, при первом поиске) или None, если библиотеки нет."""
+    global _MORPH, _morph_failed
+    if _MORPH is None and not _morph_failed:
+        with _MORPH_LOCK:
+            if _MORPH is None and not _morph_failed:
+                try:
+                    import pymorphy3
+                    _MORPH = pymorphy3.MorphAnalyzer(lang="ru")
+                except Exception:          # нет библиотеки или её словаря — поиск только по основе
+                    _morph_failed = True
+    return _MORPH
+
+
+@functools.lru_cache(maxsize=20_000)
+def word_forms(word: str) -> tuple:
+    """
+    Другие основы того же слова: ((основа, форма), …) — основы форм, которые отличаются от основы самого слова.
+    Только известные словарю русские существительные и прилагательные; превосходная степень («высший»)
+    и звательная форма — не формы, а другие слова. Казахские слова (ә ғ қ ң ө ұ ү һ і) форм не получают.
+    """
+    w = word.lower().replace("ё", "е")
+    if not _RU_WORD_RE.fullmatch(w) or _KAZ_RE.search(w) or len(w) < 2:
+        return ()
+    m = _morph()
+    if m is None or not m.word_is_known(w):
+        return ()
+    own, out, seen = norm_token(w), {}, set()
+    for p in m.parse(w):
+        pos = p.tag.POS
+        if pos not in FORM_POS or (p.normal_form, pos) in seen or p.tag.grammemes & _OTHER_WORD:
+            continue
+        seen.add((p.normal_form, pos))
+        for f in p.lexeme:
+            if f.tag.POS != pos or f.tag.grammemes & _OTHER_WORD:
+                continue
+            s = norm_token(f.word)
+            if s != own and len(s) > 1:
+                out.setdefault(s, f.word)
+    return tuple(out.items())
 
 
 # ---------------------------------------------------------------------------
