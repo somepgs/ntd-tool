@@ -1,0 +1,169 @@
+/* Поиск по НТД — окно программы.
+   Вкладка «Поиск»: поиск, повтор поиска, адрес страницы. */
+import { $, api, S, toast, view } from "./core.js";
+import { renderHits, renderPreviewEmpty, select } from "./results.js";
+import { bindSearch, drawWhere, fillDocSelect, remember, searchHTML, setSeg } from "./search-form.js";
+import {
+  activeSections, jobRunning, paintSections, saveSectionChoice, sectionByKey, sectionsChanged,
+  sectionsForHash, sectionsFromHash, setSections
+} from "./sections.js";
+
+// ======================================================================
+// ПОИСК
+// ======================================================================
+export async function renderSearch(params, raw) {
+  if (!$(".search")) {
+    view.innerHTML = searchHTML();
+    bindSearch();
+  }
+  const q = params.get("q");
+  const mode = params.get("mode") === "re" ? "re" : "words";
+  if (q !== null) {
+    S.kind = params.get("kind") || "";
+    S.docId = params.get("doc") || "";
+    S.clause = params.get("clause") || "";
+    const fromHash = sectionsFromHash(raw);
+    // В адресе — только разделы, которые уже есть в индексе. Пока индекс обновляется, ещё не прочитанные
+    // разделы из выбора не выбрасываем: сравниваем с «прочитанной» частью выбора.
+    const cur = activeSections();
+    const curKnown = cur === null ? null : cur.filter((k) => sectionByKey(k));
+    const same = JSON.stringify(fromHash) === JSON.stringify(cur && cur.length && !curKnown.length ? null : curKnown);
+    if (!same) {
+      setSections(fromHash);
+      saveSectionChoice();
+    }
+  }
+  drawWhere();
+  $("#q").value = q !== null ? q : S.q;
+  $("#fclause").value = S.clause;
+  S.mode = q !== null ? mode : S.mode;
+  setSeg("mode", S.mode);
+  setSeg("kind", S.kind);
+  await fillDocSelect();
+  const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched);
+  if (changed && (q || S.clause)) {
+    await doSearch(Number(params.get("sel") || 0));
+  } else if (S.searched && (S.stale || sectionsChanged())) {
+    // Разделы поменяли на другой странице или индекс обновился после поиска — старые результаты устарели.
+    await repeatSearch(q !== null && params.get("sel") ? Number(params.get("sel")) : S.sel);
+  } else {
+    renderHits();
+    if (S.hits.length) select(Math.max(0, S.sel), false, false);
+    else renderPreviewEmpty();
+  }
+  if (!S.searched) $("#q").focus();
+}
+
+// again — повтор уже сделанного поиска { q, mode, prev: выбранный фрагмент, record: записать в «Недавние» }:
+// ищется то же, что искали, а не то, что сейчас набрано в форме.
+export async function doSearch(selIndex = 0, again = null) {
+  if (!$("#q")) return;              // страницу «Поиск» уже закрыли
+  const q = again ? again.q : $("#q").value.trim();
+  const mode = again ? again.mode : S.mode;
+  if (!again) {
+    S.clause = $("#fclause").value.trim();
+    S.docId = $("#fdoc").value;
+  }
+  if (!q && !S.clause) {
+    $("#q").focus();
+    toast("Введите, что найти");
+    return;
+  }
+  if (!again) S.q = q;
+  S.lastQ = { q, mode };
+  const my = ++S.searchSeq;
+  S.duringJob = jobRunning();
+  S.stale = false;
+  const rsum = $("#rsum");
+  rsum.hidden = false;
+  const sections = activeSections();
+  S.lastSec = JSON.stringify(sections);
+  if (sections && !sections.length) {
+    S.searched = true;
+    S.errors = ["Не выбран ни один раздел. Отметьте нужные разделы в строке «Где искать» или нажмите «Все»."];
+    S.hits = []; S.sel = -1;
+    renderHits();
+    renderPreviewEmpty();
+    updateHash();
+    return;
+  }
+  rsum.textContent = "Ищу…";
+  const res = await api("/api/search", {
+    q, mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
+    sections: sections || [],
+  });
+  if (my !== S.searchSeq) return;   // пока ждали ответ, начат новый поиск — этот ответ уже не нужен
+  const shown = !!$("#hits");       // пока ждали, могли открыть другую страницу
+  if (shown && JSON.stringify(activeSections()) !== S.lastSec) {      // сменили разделы — тот же поиск заново
+    return doSearch(selIndex, { q, mode, prev: again && again.prev, record: !again || again.record });
+  }
+  S.searched = true;
+  if (res.error) {
+    S.errors = [res.error];
+    S.note = "";
+    S.hits = [];
+  } else {
+    S.errors = res.errors || [];
+    S.note = res.note || "";
+    S.hits = res.hits || [];
+    S.ndocs = res.docs || 0;
+    S.limited = !!res.limited;
+  }
+  S.sel = -1;
+  if (q && !S.errors.length && (!again || again.record)) remember(q, mode);
+  if (!shown) return;               // покажем, когда вернутся на «Поиск» (адрес страницы не трогаем)
+  renderHits();
+  if (S.hits.length) select(again && again.prev ? sameHit(again.prev) : Math.min(selIndex, S.hits.length - 1));
+  else renderPreviewEmpty();
+  updateHash();
+}
+
+// Повторить последний поиск (индекс обновился, разделы поменяли на другой странице): то же, что искали,
+// не трогая набранное в форме; выбранный фрагмент остаётся выбранным; в «Недавние запросы» не пишется.
+export async function repeatSearch(selIndex = S.sel) {
+  if (!$("#q")) return;
+  if (!S.lastQ.q && !S.clause) return clearResults();
+  await doSearch(0, { q: S.lastQ.q, mode: S.lastQ.mode, prev: S.hits[selIndex] || null, record: false });
+}
+
+// Тот же фрагмент в новых результатах: по номеру, а если индекс пересоздан — по документу, странице и пункту.
+function sameHit(prev) {
+  let i = S.hits.findIndex((h) => h.id === prev.id);
+  if (i < 0) i = S.hits.findIndex((h) => h.relpath === prev.relpath && h.page === prev.page && h.clause === prev.clause);
+  return Math.max(0, i);
+}
+
+// Убрать результаты, которые больше не соответствуют условиям поиска.
+export function clearResults() {
+  S.searchSeq++;                     // ответ уже отправленного поиска тоже не нужен
+  S.searched = false; S.hits = []; S.sel = -1; S.errors = []; S.note = ""; S.stale = false;
+  S.lastQ = { q: "", mode: S.mode };
+  renderHits();
+  renderPreviewEmpty();
+  updateHash();
+}
+
+// «Искать во всей библиотеке» — когда в выбранных разделах ничего не нашлось.
+export async function searchEverywhere() {
+  S.sections = null;
+  S.docId = "";                      // и не только в одном документе
+  $("#fdoc").value = "";
+  saveSectionChoice();
+  paintSections($("#where"));
+  await fillDocSelect();
+  doSearch();
+}
+
+export function updateHash() {
+  const p = new URLSearchParams();
+  if (S.lastQ.q) p.set("q", S.lastQ.q);
+  if (S.lastQ.mode === "re") p.set("mode", "re");
+  if (S.kind) p.set("kind", S.kind);
+  if (S.docId) p.set("doc", S.docId);
+  if (S.clause) p.set("clause", S.clause);
+  if (S.sel > 0) p.set("sel", String(S.sel));
+  let qs = p.toString();
+  const sec = S.lastQ.q || S.clause ? sectionsForHash() : "";
+  if (sec) qs += (qs ? "&" : "") + "sec=" + sec;
+  history.replaceState(null, "", "#/search" + (qs ? "?" + qs : ""));
+}
