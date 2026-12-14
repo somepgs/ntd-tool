@@ -41,7 +41,7 @@ from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI
                         match_sections, norm_token, now_human, now_stamp, open_file, parse_query, path_key, pdf_link,
                         read_registry, safe_filename, section_doc_ids, section_label, section_names, sentence_bounds,
                         setup_console, spans_list, status_info, stem_text, token_matcher)
-from ntd_query import (HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
+from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
 
 try:
@@ -533,7 +533,7 @@ def _use_plan(q, d):
     plan = plan_query(q.terms, d)
     if not plan.empty:
         q.fts = plan.fts()
-        q.stems |= plan.stems((SAME,))
+        q.stems |= plan.stems((SAME, FORM))
     return plan
 
 

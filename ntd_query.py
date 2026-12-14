@@ -24,12 +24,13 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ntd_common import TOOL_DIR, WORD_RE, find_designations, norm_token
+from ntd_common import TOOL_DIR, WORD_RE, find_designations, norm_token, word_forms
 
 DICT_NAME = "словарь_поиска.xlsx"
 TEMPLATE = "search_dictionary.example.csv"
 
 SAME, PART, LINK = "то же", "частный случай", "связано"
+FORM = "форма слова"                  # другая форма слова запроса (02.2): ищется как само слово
 RELATIONS = (SAME, PART, LINK)
 SERVICE = ("команда", "указатель ответа", "слабое слово")
 YES, NO = "да", "нет"
@@ -839,20 +840,24 @@ class Plan:
     def empty(self) -> bool:
         return not (any(self.same) or any(self.related) or any(s.same or s.related for s in self.spans))
 
-    def variants(self):
-        """[(слова запроса, Variant)] — всё, что добавлено словарём, в порядке запроса."""
+    def variants(self, forms: bool = False):
+        """
+        [(слова запроса, Variant)] — всё, что добавлено словарём, в порядке запроса. Формы слова (02.2) — только
+        с forms=True: это то же слово, в «Также искал по словарю» их нет.
+        """
         out = []
         starts = {s.start: s for s in self.spans}
         for i, (w, _st) in enumerate(self.terms):
-            out += [(w, v) for v in self.same[i] + self.related[i]]
+            out += [(w, v) for v in self.same[i] + self.related[i] if forms or v.kind != FORM]
             if i in starts:
                 s = starts[i]
                 out += [(s.text, v) for v in s.same + s.related]
         return out
 
-    def stems(self, kinds=(SAME,)) -> set:
+    def stems(self, kinds=(SAME, FORM)) -> set:
         """Основы вариантов этих видов — для подсветки (без однобуквенных: «и» из «нефти и нефтепродуктов»)."""
-        return {x for _w, v in self.variants() if v.kind in kinds for tok in v.key for x in tok if len(x) > 1}
+        return {x for _w, v in self.variants(forms=True) if v.kind in kinds for tok in v.key for x in tok
+                if len(x) > 1}
 
     def keys(self, idxs=None) -> list:
         """Все ключи (основы) понятий idxs и их вариантов — для отбора кандидатов."""
@@ -914,15 +919,22 @@ def key_fts(key: tuple) -> str:
     return parts[0] if len(parts) == 1 else "(" + " AND ".join(parts) + ")"
 
 
-def plan_query(terms: list, d: Dictionary | None) -> Plan:
-    """Слова запроса → план: варианты каждого слова и фразы из словаря (самая длинная фраза — слева направо)."""
+def plan_query(terms: list, d: Dictionary | None, forms: bool = True) -> Plan:
+    """
+    Слова запроса → план: другие формы каждого слова (02.2; не зависят от словаря поиска — это то же слово),
+    варианты каждого слова и фразы из словаря (самая длинная фраза — слева направо).
+    """
     n = len(terms)
     plan = Plan(list(terms), [[] for _ in range(n)], [[] for _ in range(n)])
+    if forms:
+        for i, (w, stems) in enumerate(terms):
+            if len(stems) == 1:
+                plan.same[i] = [Variant(f, ((s,),), FORM) for s, f in word_forms(w)]
     if d is None or not d.max_len:
         return plan
     for i, (_w, stems) in enumerate(terms):
         vs = d.variants((stems,))
-        plan.same[i] = [v for v in vs if v.kind == SAME]
+        plan.same[i] += [v for v in vs if v.kind == SAME]
         plan.related[i] = [v for v in vs if v.kind != SAME]
     i = 0
     while i < n:

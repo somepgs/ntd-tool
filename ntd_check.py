@@ -165,7 +165,7 @@ def main(argv=None) -> int:
 
     print("\n2. Библиотеки")
     from importlib import metadata
-    for mod, name in (("pymupdf", "PyMuPDF"), ("snowballstemmer", "snowballstemmer"),
+    for mod, name in (("pymupdf", "PyMuPDF"), ("snowballstemmer", "snowballstemmer"), ("pymorphy3", "pymorphy3"),
                       ("openpyxl", "openpyxl"), ("docx", "python-docx")):
         try:
             __import__(mod)
