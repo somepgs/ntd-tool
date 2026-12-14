@@ -31,6 +31,7 @@ GET_ROUTES = {
 }
 POST_ROUTES = {
     "/api/search": api_search.api_search,
+    "/api/places": api_search.api_places,
     "/api/index/start": api_tools.api_index_start,
     "/api/report": api_tools.api_report,
     "/api/refs": api_tools.api_refs,

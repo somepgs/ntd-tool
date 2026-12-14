@@ -96,7 +96,7 @@ def test_levels_of_places(ast, adb):
     far = got["1.3"]                                 # оба слова есть, но в разных частях предложения
     assert far["grade"] == 4 and far["tier"] == 1 and far["apart"] == ["склад нефтепродуктов"]
     assert ns.grade_name(far) == "не рядом" and "далеко друг от друга" in far["how"]
-    assert ns.CHECK_NOTE in far["how"] and ns.CHECK_NOTE in got["1.4"]["how"]
+    assert ns.CHECK_NOTE in far["how"] and "проверить применимость: касается ли вашего вопроса" in got["1.4"]["how"]
     assert got["1.2"]["how"] == "упоминается"
 
 
@@ -167,3 +167,73 @@ def test_window_gets_levels_quotes_and_groups(app):  # noqa: F811
     assert "<mark>" in h["quote"]
     code, r = jcall(app, "POST", "/api/search", {"q": "противопожарные расстояния", "answer": "best"})
     assert code == 200 and r["answer"] == "best" and r["limit"] < ns.LIST_LIMIT
+
+
+# --- выгрузка и терминал (11.5, часть B) ------------------------------------------------------------------
+def test_places_text_lists_documents_places_levels_and_quotes(ast, adb):
+    res = find(ast, adb)
+    text = ns.places_text(res, QUERY)
+    assert text.startswith(f"Запрос: {QUERY}\nПонял так: ищу «склад нефтепродуктов».")
+    assert "\nСН РК 9.98-01-2026 Склады нефти и нефтепродуктов (тест) · обозначение по тексту (авто, проверить): " \
+           "СН РК 9.98-01-2026 — статус не проверен — упоминается — 4 · в заголовке — 1" in text
+    assert "Весь документ о теме вопроса (авто, проверить)." in text
+    assert "— п. 1.2 (авто, проверить); упоминается:\n  «1.2 Склад нефтепродуктов размещается с подветренной " \
+           "стороны.…»" in text
+    assert "не рядом: слова «склад нефтепродуктов» далеко друг от друга" in text
+    assert text.endswith(ns.PLACES_NOTE) and "сверить с оригиналом" in ns.PLACES_NOTE
+    assert text.count("(авто, проверить);") == len(res.hits)
+
+
+def test_places_xlsx_has_one_row_per_place(ast, adb):
+    import openpyxl
+    res = find(ast, adb)
+    path = ns.places_xlsx(res, ast, QUERY)
+    assert path.parent == ast.results_dir and path.name.startswith("места_склад нефтепродуктов_")
+    wb = openpyxl.load_workbook(path)
+    rows = list(wb["Места"].iter_rows(values_only=True))
+    assert list(rows[0]) == ns.PLACES_COLS and "сверить с оригиналом" in rows[0][6]
+    assert len(rows) == 1 + len(res.hits)
+    by = {r[2]: r for r in rows[1:]}
+    assert by["п. 1.3"][4] == "не рядом" and ns.CHECK_NOTE in by["п. 1.3"][5]
+    assert by["п. 2.1"][4] == "в заголовке" and by["п. 1.2"][6].startswith("1.2 Склад нефтепродуктов")
+    info = dict(wb["О выгрузке"].iter_rows(values_only=True))
+    assert info["Важно"] == ns.PLACES_NOTE and info["Как понята фраза"].startswith("Понял так")
+    assert info["Словарь поиска"].startswith("Также искал по словарю поиска")
+
+
+def test_places_html_groups_documents(ast, adb):
+    res = find(ast, adb)
+    page = ns.build_places_html(res, QUERY, ast, with_images=False).read_text(encoding="utf-8")
+    assert page.count("<h2 id='d") == len(res.groups) == 3
+    assert "Весь документ о теме вопроса (авто, проверить)" in page
+    assert page.count("(авто, проверить)<span class='badge lvl-") == len(res.hits)
+    assert page.count("onclick='copyCite(") == len(res.hits) and "сверить с оригиналом" in page
+
+
+def test_terminal_answer_list_best_and_excel(aws):
+    rc, out = run_tool("ntd_search.py", "--config", aws["cfg"], "--no-html", "--excel", *QUERY.split())
+    assert rc == 0, out
+    assert "Найдено мест: " in out and "Уровни: упоминается — " in out and "Весь документ о теме вопроса" in out
+    assert "(авто, проверить)" in out and ns.PLACES_NOTE in out
+    assert "Excel: " in out and "места_склад нефтепродуктов_" in out
+    rc, out = run_tool("ntd_search.py", "--config", aws["cfg"], "--no-html", "--answer", "best", *QUERY.split())
+    assert rc == 0 and "Найдено: " in out and "Найдено мест" not in out
+
+
+def test_window_exports_places(aws):
+    from test_web import start_server, stop_server
+    app = start_server(aws["cfg"])
+    try:
+        body = {"q": QUERY}
+        code, r = jcall(app, "POST", "/api/places", dict(body, format="text"))
+        assert code == 200 and r["text"].startswith(f"Запрос: {QUERY}") and ns.PLACES_NOTE in r["text"]
+        code, r = jcall(app, "POST", "/api/places", dict(body, format="xlsx"))
+        assert code == 200 and r["name"].endswith(".xlsx") and r["url"].startswith("/results/")
+        code, r = jcall(app, "POST", "/api/places", dict(body, format="html"))
+        assert code == 200 and r["name"].endswith(".html")
+        code, r = jcall(app, "POST", "/api/places", {"q": "зюзябра", "format": "text"})
+        assert r.get("error") and "ничего не найдено" in r["error"]
+        assert jcall(app, "POST", "/api/places", dict(body, format="exe"))[1].get("error")
+        assert jcall(app, "POST", "/api/places", dict(body, format="text"), token=False)[0] == 403
+    finally:
+        stop_server(app)

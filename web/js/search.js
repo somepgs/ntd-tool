@@ -97,11 +97,7 @@ export async function doSearch(selIndex = null, again = null) {
     return;
   }
   rsum.textContent = "Ищу…";
-  const res = await api("/api/search", {
-    q, mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
-    sections: sections || [], all_words: S.allWords, synonyms: !S.noSyn, smart: S.smart, keep: S.keep,
-    answer: S.answer,
-  });
+  const res = await api("/api/search", searchBody(q, mode, sections));
   if (my !== S.searchSeq) return;   // пока ждали ответ, начат новый поиск — этот ответ уже не нужен
   const shown = !!$("#hits");       // пока ждали, могли открыть другую страницу
   if (shown && JSON.stringify(activeSections()) !== S.lastSec) {      // сменили разделы — тот же поиск заново
@@ -139,6 +135,20 @@ export async function doSearch(selIndex = null, again = null) {
   }
   else renderPreviewEmpty();
   updateHash();
+}
+
+// Условия поиска для программы: то же для поиска и для выгрузки найденного (спецификация 11, 11.5).
+function searchBody(q, mode, sections) {
+  return {
+    q, mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
+    sections: sections || [], all_words: S.allWords, synonyms: !S.noSyn, smart: S.smart, keep: S.keep,
+    answer: S.answer,
+  };
+}
+
+// Условия последнего сделанного поиска — для «Копировать список», «Сохранить в Excel», «Отчёт HTML».
+export function lastSearchBody() {
+  return searchBody(S.lastQ.q, S.lastQ.mode, JSON.parse(S.lastSec || "null"));
 }
 
 // Повторить последний поиск (индекс обновился, разделы поменяли на другой странице): то же, что искали,

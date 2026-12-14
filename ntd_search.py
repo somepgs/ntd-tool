@@ -12,10 +12,12 @@ ntd_search.py — поиск по индексу НТД
     python ntd_search.py --regex "не менее\\s+\\d+(,\\d+)?\\s*м" --doc "2.02"
     python ntd_search.py --doc "СП РК 2.04" --clause 4.2.3     (показать пункт целиком)
     python ntd_search.py --section general,oil резервуар         (искать только в этих разделах)
+    python ntd_search.py --answer best склад ГСМ                 (лучшие совпадения списком, а не по документам)
+    python ntd_search.py --excel найди все места, где упоминается склад нефтепродуктов   (и в Excel)
     python ntd_search.py --list                                  (список документов в индексе)
     python ntd_search.py --report "СП РК 2.04"                   (отчёт: где формулы-картинки, сканы, таблицы)
 
-Результат: краткая выдача в терминале и HTML-отчёт (папка results): дословный текст
+Результат: все места по документам (или лучшие совпадения) в терминале и HTML-отчёт (папка results): дословный текст
 фрагмента, документ, страница, номер пункта, статус документа из реестра, кнопка
 «Копировать цитату», картинка участка страницы оригинала с подсветкой найденных слов
 и ссылка, открывающая PDF на нужной странице.
@@ -277,17 +279,29 @@ def pick_sections(con, st, values) -> tuple:
     return sorted(i for s in found for i in s["ids"]), found
 
 
+def pages_of(h) -> str:
+    """Страница или страницы фрагмента: «99», «12–13»; нет страниц (DOCX, TXT) — ""."""
+    if not h["page"]:
+        return ""
+    return str(h["page"]) + (f"–{h['page_end']}" if h["page_end"] and h["page_end"] != h["page"] else "")
+
+
+def place_of(h) -> str:
+    """Полное место пункта без страницы: «Глава 24, параграф 1, п. 590» (авто, спецификация 11.2); нет — ""."""
+    if h.get("place"):
+        return h["place"]
+    c = h["clause"]
+    if not c:
+        return ""
+    return c if c.startswith(("Статья", "Глава", "Параграф", "Раздел", "Приложение", "Таблица")) or "бап" in c \
+        else f"п. {c}"
+
+
 def location(h) -> str:
     """Страница и полное место пункта: «стр. 99, Глава 24, параграф 1, п. 590» (место — авто, спецификация 11.2)."""
-    parts = []
-    if h["page"]:
-        parts.append(f"стр. {h['page']}" + (f"–{h['page_end']}" if h["page_end"] and h["page_end"] != h["page"] else ""))
-    if h.get("place"):
-        parts.append(h["place"])
-    elif h["clause"]:
-        c = h["clause"]
-        parts.append(c if c.startswith(("Статья", "Глава", "Параграф", "Раздел", "Приложение", "Таблица"))
-                     or "бап" in c else f"п. {c}")
+    parts = [f"стр. {pages_of(h)}"] if pages_of(h) else []
+    if place_of(h):
+        parts.append(place_of(h))
     return ", ".join(parts) or "место не определено"
 
 
@@ -370,7 +384,8 @@ def grade_name(h) -> str:
 def grade_note(h) -> str:
     """
     Пояснение к уровню места (11.5): какие слова в заголовке, какими словами словаря найдено, каких слов нет, какие
-    далеко друг от друга; у уровней 3–5 — напоминание «проверить, касается ли вашего вопроса».
+    далеко друг от друга; у уровней 3–5 — напоминание «проверить, касается ли вашего вопроса» (у уровня 3 —
+    «проверить применимость»: найдено словом из словаря).
     """
     g = h.get("grade") or h.get("tier") or 1
     notes = [f"«{x['word']}» — " + ("" if g == 2 else "в заголовке: ") + x["head"] for x in h.get("in_head") or []]
@@ -379,7 +394,8 @@ def grade_note(h) -> str:
     if h.get("missing"):
         notes.append("нет в пункте: " + ", ".join(h["missing"]))
     notes += [f"слова «{x}» далеко друг от друга" for x in h.get("apart") or []]
-    return "; ".join(notes) + (("; " if notes else "") + CHECK_NOTE if g >= 3 else "")
+    check = "проверить применимость: касается ли вашего вопроса" if g == 3 else CHECK_NOTE
+    return "; ".join(notes) + (("; " if notes else "") + check if g >= 3 else "")
 
 
 def grade_text(h) -> str:
@@ -747,6 +763,9 @@ details{margin-top:6px} summary{cursor:pointer;color:#1f4fbf;font-size:13.5px}
 button{font-size:12.5px;padding:3px 10px;margin-top:8px;cursor:pointer;border:1px solid #9aa4b2;border-radius:4px;background:#f8fafc}
 .tier{margin:22px 0 4px;padding-top:8px;border-top:2px dashed #9aa4b2;color:#555;font-size:14px}
 .miss{font-size:13px;color:#8a5a00;margin-bottom:4px}
+h2{font-size:17px;margin:26px 0 2px;padding-top:10px;border-top:2px solid #c8ccd4}
+.lvl-1{background:#e1f5e5;color:#17692c}.lvl-2{background:#e3effd;color:#1c4b9b}
+.lvl-3,.lvl-4,.lvl-5{background:#fff1d6;color:#8a5a00}
 table.t{border-collapse:collapse;font-size:13.5px} table.t td,table.t th{border:1px solid #d5d9e0;padding:3px 8px;text-align:left;vertical-align:top}
 """
 JS = """
@@ -858,11 +877,8 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     for i, h in enumerate(hits, 1):
         if tier_line(hits, i - 1):
             parts.append(f"<div class='tier'>{html.escape(tier_line(hits, i - 1))}</div>")
-        text, rng = h["text"], h["ranges"]
-        a, b = make_snippet(text, rng, 700)
-        snip = ("…" if a else "") + esc_hl(text[a:b], [(x - a, y - a) for x, y in rng if x >= a and y <= b]) + \
-               ("…" if b < len(text) else "")
-        lvl, label, title, sub, loc, cite = h["level"], h["status"], h["label"], h["sub"], h["loc"], h["cite"]
+        a, b = make_snippet(h["text"], h["ranges"], 700)
+        lvl, label, title, sub, loc = h["level"], h["status"], h["label"], h["sub"], h["loc"]
         link = pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
         kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
                 if h["kind"] in KIND_LABEL else "")
@@ -872,17 +888,8 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
                      f"<div class='file'>{html.escape(h['relpath'])}" + (f" · {html.escape(sub)}" if sub else "") +
                      "</div>" + (f"<div class='file'>Над пунктом: {html.escape(heads_path(h))}</div>"
                                  if h.get("heads") else "") + "".join(f"<div class='miss'>{html.escape(t)}</div>"
-                                        for t in (in_head_text(h), related_text(h), missing_text(h)) if t)
-                     + f"<div class='snip'>{snip}</div>")
-        if b - a < len(text):
-            parts.append(f"<details><summary>Полный текст фрагмента ({len(text)} симв.)</summary>"
-                         f"<div class='full'>{esc_hl(text, rng)}</div></details>")
-        parts.append(f"<textarea id='cite{i}' hidden>{html.escape(cite)}</textarea>"
-                     f"<button id='btn{i}' onclick='copyCite({i})'>Копировать цитату</button>")
-        if with_images and i <= st.report_images:
-            for pno, b64 in render_snapshots(h, token_matcher(q, text), cache):
-                parts.append(f"<div class='snap'><div>Оригинал, стр. {pno}:</div>"
-                             f"<img src='data:image/png;base64,{b64}' alt='стр. {pno}'></div>")
+                                        for t in (in_head_text(h), related_text(h), missing_text(h)) if t))
+        parts += _hit_body(h, i, q, st, cache, with_images, a, b)
         parts.append("</div>")
     for d in cache.values():
         d.close()
@@ -891,6 +898,220 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     path = st.results_dir / f"поиск_{now_stamp()}_{safe_filename(query_text, 40)}.html"
     path.write_text(html_page("Поиск по НТД", sub, "".join(parts)), encoding="utf-8")
     return path
+
+
+def _hit_body(h, i: int, q, st, cache, with_images: bool, a: int, b: int, quoted: bool = False) -> list:
+    """Части HTML фрагмента: текст [a, b) с подсветкой, полный текст (если показан не весь), «Копировать цитату»,
+    картинка участка страницы (для первых report_images)."""
+    text, rng = h["text"], h["ranges"]
+    snip = ("…" if a else "") + esc_hl(text[a:b], [(x - a, y - a) for x, y in rng if x >= a and y <= b]) + \
+        ("…" if b < len(text) else "")
+    out = [f"<div class='snip'>{'«' + snip + '»' if quoted else snip}</div>"]
+    if b - a < len(text):
+        out.append(f"<details><summary>Полный текст фрагмента ({len(text)} симв.)</summary>"
+                   f"<div class='full'>{esc_hl(text, rng)}</div></details>")
+    out.append(f"<textarea id='cite{i}' hidden>{html.escape(h['cite'])}</textarea>"
+               f"<button id='btn{i}' onclick='copyCite({i})'>Копировать цитату</button>")
+    if with_images and i <= st.report_images:
+        for pno, b64 in render_snapshots(h, token_matcher(q, text), cache):
+            out.append(f"<div class='snap'><div>Оригинал, стр. {pno}:</div>"
+                       f"<img src='data:image/png;base64,{b64}' alt='стр. {pno}'></div>")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# «Все места по документам»: список, Excel, HTML-отчёт, терминал (спецификация 11, часть 11.5)
+# ---------------------------------------------------------------------------
+PLACES_NOTE = ("Цитаты — дословно из индекса. Места, номера пунктов и обозначения определены автоматически — "
+               "сверить с оригиналом. Статус документа в РК — по вашему реестру.")
+PLACES_COLS = ["Документ", "Статус в реестре", "Место (авто, проверить)", "Стр.", "Уровень", "Чем найдено",
+               "Цитата (дословно из индекса — сверить с оригиналом)", "Файл"]
+
+
+def quote_text(h) -> str:
+    """Цитата места — предложение с найденными словами, дословно; «…», если это не весь фрагмент."""
+    a, b = h["sentence"]
+    t = h["text"]
+    return ("…" if a else "") + t[a:b] + ("…" if b < len(t) else "")
+
+
+def doc_title(g) -> str:
+    """Подпись документа группы: имя файла и обозначение (подтверждённое в реестре или «авто, проверить»)."""
+    return g["label"] + (f" · {g['sub']}" if g["sub"] else "")
+
+
+def places_subject(res: SearchResult, query_text: str) -> str:
+    """Предмет поиска — для имени файла выгрузки: фраза без служебных слов, иначе запрос как есть."""
+    ph = res.phrase or {}
+    return ph["required"] if ph.get("parsed") and ph.get("required") else query_text
+
+
+def found_text(res: SearchResult) -> str:
+    n = len(res.hits)
+    return (f"Найдено мест: {n}, документов: {len(res.groups)}"
+            + (f" (показаны первые {n} — уточните запрос, чтобы увидеть остальные)" if res.limited else ""))
+
+
+def level_counts(counts) -> str:
+    """«упоминается — 52 · по связанному слову — 57» (пустые уровни не называются)."""
+    return " · ".join(f"{GRADE_NAMES[k + 1]} — {c}" for k, c in enumerate(counts) if c)
+
+
+def levels_text(res: SearchResult) -> str:
+    counts = [0] * len(GRADE_NAMES)
+    for h in res.hits:
+        counts[(h.get("grade") or 1) - 1] += 1
+    return "Уровни: " + level_counts(counts) if res.graded and res.hits else ""
+
+
+def group_line(g, graded: bool) -> str:
+    """Строка группы: документ, статус из реестра, число мест по уровням."""
+    n = len(g["hits"])
+    return (f"{doc_title(g)} — {g['status']} — "
+            + (level_counts(g["counts"]) if graded else f"{n} {'место' if n == 1 else 'мест(а)'}"))
+
+
+def places_text(res: SearchResult, query_text: str) -> str:
+    """«Копировать список» (11.5): по документам — место, уровень и чем найдено, цитата; «сверить с оригиналом»."""
+    lines = [f"Запрос: {query_text}"]
+    if understood_text(res.phrase):
+        lines.append(understood_text(res.phrase))
+    lines.append(found_text(res) + ".")
+    if levels_text(res):
+        lines.append(levels_text(res) + ".")
+    for g in res.groups:
+        lines += ["", group_line(g, res.graded)]
+        if g["whole_doc"]:
+            lines.append(f"{WHOLE_DOC} (авто, проверить).")
+        for i in g["hits"]:
+            h = res.hits[i]
+            lines.append(f"— {location(h)} (авто, проверить)" + (f"; {h['how']}" if res.graded else "") + ":")
+            lines.append(f"  «{quote_text(h)}»")
+    lines += ["", PLACES_NOTE]
+    return "\n".join(lines)
+
+
+def places_xlsx(res: SearchResult, st, query_text: str) -> Path:
+    """«Сохранить в Excel» (11.5): results/места_<предмет>_<дата>.xlsx — одна строка — одно место."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        raise NtdError("Не установлена библиотека openpyxl: python -m pip install -r requirements.txt")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Места"
+    ws.append(PLACES_COLS)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for g in res.groups:
+        for i in g["hits"]:
+            h = res.hits[i]
+            ws.append([doc_title(g), g["status"], place_of(h) or "—", pages_of(h),
+                       grade_name(h) if res.graded else "", grade_note(h) if res.graded else "", quote_text(h),
+                       h["relpath"]])
+    for k, w in enumerate((36, 22, 30, 8, 20, 40, 80, 40), 1):
+        ws.column_dimensions[get_column_letter(k)].width = w
+    for row in ws.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    info = wb.create_sheet("О выгрузке")
+    for row in (["Запрос", query_text], ["Как понята фраза", understood_text(res.phrase) or "—"],
+                ["Найдено", found_text(res)], ["Уровни", levels_text(res)[len("Уровни: "):] or "—"],
+                ["Словарь поиска", expansions_text(res.expansions) if res.expansions else "—"], ["Дата", now_human()], ["Важно", PLACES_NOTE],
+                ["Уровни 3–4", f"{GRADE_NAMES[3]}, {GRADE_NAMES[4]}: {CHECK_NOTE}."]):
+        info.append(row)
+    info.column_dimensions["A"].width = 20
+    info.column_dimensions["B"].width = 110
+    for row in info.iter_rows():
+        row[0].font = Font(bold=True)
+        row[1].alignment = Alignment(wrap_text=True, vertical="top")
+    st.results_dir.mkdir(parents=True, exist_ok=True)
+    path = st.results_dir / f"места_{safe_filename(places_subject(res, query_text), 40)}_{now_stamp()}.xlsx"
+    try:
+        wb.save(path)
+    except PermissionError:
+        raise NtdError(f"Не удалось сохранить {path.name}: нет доступа к папке {path.parent}.")
+    return path
+
+
+def build_places_html(res: SearchResult, query_text: str, st, with_images: bool = True, link=None) -> Path:
+    """
+    HTML-отчёт «Все места по документам» (11.5): документы, в них места по уровням, цитаты, картинки страниц.
+    link(место) → адрес файла (окно: /file/<id>); по умолчанию — ссылка на файл на диске.
+    """
+    hits, q = res.hits, res.query
+    cache, parts = {}, []
+    parts.append("<div class='note'><b>Это автоматический поиск: все места, которые могут касаться вопроса, по "
+                 f"документам.</b> {html.escape(PLACES_NOTE)} Места уровней 3–4 — "
+                 f"{html.escape(CHECK_NOTE)}. Фрагменты с пометкой <b>OCR</b> распознаны с картинки и могут "
+                 "содержать ошибки.</div>")
+    for t in (understood_text(res.phrase), found_text(res) + ". " + levels_text(res), absent_text(res.absent),
+              expansions_text(res.expansions)):
+        if t.strip(". "):
+            parts.append(f"<div class='box'>{html.escape(t)}</div>")
+    if res.groups:
+        items = "".join(f"<li><a href='#d{k}'>{html.escape(doc_title(g))}</a> — "
+                        f"{html.escape(level_counts(g['counts']) if res.graded else str(len(g['hits'])))}</li>"
+                        for k, g in enumerate(res.groups, 1))
+        parts.append(f"<div class='box'><b>Документы:</b><ol>{items}</ol></div>")
+    else:
+        parts.append("<div class='box'>Ничего не найдено. Попробуйте меньше слов или другое слово.</div>")
+    n = 0
+    for k, g in enumerate(res.groups, 1):
+        parts.append(f"<h2 id='d{k}'>{html.escape(doc_title(g))} <span class='badge st-{g['level']}'>"
+                     f"{html.escape(g['status'])}</span></h2><div class='file'>{html.escape(g['relpath'])} · "
+                     f"{html.escape(level_counts(g['counts']) if res.graded else str(len(g['hits'])))}</div>"
+                     + (f"<div class='box'>{WHOLE_DOC} (авто, проверить)</div>" if g["whole_doc"] else ""))
+        for i in g["hits"]:
+            n += 1
+            h = hits[i]
+            href = link(h) if link else pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
+            kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
+                    if h["kind"] in KIND_LABEL else "")
+            a, b = h["sentence"]
+            parts.append(f"<div class='hit' id='h{n}'><div class='meta'><b>{n}.</b> "
+                         f"<a href='{html.escape(href)}' title='Открыть файл'>{html.escape(location(h))}</a> "
+                         "(авто, проверить)" + kind
+                         + (f"<span class='badge lvl-{h['grade']}'>{html.escape(grade_name(h))}</span>"
+                            if res.graded else "") + "</div>"
+                         + (f"<div class='file'>Над пунктом: {html.escape(heads_path(h))}</div>"
+                            if h.get("heads") else "")
+                         + (f"<div class='miss'>{html.escape(grade_note(h))}</div>"
+                            if res.graded and grade_note(h) else ""))
+            parts += _hit_body(h, n, q, st, cache, with_images, a, b, quoted=True)
+            parts.append("</div>")
+    for d in cache.values():
+        d.close()
+    sub = f"Запрос: <b>{html.escape(query_text)}</b> · мест: {len(hits)} · {now_human()}"
+    st.results_dir.mkdir(parents=True, exist_ok=True)
+    path = st.results_dir / f"места_{safe_filename(places_subject(res, query_text), 40)}_{now_stamp()}.html"
+    path.write_text(html_page("Поиск по НТД — все места по документам", sub, "".join(parts)), encoding="utf-8")
+    return path
+
+
+def print_groups(res: SearchResult, per_doc: int = 5) -> None:
+    """Терминал: «Все места по документам» — по документам, в каждом первые per_doc мест (все — в HTML-отчёте)."""
+    for g in res.groups:
+        col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(g["level"], ANSI_DIM)
+        print(f"\n{ANSI_BOLD}{doc_title(g)}{ANSI_RESET} {col}({g['status']}){ANSI_RESET}")
+        print(f"{ANSI_DIM}    {g['relpath']} · "
+              + (level_counts(g["counts"]) if res.graded else f"мест: {len(g['hits'])}") + ANSI_RESET)
+        if g["whole_doc"]:
+            print(f"    {WHOLE_DOC} (авто, проверить)")
+        for i in g["hits"][:per_doc]:
+            h = res.hits[i]
+            a, b = h["sentence"]
+            kind = f"  [{KIND_LABEL[h['kind']]}]" if h["kind"] in KIND_LABEL else ""
+            print(f"  — {location(h)} (авто, проверить){kind}"
+                  + (f"  {ANSI_DIM}{h['how']}{ANSI_RESET}" if res.graded else ""))
+            print("    «" + ("…" if a else "") + colorize(h["text"], h["ranges"], a, b).replace("\n", " ")
+                  + ("…" if b < len(h["text"]) else "") + "»")
+        if len(g["hits"]) > per_doc:
+            print(f"    … и ещё {len(g['hits']) - per_doc} — в HTML-отчёте")
 
 
 # ---------------------------------------------------------------------------
@@ -992,11 +1213,12 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
 def do_search(con, st, text: str, args, reg, sections=None) -> None:
     """Поиск из терминала: аргументы → SearchRequest → единый поиск → вывод и HTML-отчёт."""
     limit = args.limit or st.max_results
+    answer = BEST if getattr(args, "answer", LIST) == BEST else LIST
     res = search(con, st, SearchRequest(text=text, regex=args.regex, doc=args.doc, clause=args.clause,
                                         sections=list(sections or []), kind=args.kind, limit=limit,
                                         all_words=bool(getattr(args, "all_words", False)),
                                         synonyms=not getattr(args, "no_synonyms", False),
-                                        smart=not getattr(args, "no_smart", False)), reg=reg)
+                                        smart=not getattr(args, "no_smart", False), answer=answer), reg=reg)
     if understood_text(res.phrase):
         print(understood_text(res.phrase))
     for e in res.errors:
@@ -1020,11 +1242,20 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
         print("! " + absent_text(res.absent))
     if res.expansions:
         print(expansions_text(res.expansions))
-    print(f"\nНайдено: {len(res.hits)}" + (" (показаны лучшие)" if res.limited else "")
-          + (f" — {tier_counts(res.hits)}" if res.soft and res.hits else ""))
-    print_hits(res)
+    if answer == LIST:                  # «Все места по документам» (спецификация 11, 11.5)
+        print(f"\n{found_text(res)}." + (f" {levels_text(res)}." if levels_text(res) else ""))
+        print_groups(res)
+        if res.hits:
+            print(f"\n{PLACES_NOTE}")
+    else:
+        print(f"\nНайдено: {len(res.hits)}" + (" (показаны лучшие)" if res.limited else "")
+              + (f" — {tier_counts(res.hits)}" if res.soft and res.hits else ""))
+        print_hits(res)
+    if getattr(args, "excel", False) and res.hits:
+        print(f"\nExcel: {places_xlsx(res, st, shown.strip())}")
     if not args.no_html:
-        path = build_html(res, shown.strip(), st, with_images=not args.no_images)
+        path = (build_places_html if answer == LIST else build_html)(res, shown.strip(), st,
+                                                                      with_images=not args.no_images)
         print(f"\nHTML-отчёт: {path}")
         if st.open_report and not args.no_open:
             open_file(path)
@@ -1047,6 +1278,11 @@ def cli_args(argv=None):
                     help="без словаря поиска: не искать сокращения, равнозначные и связанные слова")
     ap.add_argument("--no-smart", action="store_true",
                     help="не разбирать фразу: искать все слова как написано (без «Понимать фразу»)")
+    ap.add_argument("--answer", choices=[LIST, BEST], default=LIST,
+                    help="list — все места по документам (по умолчанию), best — лучшие совпадения списком")
+    ap.add_argument("--excel", action="store_true",
+                    help="сохранить места в Excel: results/места_<предмет>_<дата>.xlsx "
+                         "(с --answer best — только показанные)")
     ap.add_argument("--list", action="store_true", help="список документов в индексе")
     ap.add_argument("--report", metavar="ДОКУМЕНТ", help="HTML-отчёт по документу")
     ap.add_argument("--no-html", action="store_true", help="не создавать HTML-отчёт")

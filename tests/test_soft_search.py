@@ -114,15 +114,17 @@ def test_window_shows_tiers_and_missing_words(app):  # noqa: F811
 
 def test_terminal_and_report_show_tiers(ws):
     from conftest import run_tool
-    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--no-images", "склад", "резервуар", "зюзябра")
+    # «Лучшие совпадения» — черты между ярусами (в «Все места по документам» — уровни, test_all_places.py)
+    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--no-images", "--answer", "best", "склад", "резервуар",
+                       "зюзябра")
     assert rc == 0, out
     assert "Этого слова нет ни в одном документе: зюзябра" in out
     assert "Ниже — пункты, где есть не все слова запроса" in out and "Нет в пункте: зюзябра" in out
     report = out.split("HTML-отчёт:")[1].strip().splitlines()[0]
     page = open(report, encoding="utf-8").read()
     assert "Ниже — пункты, где есть не все слова запроса" in page and "Нет в пункте: зюзябра" in page
-    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--no-html", "--all-words", "склад", "резервуар",
-                       "зюзябра")
+    rc, out = run_tool("ntd_search.py", "--config", ws["cfg"], "--no-html", "--answer", "best", "--all-words", "склад",
+                       "резервуар", "зюзябра")
     assert rc == 0 and "Найдено: 0" in out and "Нет в пункте" not in out
 
 
