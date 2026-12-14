@@ -9,6 +9,10 @@ ntd_registry.py — реестр статусов документов (реес
 
 Строка реестра привязана к пути документа внутри папки библиотеки (docs.relpath), без самой папки.
 
+Запись реестра — только через save_registry (спецификация 07, часть А): копия прежнего файла в папку
+«копии_реестра», запись во временный файл с проверкой, затем замена одной операцией. Реестр, открытый в Excel,
+и книга с фигурами или рисунками (openpyxl их потеряет) не перезаписываются.
+
 Перенос при смене папок библиотеки (вызывает ntd_index.py):
     rename_registry_rows  — перенести строки реестра разом по таблице «старый путь → новый»;
     plan_moves            — решить по результату: кто переезжает, кто остаётся, какие новые файлы ждут,
@@ -18,9 +22,14 @@ ntd_registry.py — реестр статусов документов (реес
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import sqlite3
+import tempfile
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,6 +40,175 @@ REG_HEADERS = ["Файл (путь в библиотеке)", "Обозначе�
                "Статус в РК", "Дата проверки статуса", "Чем подтверждён статус (источник)",
                "Примечание", "Наличие файла"]
 REG_STATUSES = "действует,отменён,заменён,изменён,не проверен"
+
+
+# ---------------------------------------------------------------------------
+# Безопасная запись реестра (спецификация 07, часть А)
+# ---------------------------------------------------------------------------
+BACKUP_DIR = "копии_реестра"
+_STAMP = "%Y-%m-%d_%H-%M-%S"
+# Части книги .xlsx, которые openpyxl при сохранении теряет или пересобирает не полностью: фигуры, рисунки,
+# диаграммы, элементы управления, внедрённые объекты, макросы. Примечания к ячейкам (vmlDrawing) он сохраняет.
+_LOST_PARTS = ("xl/drawings/drawing", "xl/charts/", "xl/media/", "xl/vbaProject.bin", "xl/ctrlProps/",
+               "xl/activeX/", "xl/embeddings/")
+SHAPES_NOTE = ("реестр НЕ обновлён: В реестре есть фигуры или рисунки, которые программа не умеет сохранять. "
+               "Перенесите их в отдельный файл — тогда реестр снова будет обновляться")
+LOCKED_NOTE = ("реестр НЕ обновлён: файл {name} открыт в Excel или доступен только для чтения — "
+               "закройте его (или снимите «только чтение») и запустите индексацию ещё раз")
+
+
+class RegistryNotSaved(Exception):
+    """Реестр не сохранён и не изменён; текст — что сказать человеку. locked — файл занят или «только чтение»."""
+
+    def __init__(self, text: str, locked: bool = False):
+        super().__init__(text)
+        self.locked = locked
+
+
+def _now() -> datetime:
+    return datetime.now()
+
+
+def backup_dir(st: Settings) -> Path:
+    """Папка копий реестра — рядом с ним."""
+    return st.registry.parent / BACKUP_DIR
+
+
+def _locked(path: Path) -> bool:
+    """Файл открыт в Excel или «только для чтения»: открыть его на запись нельзя. Содержимое не меняется."""
+    try:
+        with open(path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+
+
+def _unsaved_parts(path: Path) -> str:
+    """Часть книги, которую openpyxl не сохранит ('' — таких нет)."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+    except (OSError, zipfile.BadZipFile):
+        return ""                # не книга .xlsx — об этом раньше скажет openpyxl
+    return next((n for n in names if n.startswith(_LOST_PARTS)), "")
+
+
+def _has_human_data(values) -> bool:
+    """В строке реестра (значения ячеек) есть то, что вписал человек: статус, дата, источник, примечание,
+    проверенное обозначение."""
+    vals = [("" if v is None else str(v).strip()) for v in list(values)[1:6]] + [""] * 5
+    return any(vals[1:5]) or (vals[0] != "" and not vals[0].endswith("(авто)"))
+
+
+def _head_and_human_rows(path: Path) -> tuple:
+    """(строка заголовков, число строк с данными человека) первого листа книги."""
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        rows = wb.worksheets[0].iter_rows(values_only=True)
+        head = list(next(rows, ()))
+        while head and head[-1] is None:
+            head.pop()
+        return tuple(head), sum(1 for r in rows if r and _has_human_data(r))
+    finally:
+        wb.close()
+
+
+def _backups(folder: Path, reg: Path) -> list:
+    """[((дата, номер), путь)] копий реестра в папке копий, от старой к новой. Другие файлы этой папки сюда
+    не попадают."""
+    pat = re.compile(rf"{re.escape(reg.stem)}_(\d{{4}}-\d\d-\d\d_\d\d-\d\d-\d\d)(?:_(\d+))?"
+                     rf"{re.escape(reg.suffix)}", re.IGNORECASE)
+    found = []
+    for p in folder.iterdir():
+        m = pat.fullmatch(p.name)
+        if m and p.is_file():
+            found.append(((m[1], int(m[2] or 1)), p))
+    return sorted(found)
+
+
+def _make_backup(st: Settings) -> Path:
+    """Копия реестра в папку копий: <имя>_<гггг-мм-дд_чч-мм-сс>.xlsx (вторая за ту же секунду — с номером _2…);
+    лишние старые копии удаляются. Только что сделанная копия не удаляется никогда (даже если часы ушли назад)."""
+    reg, folder = st.registry, backup_dir(st)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = _now().strftime(_STAMP)
+    n = max((k[1] for k, _p in _backups(folder, reg) if k[0] == stamp), default=0) + 1
+    while True:
+        dest = folder / (f"{reg.stem}_{stamp}" + (f"_{n}" if n > 1 else "") + reg.suffix)
+        if not dest.exists():
+            break
+        n += 1
+    shutil.copy2(reg, dest)
+    others = [p for _k, p in _backups(folder, reg) if p != dest]
+    for old in others[:max(0, len(others) - (max(1, st.registry_backups) - 1))]:
+        try:
+            old.unlink()
+        except OSError:
+            pass                 # копию открыли в Excel — удалится в следующий раз
+    return dest
+
+
+def save_registry(st: Settings, wb) -> Path | None:
+    """
+    Сохранить книгу реестра wb вместо st.registry. → копия прежнего реестра (None — реестра ещё не было).
+    Если сохранить нельзя — RegistryNotSaved, а реестр остаётся как был:
+      1) реестр открыт в Excel или «только для чтения» — ничего не делаем, копию тоже;
+      2) в книге фигуры, рисунки, диаграммы или макросы — не перезаписываем: openpyxl их потеряет;
+      3) копия прежнего реестра — в папку «копии_реестра», хранятся последние st.registry_backups;
+      4) книга пишется во временный файл рядом с реестром и открывается заново: заголовки те же,
+         строк с данными человека не меньше, чем было;
+      5) только после проверки временный файл одной операцией (os.replace) заменяет реестр.
+    """
+    reg = st.registry
+    exists = reg.exists()
+    if exists and _locked(reg):
+        raise RegistryNotSaved(LOCKED_NOTE.format(name=reg.name), locked=True)
+    if exists and _unsaved_parts(reg):
+        raise RegistryNotSaved(SHAPES_NOTE)
+    try:
+        reg.parent.mkdir(parents=True, exist_ok=True)
+        before = _head_and_human_rows(reg) if exists else (tuple(REG_HEADERS), 0)
+        backup = _make_backup(st) if exists else None
+    except Exception as e:  # noqa: BLE001 — копии нет: реестр не трогаем
+        raise RegistryNotSaved(f"реестр НЕ обновлён: не удалось сохранить его копию в папку {BACKUP_DIR} ({e}) — "
+                               "реестр не изменён") from e
+    fd, name = tempfile.mkstemp(prefix=f"~{reg.stem}_", suffix=reg.suffix, dir=reg.parent)
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        if exists:
+            try:
+                shutil.copymode(reg, tmp)    # права файла — как у прежнего реестра
+            except OSError:
+                pass
+        try:
+            wb.save(tmp)
+        except Exception as e:  # noqa: BLE001
+            raise RegistryNotSaved(f"реестр НЕ обновлён: не удалось записать файл ({e}) — реестр не изменён") from e
+        try:
+            after = _head_and_human_rows(tmp)
+            why = ("другая строка заголовков" if after[0] != before[0] else
+                   f"строк с вашими данными {after[1]} вместо {before[1]}" if after[1] < before[1] else "")
+        except Exception as e:  # noqa: BLE001
+            why = f"файл не открывается ({e.__class__.__name__})"
+        if why:
+            raise RegistryNotSaved(f"реестр НЕ обновлён: записанный файл не прошёл проверку ({why}) — "
+                                   "реестр не изменён")
+        try:
+            os.replace(tmp, reg)
+        except PermissionError as e:     # реестр успели открыть в Excel
+            raise RegistryNotSaved(LOCKED_NOTE.format(name=reg.name), locked=True) from e
+        except OSError as e:
+            raise RegistryNotSaved(f"реестр НЕ обновлён: не удалось заменить файл ({e}) — реестр не изменён") from e
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if backup:
+        print(f"Реестр: копия сохранена ({Path(BACKUP_DIR) / backup.name})")
+    return backup
 
 
 def read_registry(st: Settings) -> dict:
@@ -59,9 +237,8 @@ def read_registry(st: Settings) -> dict:
 
 
 def _registry_human_data(row) -> bool:
-    """В строке реестра есть то, что вписал человек: статус, дата, источник, примечание, проверенное обозначение."""
-    vals = [("" if c.value is None else str(c.value).strip()) for c in row[1:6]] + [""] * 5
-    return any(vals[1:5]) or (vals[0] != "" and not vals[0].endswith("(авто)"))
+    """В строке реестра (ячейки openpyxl) есть то, что вписал человек."""
+    return _has_human_data(c.value for c in row)
 
 
 def rename_registry_rows(st: Settings, renames: dict) -> dict:
@@ -132,9 +309,10 @@ def rename_registry_rows(st: Settings, renames: dict) -> dict:
                 c.value = None
                 c.hyperlink = None
     try:
-        wb.save(st.registry)
-    except PermissionError:
-        out["error"] = f"реестр {st.registry.name} нельзя сохранить (открыт в Excel или только для чтения)"
+        save_registry(st, wb)
+    except RegistryNotSaved as e:
+        out["error"] = (f"реестр {st.registry.name} нельзя сохранить (открыт в Excel или только для чтения)"
+                        if e.locked else str(e))
         out["conflicts"] = []
         return out
     out["moved"] = len(go)
@@ -142,7 +320,8 @@ def rename_registry_rows(st: Settings, renames: dict) -> dict:
 
 
 def update_registry(st: Settings, docs) -> str:
-    """Добавляет в реестр новые документы, отмечает исчезнувшие файлы. Данные пользователя не трогает."""
+    """Добавляет в реестр новые документы, отмечает исчезнувшие файлы. Данные пользователя не трогает.
+    Ничего не изменилось — реестр не перезаписывается (и копия не делается)."""
     try:
         import openpyxl
         from openpyxl.styles import Alignment, Font, PatternFill
@@ -150,7 +329,8 @@ def update_registry(st: Settings, docs) -> str:
     except ImportError:
         return "реестр не обновлён: нет библиотеки openpyxl"
     present = {d["relpath"].lower(): d for d in docs}
-    if st.registry.exists():
+    changed = not st.registry.exists()
+    if not changed:
         wb = openpyxl.load_workbook(st.registry)
         ws = wb.worksheets[0]
     else:
@@ -175,24 +355,23 @@ def update_registry(st: Settings, docs) -> str:
             continue
         seen.add(key)
         cell = row[6] if len(row) > 6 else ws.cell(row=row[0].row, column=7)
-        if key in present:
-            if cell.value != "есть":
-                cell.value = "есть"
-        else:
-            cell.value = "файл не найден"
-            missing += 1
+        mark = "есть" if key in present else "файл не найден"
+        missing += mark != "есть"
+        if cell.value != mark:
+            cell.value = mark
+            changed = True
     for key, d in sorted(present.items()):
         if key not in seen:
             title, stem = d.get("title") or "", Path(d["relpath"]).stem
             ws.append([d["relpath"], f"{title} (авто)" if title and title != stem else "",
                        "", "", "", "", "есть"])
             added += 1
-    try:
-        st.registry.parent.mkdir(parents=True, exist_ok=True)
-        wb.save(st.registry)
-    except PermissionError:
-        return (f"реестр НЕ обновлён: файл {st.registry.name} открыт в Excel или доступен только для чтения — "
-                f"закройте его (или снимите «только чтение») и запустите индексацию ещё раз")
+            changed = True
+    if changed:
+        try:
+            save_registry(st, wb)
+        except RegistryNotSaved as e:
+            return str(e)
     msg = f"реестр {st.registry.name}: добавлено {added}"
     if missing:
         msg += f", файлов не найдено {missing}"
