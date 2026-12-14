@@ -140,10 +140,10 @@ def test_search_only_in_selected_sections(app, secs):
     every = search(app, q="резервуаров")["hits"]
     assert {h["section"]["name"] for h in every} >= {"library", FIRE}
     fire = search(app, q="резервуаров", sections=[secs[FIRE]["key"]])["hits"]
-    assert fire and all(h["relpath"].startswith(FIRE + "/") for h in fire)
+    assert fire and all(h["relpath"].startswith(FIRE + os.sep) for h in fire)
     assert all(h["section"] == {"key": secs[FIRE]["key"], "name": FIRE} for h in fire)
     top = search(app, q="резервуаров", sections=[secs["library"]["key"]])["hits"]
-    assert top and all("/" not in h["relpath"] for h in top)
+    assert top and all(os.sep not in h["relpath"] for h in top)
     both = search(app, q="резервуаров", sections=[secs["library"]["key"], secs[FIRE]["key"]])["hits"]
     assert len(both) == len(every)
     assert len(search(app, q="резервуаров", sections=[])["hits"]) == len(every)      # «Все»
@@ -394,7 +394,7 @@ def test_registry_status_follows_the_document_to_its_new_section(tmp_path):
     st = load_settings(cfg)
     wb = openpyxl.load_workbook(st.registry)
     ws = wb.worksheets[0]
-    row = next(r for r in ws.iter_rows(min_row=2) if r[0].value == "rus/a.txt")
+    row = next(r for r in ws.iter_rows(min_row=2) if r[0].value == str(Path("rus/a.txt")))
     row[2].value, row[3].value, row[4].value = "отменён", "01.12.2026", "проверено вручную"
     wb.save(st.registry)
     add_library_folder(st, str(norm))
@@ -403,7 +403,7 @@ def test_registry_status_follows_the_document_to_its_new_section(tmp_path):
     reg = read_registry(load_settings(cfg))
     key = str(Path("oil/rus/a.txt")).lower()
     assert reg[key]["status"] == "отменён" and reg[key]["source"] == "проверено вручную"
-    assert "rus/a.txt" not in reg                                     # строка перенесена, а не скопирована
+    assert str(Path("rus/a.txt")) not in reg                                     # строка перенесена, а не скопирована
     wb = openpyxl.load_workbook(st.registry)
     rows = [(r[0].value, r[6].value) for r in wb.worksheets[0].iter_rows(min_row=2)]
     assert rows == [(str(Path("oil/rus/a.txt")), "есть"), (str(Path("general/g.txt")), "есть")]
@@ -468,7 +468,7 @@ def test_rebuild_after_folder_change_keeps_registry_status(tmp_path):
     assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
     st = load_settings(cfg)
     wb = openpyxl.load_workbook(st.registry)
-    next(r for r in wb.worksheets[0].iter_rows(min_row=2) if r[0].value == "rus/a.txt")[2].value = "действует"
+    next(r for r in wb.worksheets[0].iter_rows(min_row=2) if r[0].value == str(Path("rus/a.txt")))[2].value = "действует"
     wb.save(st.registry)
     add_library_folder(st, str(norm))
     rc, out = run_tool("ntd_index.py", "--config", cfg, "--force")
@@ -623,7 +623,7 @@ def test_folder_spelled_in_another_case_is_the_same_folder(tmp_path, monkeypatch
         (tmp_path / "norm").symlink_to(real, target_is_directory=True)
     assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
     st = load_settings(cfg)
-    make_registry(st, [("rus/a.txt", "отменён")])
+    make_registry(st, [(str(Path("rus/a.txt")), "отменён")])
     monkeypatch.setattr(os.path, "normcase", lambda p: str(p).lower())
     add_library_folder(st, str(real))
     assert load_settings(cfg).library_raw == [str(real)]
