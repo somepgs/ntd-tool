@@ -97,7 +97,8 @@ def api_search(req, b):
                                "date": entry.get("date", ""), "from": entry.get("source", "")},
                     "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": h["cite"],
                     "images": [s[0] for s in spans[:2]], "section": h["section"],
-                    "tier": h["tier"], "missing": h["missing"]})
+                    "tier": h["tier"], "missing": h["missing"], "in_head": h["in_head"],
+                    "place": h["place"] or "", "heads": h["heads"]})
     return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note, "soft": res.soft,
                       "absent": res.absent})
 

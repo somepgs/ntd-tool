@@ -122,7 +122,7 @@ def search(app, **body):
 
 
 def test_state_lists_sections_of_the_test_library(app, secs):
-    assert {n: s["docs"] for n, s in secs.items()} == {"library": 5, FIRE: 1, "Ошибки": 1}
+    assert {n: s["docs"] for n, s in secs.items()} == {"library": 6, FIRE: 1, "Ошибки": 1}
     _, state = jcall(app, "GET", "/api/state")
     assert sum(s["chunks"] for s in secs.values()) == state["chunks"]
     assert [s["name"] for s in state["sections"]] == ["library", "Ошибки", FIRE]

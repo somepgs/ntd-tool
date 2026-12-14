@@ -20,8 +20,9 @@ def doc(db, relpath):
 def test_index_run_summary(ws):
     out = ws["index_out"]
     assert ws["index_rc"] == 2, out            # 2 — индекс готов, но часть файлов не открылась
-    assert "Файлов: 9 | к индексации: 9" in out
-    assert "Обработано: 7, ошибок: 2." in out
+    n = len(INDEXED) + len(FAILED)
+    assert f"Файлов: {n} | к индексации: {n}" in out
+    assert f"Обработано: {len(INDEXED)}, ошибок: {len(FAILED)}." in out
 
 
 def test_indexed_documents(db):
