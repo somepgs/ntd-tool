@@ -36,7 +36,7 @@
 
 ## Как проверять
 ```
-python -m pip install -r requirements-dev.txt
+python -m pip install --require-hashes -r requirements-dev.txt
 python -m pytest                  # около 35 с; тестовая библиотека создаётся во временной папке
 python tests/ui_shots.py          # скриншоты окна → tests/_shots/ (нужна playwright; Chrome — из CHROME_PATH)
 python tests/make_test_docs.py test_lib    # тестовые документы — посмотреть глазами
@@ -57,7 +57,9 @@ python tests/make_test_docs.py test_lib    # тестовые документы
 - После изменения: запись в `CHANGELOG.md` (раздел «Не выпущено»), статус и журнал в `docs/roadmap.md`;
   важное решение — новый файл в `docs/decisions/`.
 - Совместимость: Windows 11, Python 3.11–3.14. Новую библиотеку — только после согласия пользователя
-  и проверки колёс для Windows и cp314 ([ADR 0007](docs/decisions/0007-python-3-14.md)). Тяжёлое
+  и проверки колёс для Windows и cp314 ([ADR 0007](docs/decisions/0007-python-3-14.md)). Библиотеки — в `requirements.in`;
+  `requirements.txt` и `requirements-dev.txt` (точные версии и отпечатки) составляет
+  `python tests/update_requirements.py` (нужен `uv`), руками не правятся (спецификация 09). Тяжёлое
   (PyTorch, Docling) — отдельно от основной программы ([ADR 0005](docs/decisions/0005-tyazhelye-moduli-otdelno.md)).
 - Тексты интерфейса — по-русски, без жаргона. Сообщение об ошибке говорит, что делать.
 - `config.ini` не коммитить. Новая настройка — в `config.example.ini` с пояснением и значением

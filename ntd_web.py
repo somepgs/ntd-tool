@@ -36,7 +36,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from ntd_common import TOOL_DIR, NtdError, connect_db, load_settings, read_registry
+from ntd_common import TOOL_DIR, NtdError, connect_db, load_settings, read_registry, version_label
 from ntd_window.base import NO_WINDOW, WEB_DIR, clean_output, console_python, log
 from ntd_window.jobs import Job
 from ntd_window.library import add_library_folder, remove_library_folder, save_library
@@ -208,6 +208,7 @@ def main(argv=None) -> int:
     ap.add_argument("--config", help="другой файл настроек вместо config.ini")
     args = ap.parse_args(argv)
     setup_logging()
+    log.info("«Поиск по НТД», версия %s; Python %s", version_label(), sys.version.split()[0])
     st = load_settings(args.config)
 
     if args.make_shortcut:

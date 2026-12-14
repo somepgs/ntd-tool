@@ -70,13 +70,16 @@ pymanager list
 ```
 pymanager exec "-V:3.14" -m venv --clear .venv
 .venv\Scripts\python --version
-.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pip install --require-hashes -r requirements.txt
 ```
 Вторая команда должна показать `Python 3.14.…`. Сообщения pip о новой версии pip и про `truststore`
 можно не учитывать. Потом нажмите Ctrl+Shift+P, наберите **Select Interpreter** и выберите `.venv`.
 
 Устанавливаются 4 библиотеки: **PyMuPDF** (PDF, таблицы, картинки, OCR — движок Tesseract встроен),
-**snowballstemmer** (поиск без учёта окончаний), **openpyxl** (Excel), **python-docx** (DOCX).
+**snowballstemmer** (поиск без учёта окончаний), **openpyxl** (Excel), **python-docx** (DOCX) — и библиотеки,
+которые нужны им. Версии всех библиотек точные, как в `requirements.txt` (с ними программа проверена);
+ключ `--require-hashes` велит pip сверить отпечатки скачанных файлов. «Проверить установку» сравнивает
+установленные версии с `requirements.txt` и пишет, если что-то расходится.
 Файлы языков для OCR уже лежат в папке `tessdata`. Права администратора не нужны.
 
 ### 5. Первый запуск
@@ -91,7 +94,8 @@ pymanager exec "-V:3.14" -m venv --clear .venv
 Запасной способ — двойной щелчок по файлу `start_ntd.cmd` в папке программы.
 
 ### Обновление программы
-Пока версия программы меньше 1.0.0, новая версия ставится **с нуля, в новую папку**: формат индекса,
+Номер установленной версии — в окне («Настройки», внизу страницы; подсказка у названия программы
+в шапке) и в «Проверить установку». Пока версия программы меньше 1.0.0, новая версия ставится **с нуля, в новую папку**: формат индекса,
 реестра и настроек может меняться без перехода со старого ([решение 0012](docs/decisions/0012-bez-sovmestimosti-do-1-0.md)).
 1. Закройте окно программы.
 2. Скачайте свежий архив (**Code → Download ZIP**), распакуйте его в новую папку и установите программу
@@ -260,7 +264,7 @@ C:\ai\norm\oil\…       → раздел oil
 |---|---|
 | `py install` отвечает `can't open file ...\install` | используйте `pymanager` вместо `py` (шаги 2 и 4) |
 | pip: `No matching distribution found for onnxruntime`, в выводе `cp315` | окружение создано на Python 3.15 — пересоздайте на 3.14 (шаги 2 и 4) |
-| pip: ошибка SSL / proxy / нет доступа | спросите у IT адрес прокси: `… -m pip install --proxy http://адрес:порт -r requirements.txt`. Или дома выполните `python -m pip download -r requirements.txt -d wheels` (та же версия Python), принесите папку `wheels` и установите: `.venv\Scripts\python -m pip install --no-index --find-links wheels -r requirements.txt` |
+| pip: ошибка SSL / proxy / нет доступа | спросите у IT адрес прокси: `… -m pip install --proxy http://адрес:порт --require-hashes -r requirements.txt`. Или дома выполните `python -m pip download --require-hashes -r requirements.txt -d wheels` (та же версия Python), принесите папку `wheels` и установите: `.venv\Scripts\python -m pip install --require-hashes --no-index --find-links wheels -r requirements.txt` |
 | после двойного щелчка по ярлыку окно не появилось | запустите `start_ntd.cmd`; посмотрите файл `ntd_web.log` в папке программы; выполните «НТД 0» в VS Code |
 | в окне «Программа не отвечает» | программа завершилась (окно было закрыто или долго не было связи) — запустите ярлык снова |
 | «Выбрать папку…» или «Создать ярлыки» выдают ошибку Windows | политики компьютера ограничивают PowerShell. Впишите путь вручную; ярлык сделайте сами: правый щелчок по `start_ntd.cmd` → «Отправить» → «Рабочий стол (создать ярлык)» |
@@ -300,7 +304,8 @@ ntd_check.py     проверка установки
 ntd_registry.py  реестр статусов (реестр_НТД.xlsx)
 ntd_common.py    общие функции
 config.example.ini  шаблон настроек; ваш config.ini создаётся из него при первом запуске
-requirements.txt список библиотек
+requirements.txt точные версии библиотек (составлен из requirements.in, руками не править)
+requirements.in  какие библиотеки нужны (для разработки)
 tessdata\        файлы языков OCR (rus, kaz, eng)
 .vscode\         задачи, рекомендуемые расширения, настройки VS Code
 tests\           автотесты и генератор вымышленных тестовых документов (для разработки)
@@ -310,9 +315,11 @@ CLAUDE.md        устройство программы и правила ра�
 ## Разработка
 Программу дорабатывают в Claude Code. Проверка после изменений:
 ```
-python -m pip install -r requirements-dev.txt
+python -m pip install --require-hashes -r requirements-dev.txt
 python -m pytest
 ```
+Версии библиотек обновляются отдельным изменением: `python -m pip install uv`, затем
+`python tests/update_requirements.py --upgrade`, автотесты и эталон.
 Тесты сами создают вымышленные документы во временной папке и ничего не пишут в папку программы.
 Цели, устройство, принятые решения и план — в папке [`docs`](docs/README.md); что изменилось в каждой
 версии — в [`CHANGELOG.md`](CHANGELOG.md).

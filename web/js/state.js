@@ -9,6 +9,8 @@ export async function loadState() {
   const s = await api("/api/state");
   if (!s.error) {
     S.state = s;
+    const brand = document.querySelector(".brand");
+    if (brand) brand.title = `Поиск по НТД, версия ${s.version || ""}`;
     normalizeSections();
     renderBar();
   }

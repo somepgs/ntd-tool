@@ -43,6 +43,15 @@ flowchart LR
 **Настройки** — `config.ini` (секции `[paths]`, `[ocr]`, `[index]`, `[search]`, `[web]`, `[eval]`). В репозитории
 лежит только шаблон `config.example.ini`; `config.ini` создаётся из него при первом запуске.
 
+**Версия и библиотеки** ([спецификация 09](specs/09-vypuski-i-versii.md)). Номер версии — только
+`ntd_common.APP_VERSION`: у выпуска `X.Y.Z` (как раздел `CHANGELOG.md`), между выпусками — номер следующего
+с `.devN` (`version_label` добавляет «непроверенная сборка»); соответствие проверяет `tests/test_version.py`.
+Библиотеки: `requirements.in` — что нужно, с диапазонами; `requirements.txt` и `requirements-dev.txt` —
+точные версии всех библиотек с отпечатками, общие для Windows и Linux, Python 3.11–3.14; их составляет
+`tests/update_requirements.py` (`uv pip compile --universal --generate-hashes`), руками они не правятся.
+Ставятся с `--require-hashes` — у пользователя и в автотестах GitHub. `ntd_check.py` сравнивает
+установленные версии с `requirements.txt` (`version_mismatches`).
+
 **Индекс** — `ntd_index.sqlite` (версия схемы `SCHEMA_VERSION` в `ntd_common.py`):
 
 | Таблица | Содержимое |
