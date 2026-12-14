@@ -1,0 +1,173 @@
+/* Поиск по НТД — окно программы.
+   Вкладка «Поиск»: список найденного, просмотр фрагмента и действия с ним. */
+import { $, $$, api, busy, copyText, esc, plural, S, toast, withToken } from "./core.js";
+import { doSearch, EXAMPLES, recent, setSeg, updateHash } from "./search.js";
+import { allSections, searchedSectionNames } from "./sections.js";
+
+function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }
+
+export function renderHits() {
+  const ul = $("#hits"), rsum = $("#rsum");
+  if (!ul) return;
+  if (!S.searched) {
+    rsum.hidden = true;
+    ul.innerHTML = "";
+    return;
+  }
+  rsum.hidden = false;
+  if (S.errors.length) {
+    rsum.innerHTML = `<span class="err">${esc(S.errors.join(" "))}</span>`;
+    ul.innerHTML = "";
+    return;
+  }
+  const n = S.hits.length;
+  const scoped = searchedSectionNames();
+  if (!n) {
+    rsum.textContent = (scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
+      (S.note ? " " + S.note : "");
+    ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.` +
+      (scoped ? `<span class="nohits-all">Искали только в выбранных разделах. <button type="button" data-act="search-all">Искать во всей библиотеке</button></span>` : "") +
+      `</li>`;
+    return;
+  }
+  const found = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
+    `${plural(S.ndocs, "документе", "документах", "документах")}` +
+    (scoped ? ` — в разделах: ${scoped}` : "") +
+    (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
+  rsum.textContent = found + (S.note ? (/[.!?]$/.test(found) ? " " : ". ") + S.note : "");
+  const manySections = allSections().length > 1;
+  ul.innerHTML = S.hits.map((h, i) => {
+    const tags = [];
+    if (manySections && h.section && h.section.name) {
+      tags.push(`<span class="tag sec" title="Раздел библиотеки">раздел ${esc(h.section.name)}</span>`);
+    }
+    if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
+    if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
+    tags.push(`<span class="tag st-${h.status.level}">${esc(statusShort(h.status))}</span>`);
+    return `<li><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
+      `<span class="hit-top"><span class="hit-doc" title="${esc(h.relpath)}">${esc(h.label)}</span>` +
+      `<span class="hit-loc">${esc(h.loc)}</span></span>` +
+      `<span class="hit-snip">${h.snippet}</span>` +
+      `<span class="hit-tags">${tags.join("")}</span></button></li>`;
+  }).join("");
+}
+
+export function select(i, focus = false, setHash = true) {
+  if (i < 0 || i >= S.hits.length) return;
+  S.sel = i;
+  $$("#hits .hit").forEach((b) => b.setAttribute("aria-selected", String(Number(b.dataset.i) === i)));
+  const btn = $(`#hits .hit[data-i="${i}"]`);
+  if (btn) {
+    if (focus) btn.focus();
+    btn.scrollIntoView({ block: "nearest" });
+  }
+  renderPreview(S.hits[i]);
+  if (setHash) updateHash();
+}
+
+export function renderPreviewEmpty() {
+  const p = $("#preview");
+  if (!p) return;
+  const st = S.state || {};
+  if (st.index_exists === false) {
+    p.innerHTML = `<div class="empty">
+      <h2>Индекс ещё не создан</h2>
+      <p>Программа ищет по индексу — заранее прочитанному тексту ваших нормативов. Его нужно создать один раз, дальше он обновляется за секунды.</p>
+      <ol>
+        <li>Укажите папку с нормативами. <a href="#/settings">Открыть настройки</a></li>
+        <li>Обновите индекс. <a href="#/index">Перейти к индексу</a></li>
+      </ol></div>`;
+    return;
+  }
+  if (S.searched) {
+    p.innerHTML = `<p class="pempty">Здесь будет участок страницы оригинала и пункт целиком.</p>`;
+    return;
+  }
+  const chip = (x) => `<button type="button" class="chip" data-q="${esc(x.q)}" data-mode="${x.mode}">${esc(x.q)}</button>`;
+  const rec = recent();
+  p.innerHTML = `<div class="empty">
+    <h2>Найдите пункт нормы</h2>
+    <p>Ищутся все формы слова: «склад» найдёт и «склада», и «складов». Выберите результат слева — здесь появится участок страницы оригинала с выделенными словами. По нему сверяйте цитату.</p>
+    <div class="chips-h">Например</div><div class="chips">${EXAMPLES.map(chip).join("")}</div>
+    ${rec.length ? `<div class="chips-h">Недавние запросы</div><div class="chips">${rec.map(chip).join("")}</div>` : ""}
+  </div>`;
+  $$(".chip", p).forEach((b) => b.addEventListener("click", () => {
+    $("#q").value = b.dataset.q;
+    S.mode = b.dataset.mode === "re" ? "re" : "words";
+    setSeg("mode", S.mode);
+    doSearch();
+  }));
+}
+
+function renderPreview(h) {
+  const p = $("#preview");
+  if (!p || !h) return;
+  const pages = h.page ? (h.page_end && h.page_end !== h.page ? `${h.page}–${h.page_end}` : String(h.page)) : "—";
+  const st = h.status;
+  const stSub = [st.date, st.from].filter(Boolean).join(", ") || (st.level === "unknown" ? "впишите в реестр" : "");
+  const imgs = (h.images || []).map((pg, k) => {
+    const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(S.lastQ.q)}&mode=${S.lastQ.mode}`);
+    const cap = h.kind === "ocr"
+      ? `Оригинал, стр. ${pg}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
+      : `Оригинал, стр. ${pg}. Найденные слова выделены маркером.`;
+    return `<figure class="sheet"><img alt="Участок страницы ${pg} оригинала" src="${esc(src)}">` +
+      `<figcaption>${cap}</figcaption></figure>`;
+  }).join("");
+  const openHref = withToken(`/file/${h.doc_id}` + (h.page ? `#page=${h.page}` : ""));
+  const openBtn = h.ext === ".pdf"
+    ? `<a class="btn primary" target="_blank" rel="noopener" href="${esc(openHref)}">Открыть PDF на стр. ${h.page || 1}</a>`
+    : `<button type="button" class="primary" data-act="open-doc">Открыть файл</button>`;
+  const secLine = allSections().length > 1 && h.section && h.section.name
+    ? `<span class="s">раздел ${esc(h.section.name)}</span>` : "";
+  const noImg = h.ext === ".pdf" ? "" :
+    `<p class="note">Для файлов ${esc(h.ext.slice(1).toUpperCase())} картинки страницы нет — сверяйте цитату с самим файлом.</p>`;
+  p.innerHTML = `
+    <div class="stamp">
+      <div class="c c-doc"><span class="k">Документ</span><span class="v">${esc(h.label)}</span>${h.sub ? `<span class="s">${esc(h.sub)}</span>` : ""}</div>
+      <div class="c c-cl"><span class="k">Пункт</span><span class="v">${esc(h.clause || "—")}</span></div>
+      <div class="c c-pg"><span class="k">Стр.</span><span class="v">${esc(pages)}</span></div>
+      <div class="c c-file"><span class="k">Файл</span><span class="v v-small">${esc(h.relpath)}</span>${secLine}</div>
+      <div class="c c-st st-${st.level}"><span class="k">Статус в РК</span><span class="v">${esc(st.text)}</span>${stSub ? `<span class="s">${esc(stSub)}</span>` : ""}</div>
+      <div class="c c-src"><span class="k">Источник текста</span><span class="v v-small">${esc(h.source)}</span></div>
+    </div>
+    <div class="pactions">
+      ${openBtn}
+      <button type="button" data-act="copy">Копировать цитату</button>
+      <button type="button" data-act="report">Отчёт по документу</button>
+      <button type="button" class="link" data-act="in-doc">Искать только в этом документе</button>
+    </div>
+    ${imgs}${noImg}
+    <h3 class="quote-h">${h.cut ? "Фрагмент целиком" : "Текст фрагмента"} — дословно, как в файле</h3>
+    <div class="quote">${h.full}</div>`;
+  $$(".sheet img", p).forEach((img) => img.addEventListener("error", () => {
+    const f = img.closest(".sheet");
+    if (f) f.outerHTML = `<p class="note">Картинку страницы показать не удалось — откройте PDF.</p>`;
+  }));
+}
+
+export async function onPreviewAction(e) {
+  const b = e.target.closest("[data-act]");
+  if (!b || S.sel < 0) return;
+  const h = S.hits[S.sel];
+  const act = b.dataset.act;
+  if (act === "copy") {
+    toast((await copyText(h.cite)) ? "Цитата скопирована" : "Не удалось скопировать — выделите текст вручную", false);
+  } else if (act === "report") {
+    await openReport(h.doc_id, b);
+  } else if (act === "in-doc") {
+    S.docId = String(h.doc_id);
+    $("#fdoc").value = S.docId;
+    doSearch();
+  } else if (act === "open-doc") {
+    const r = await api("/api/open", { what: "doc", doc_id: h.doc_id });
+    if (r.error) toast(r.error, true);
+  }
+}
+
+export async function openReport(docId, btn) {
+  busy(btn, true, "Готовлю отчёт…");
+  const r = await api("/api/report", { doc_id: docId });
+  busy(btn, false);
+  if (r.error) toast(r.error, true);
+  else window.open(withToken(r.url), "_blank", "noopener");
+}

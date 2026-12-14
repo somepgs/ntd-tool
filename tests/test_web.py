@@ -118,7 +118,7 @@ def test_path_traversal_is_blocked(app, path):
 
 
 def test_static_files(app):
-    code, h, body = call(app, "GET", "/static/app.js", token=False)
+    code, h, body = call(app, "GET", "/static/js/main.js", token=False)
     assert code == 200 and h["content-type"].startswith("text/javascript") and body
 
 
