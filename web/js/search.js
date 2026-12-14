@@ -23,6 +23,7 @@ export async function renderSearch(params, raw) {
     S.docId = params.get("doc") || "";
     S.clause = params.get("clause") || "";
     S.allWords = params.get("all") === "1";
+    S.noSyn = params.get("syn") === "0";
     const fromHash = sectionsFromHash(raw);
     // В адресе — только разделы, которые уже есть в индексе. Пока индекс обновляется, ещё не прочитанные
     // разделы из выбора не выбрасываем: сравниваем с «прочитанной» частью выбора.
@@ -38,6 +39,7 @@ export async function renderSearch(params, raw) {
   $("#q").value = q !== null ? q : S.q;
   $("#fclause").value = S.clause;
   $("#fall").checked = S.allWords;
+  $("#fsyn").checked = S.noSyn;
   S.mode = q !== null ? mode : S.mode;
   setSeg("mode", S.mode);
   setSeg("kind", S.kind);
@@ -92,7 +94,7 @@ export async function doSearch(selIndex = 0, again = null) {
   rsum.textContent = "Ищу…";
   const res = await api("/api/search", {
     q, mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
-    sections: sections || [], all_words: S.allWords,
+    sections: sections || [], all_words: S.allWords, synonyms: !S.noSyn,
   });
   if (my !== S.searchSeq) return;   // пока ждали ответ, начат новый поиск — этот ответ уже не нужен
   const shown = !!$("#hits");       // пока ждали, могли открыть другую страницу
@@ -104,6 +106,7 @@ export async function doSearch(selIndex = 0, again = null) {
     S.errors = [res.error];
     S.note = "";
     S.hits = [];
+    S.expansions = [];
   } else {
     S.errors = res.errors || [];
     S.note = res.note || "";
@@ -112,6 +115,7 @@ export async function doSearch(selIndex = 0, again = null) {
     S.limited = !!res.limited;
     S.soft = !!res.soft;
     S.absent = res.absent || [];
+    S.expansions = res.expansions || [];
   }
   S.sel = -1;
   if (q && !S.errors.length && (!again || again.record)) remember(q, mode);
@@ -141,7 +145,7 @@ function sameHit(prev) {
 export function clearResults() {
   S.searchSeq++;                     // ответ уже отправленного поиска тоже не нужен
   S.searched = false; S.hits = []; S.sel = -1; S.errors = []; S.note = ""; S.stale = false;
-  S.soft = false; S.absent = [];
+  S.soft = false; S.absent = []; S.expansions = [];
   S.lastQ = { q: "", mode: S.mode };
   renderHits();
   renderPreviewEmpty();
@@ -167,6 +171,7 @@ export function updateHash() {
   if (S.docId) p.set("doc", S.docId);
   if (S.clause) p.set("clause", S.clause);
   if (S.allWords) p.set("all", "1");
+  if (S.noSyn) p.set("syn", "0");
   if (S.sel > 0) p.set("sel", String(S.sel));
   let qs = p.toString();
   const sec = S.lastQ.q || S.clause ? sectionsForHash() : "";

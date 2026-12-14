@@ -49,6 +49,7 @@ export function searchHTML() {
     </div>
     <label>Пункт <input id="fclause" size="9" placeholder="4.2.3"></label>
     <label title="Без пунктов, где есть не все слова запроса"><input type="checkbox" id="fall"> Все слова обязательно</label>
+    <label title="Не искать сокращения, равнозначные и связанные слова из словаря поиска"><input type="checkbox" id="fsyn"> Без синонимов</label>
     <button type="button" class="link" id="fclear">Сбросить фильтры</button>
   </div>
   <div class="help" id="help" hidden>
@@ -134,9 +135,11 @@ export function bindSearch() {
   });
   $("#fdoc").addEventListener("change", (e) => { S.docId = e.target.value; if (S.searched) doSearch(); });
   $("#fall").addEventListener("change", (e) => { S.allWords = e.target.checked; if (S.searched) doSearch(); });
+  $("#fsyn").addEventListener("change", (e) => { S.noSyn = e.target.checked; if (S.searched) doSearch(); });
   $("#fclear").addEventListener("click", () => {
-    S.docId = ""; S.kind = ""; S.clause = ""; S.allWords = false;
-    $("#fdoc").value = ""; $("#fclause").value = ""; $("#fall").checked = false; setSeg("kind", "");
+    S.docId = ""; S.kind = ""; S.clause = ""; S.allWords = false; S.noSyn = false;
+    $("#fdoc").value = ""; $("#fclause").value = ""; $("#fall").checked = false; $("#fsyn").checked = false;
+    setSeg("kind", "");
     if (S.searched && $("#q").value.trim()) doSearch();
   });
   $("#helpBtn").addEventListener("click", (e) => {

@@ -15,7 +15,7 @@ tables/
 index_log.txt
 ntd_web.log
 .ntd_web.json
-синонимы.csv
+словарь_поиска.xlsx
 ~$*
 
 # Документы не храним: репозиторий публичный. Тестовые документы создаёт tests/make_test_docs.py

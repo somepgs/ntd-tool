@@ -7,6 +7,7 @@ from pathlib import Path
 
 import ntd_eval
 from ntd_common import TOOL_DIR, NtdError
+from ntd_query import dictionary_path, ensure_dictionary
 from ntd_registry import backup_dir
 
 from .library import add_library_folder, remove_library_folder, save_library
@@ -39,6 +40,12 @@ def api_open(req, b):
         if not st.registry.exists():
             raise NtdError("Реестра ещё нет — он появится после первой индексации.")
         open_with_system(st.registry)
+    elif what == "dictionary":                # словарь поиска (спецификация 11, 11.3): нет — создаётся из шаблона
+        note = ensure_dictionary(st)
+        path = dictionary_path(st)
+        if not path.exists():
+            raise NtdError(note[0].upper() + note[1:] + "." if note else "Словарь поиска не создан.")
+        open_with_system(path)
     elif what == "backups":                   # копии реестра (спецификация 07)
         if not backup_dir(st).is_dir():
             raise NtdError("Копий реестра ещё нет — первая появится, когда программа в следующий раз изменит реестр.")

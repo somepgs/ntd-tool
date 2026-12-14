@@ -26,7 +26,7 @@ def test_strict_results_stay_first_and_in_the_same_order(st, db):
     assert [h["id"] for h in soft.hits[:n]] == [h["id"] for h in strict.hits]
     assert all(h["tier"] == 1 and h["missing"] == [] for h in soft.hits[:n])
     assert soft.soft and len(soft.hits) > n                  # ниже — пункты только с одним из слов
-    assert all(h["tier"] == 3 and len(h["missing"]) == 1 for h in soft.hits[n:])
+    assert all(h["tier"] == 4 and len(h["missing"]) == 1 for h in soft.hits[n:])
 
 
 def test_full_strict_page_is_not_diluted(st, db):
@@ -39,7 +39,7 @@ def test_nothing_with_all_words_but_parts_are_found(st, db):
     q = "склад резервуар нефтепродуктов"
     assert find(st, db, q, all_words=True).hits == []          # раньше — пусто
     res = find(dataclasses.replace(st, soft_share=0.5), db, q)   # половина веса — два слова из трёх
-    assert res.hits and all(h["tier"] == 3 for h in res.hits)
+    assert res.hits and all(h["tier"] == 4 for h in res.hits)
     assert {tuple(h["missing"]) for h in res.hits} <= {("склад",), ("резервуар",), ("нефтепродуктов",)}
     # где есть «склад» и «нефтепродуктов», подсвечены оба слова
     h = next(h for h in res.hits if h["missing"] == ["резервуар"])
@@ -59,7 +59,7 @@ def test_word_missing_from_the_library_is_reported(st, db):
     res = find(st, db, "зюзябра склад")
     assert res.absent == ["зюзябра"]
     assert find(st, db, "зюзябра склад", all_words=True).absent == ["зюзябра"]   # и почему ничего не нашлось
-    assert res.hits and all(h["tier"] == 3 and h["missing"] == ["зюзябра"] for h in res.hits)
+    assert res.hits and all(h["tier"] == 4 and h["missing"] == ["зюзябра"] for h in res.hits)
 
 
 def test_share_threshold_cuts_weak_matches(st, db):
@@ -107,7 +107,7 @@ def test_window_shows_tiers_and_missing_words(app):  # noqa: F811
     code, r = jcall(app, "POST", "/api/search", {"q": "склад резервуар нефтепродуктов"})
     assert code == 200 and r["hits"]
     assert r["soft"] is True and r["absent"] == []
-    assert all(h["tier"] == 3 and h["missing"] for h in r["hits"])
+    assert all(h["tier"] == 4 and h["missing"] for h in r["hits"])
     code, r = jcall(app, "POST", "/api/search", {"q": "склад резервуар нефтепродуктов", "all_words": True})
     assert code == 200 and r["hits"] == [] and r["soft"] is False
 

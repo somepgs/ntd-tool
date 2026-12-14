@@ -178,7 +178,7 @@ def test_word_only_in_heading_finds_clause_below(st, db):
     assert top["in_head"] == [{"word": "вентиляции", "head": "Параграф 2. Порядок вентиляции кладовых"}]
     assert top["loc"] == "Приложение 1, глава 2, параграф 2, п. 6"
     tiers = [h["tier"] for h in res.hits]
-    assert tiers == sorted(tiers) and 3 in tiers                             # ниже — где есть не все слова
+    assert tiers == sorted(tiers) and 4 in tiers                             # ниже — где есть не все слова
     assert find(st, db, "вентиляции сеткой", all_words=True).hits == []      # строгий поиск — только текст
 
 

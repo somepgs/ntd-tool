@@ -116,6 +116,7 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 .results { overflow: auto; border-right: 1px solid var(--rule); }
 .rsum { position: sticky; top: 0; z-index: 1; background: var(--paper); padding: 10px 18px; font-size: 13.5px; color: var(--ink-2); border-bottom: 1px solid var(--rule); }
 .rsum .err { color: var(--red); }
+.rsum .rexp { display: block; margin-top: 3px; font-size: 13px; color: var(--ink-3); }
 .hits { list-style: none; margin: 0; padding: 0; }
 .hit {
   display: block; width: 100%; text-align: left; white-space: normal;
