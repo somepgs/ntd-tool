@@ -2,8 +2,8 @@
    Вкладка «Поиск»: список найденного, просмотр фрагмента и действия с ним. */
 import { $, $$, api, busy, copyText, esc, plural, S, toast, withToken } from "./core.js";
 import { doSearch, updateHash } from "./search.js";
-import { EXAMPLES, recent, setSeg } from "./search-form.js";
-import { allSections, searchedSectionNames } from "./sections.js";
+import { EXAMPLES, fillDocSelect, recent, setSeg } from "./search-form.js";
+import { allSections, paintSections, saveSectionChoice, searchedSectionNames, setSections } from "./sections.js";
 
 function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }
 
@@ -29,6 +29,63 @@ function expansionsText(items) {
   return parts.length ? "Также искал по словарю поиска: " + parts.join(". ") + "." : "";
 }
 
+// «Понял так: ищу «склад нефтепродуктов»; …» — как программа поняла фразу (спецификация 11, 11.1);
+// тот же текст, что understood_text в ntd_query.py (терминал, HTML-отчёт); пусто, если разбор ничего не поменял
+function understoodText(p) {
+  if (!p || p.old) return "";
+  if (!p.parsed) return p.why ? `Фразу не разбирал: ${p.why}.` : "";
+  const changed = (p.removed && p.removed.length) || p.doc || p.section || p.clause || (p.notes && p.notes.length) ||
+    p.required !== p.subject;
+  if (!changed) return "";                 // обычный запрос из слов — разбор ничего не поменял
+  const parts = [];
+  if (p.required) parts.push(`ищу «${p.required}»`);
+  if (p.weak && p.weak.length && p.required !== p.subject) parts.push("желательно: " + p.weak.join(", "));
+  if (p.doc) parts.push(`только в документе «${p.doc}»`);
+  if (p.section_name) parts.push(`в разделе «${p.section_name}»`);
+  if (p.clause) parts.push(`пункт ${p.clause}`);
+  let out = parts.length ? "Понял так: " + parts.join("; ") + "." : "Понял так.";
+  if (p.removed && p.removed.length) out += " Не искал служебные слова: " + p.removed.map((x) => x.word).join(", ") + ".";
+  if (p.notes && p.notes.length) {
+    const n = p.notes.join("; ");
+    out += " " + n.charAt(0).toUpperCase() + n.slice(1) + ".";
+  }
+  return out;
+}
+
+function planHTML() {
+  const p = S.phrase, t = understoodText(p);
+  if (!t) return "";
+  const keep = p.parsed && p.removed && p.removed.length
+    ? ` <button type="button" class="link" data-act="keep-words" title="Искать и эти слова">Вернуть слова</button>` : "";
+  const edit = p.parsed
+    ? ` <button type="button" class="link" data-act="edit-plan" title="Перенести разбор в строку поиска и поля, дальше — без разбора фразы">Изменить</button>` : "";
+  return `<span class="rplan">${esc(t)}${keep}${edit}</span>`;
+}
+
+// Кнопки строки «Понял так»: вернуть убранные слова; перенести разбор в поля и искать без разбора.
+export function onSummaryAction(e) {
+  const b = e.target.closest("button[data-act]");
+  if (!b || !S.phrase) return;
+  const p = S.phrase;
+  if (b.dataset.act === "keep-words") {
+    S.keep = (p.removed || []).map((x) => x.word);
+    doSearch();
+  } else if (b.dataset.act === "edit-plan") {
+    const one = (p.doc_ids || []).length === 1;
+    $("#q").value = p.subject + (p.doc && !one ? ` док:"${p.doc}"` : "");
+    if (p.clause) $("#fclause").value = p.clause;
+    if (one) { S.docId = String(p.doc_ids[0]); }
+    if (p.section) {
+      setSections([p.section]);
+      saveSectionChoice();
+      paintSections($("#where"));
+    }
+    S.smart = false;
+    $("#fsmart").checked = false;
+    fillDocSelect().then(() => { if (one) $("#fdoc").value = S.docId; doSearch(); });
+  }
+}
+
 export function renderHits() {
   const ul = $("#hits"), rsum = $("#rsum");
   if (!ul) return;
@@ -39,7 +96,7 @@ export function renderHits() {
   }
   rsum.hidden = false;
   if (S.errors.length) {
-    rsum.innerHTML = `<span class="err">${esc(S.errors.join(" "))}</span>`;
+    rsum.innerHTML = planHTML() + `<span class="err">${esc(S.errors.join(" "))}</span>`;
     ul.innerHTML = "";
     return;
   }
@@ -50,8 +107,8 @@ export function renderHits() {
       S.absent.join(", ") + "."
     : "";
   if (!n) {
-    rsum.textContent = (scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
-      (S.note ? " " + S.note : "") + (absent ? " " + absent : "");
+    rsum.innerHTML = planHTML() + esc((scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
+      (S.note ? " " + S.note : "") + (absent ? " " + absent : ""));
     ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.` +
       (scoped ? `<span class="nohits-all">Искали только в выбранных разделах. <button type="button" data-act="search-all">Искать во всей библиотеке</button></span>` : "") +
       `</li>`;
@@ -67,7 +124,7 @@ export function renderHits() {
     (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
   const more = [S.note, absent].filter(Boolean).join(" ");
   const exp = expansionsText(S.expansions || []);
-  rsum.innerHTML = esc(found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "")) +
+  rsum.innerHTML = planHTML() + esc(found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "")) +
     (exp ? `<span class="rexp">${esc(exp)}</span>` : "");
   const manySections = allSections().length > 1;
   ul.innerHTML = S.hits.map((h, i) => {
@@ -148,7 +205,8 @@ function renderPreview(h) {
   const st = h.status;
   const stSub = [st.date, st.from].filter(Boolean).join(", ") || (st.level === "unknown" ? "впишите в реестр" : "");
   const imgs = (h.images || []).map((pg, k) => {
-    const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(S.lastQ.q)}&mode=${S.lastQ.mode}`);
+    const words = S.phrase && S.phrase.parsed ? S.phrase.subject : S.lastQ.q;   // без служебных слов фразы
+    const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(words)}&mode=${S.lastQ.mode}`);
     const cap = h.kind === "ocr"
       ? `Оригинал, стр. ${pg}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
       : `Оригинал, стр. ${pg}. Найденные слова выделены маркером.`;

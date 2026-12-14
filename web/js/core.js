@@ -10,6 +10,9 @@ export const S = {
   mode: "words", kind: "", docId: "", clause: "", q: "", lastQ: { q: "", mode: "words" },
   allWords: false,  // «Все слова обязательно» — без пунктов, где есть не все слова (спецификация 11, 11.4)
   noSyn: false,     // «Без синонимов» — без словаря поиска (спецификация 11, 11.3)
+  smart: true,      // «Понимать фразу» — разбор фразы (спецификация 11, 11.1)
+  keep: [],         // служебные слова, которые вернули кнопкой «Вернуть слова»
+  phrase: null,     // как понята фраза: {parsed, subject, required, weak, removed, doc, doc_ids, clause, …}
   soft: false, absent: [],  // был ли мягкий поиск и каких слов запроса нет ни в одном документе
   expansions: [],           // что добавил словарь поиска: [{word, text, kind, of}]
   sections: null,   // выбранные разделы библиотеки (ключи); null — все

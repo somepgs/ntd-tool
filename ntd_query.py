@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ntd_common import TOOL_DIR, WORD_RE, norm_token
+from ntd_common import TOOL_DIR, WORD_RE, find_designations, norm_token
 
 DICT_NAME = "словарь_поиска.xlsx"
 TEMPLATE = "search_dictionary.example.csv"
@@ -56,8 +56,9 @@ HELP_LINES = [
     "словаря, проверьте её по норме.",
     "«Включено»: «нет» — строка не используется (удалять не обязательно).",
     "",
-    "Лист «Служебные слова» — для разбора фразы (появится позже): команда («найди»), указатель ответа "
-    "(«перечень»), слабое слово («требования»).",
+    "Лист «Служебные слова» — для поиска фразой (галочка «Понимать фразу»): команда («найди») и указатель ответа "
+    "(«перечень», «точные ссылки») не ищутся; слабое слово («требования») ищется, но не обязательно. "
+    "Несколько слов в одной строке («где упоминается») — одно служебное выражение.",
     "",
     "Лист «Предложения программы» — сокращения, которые нормы объявляют сами: «Взрывчатые материалы (далее – ВМ)». "
     "Программа заполняет его при каждом обновлении индекса. Полную форму она определяет сама — проверьте её "
@@ -567,6 +568,245 @@ def find_definitions(text: str) -> list:
         full = full_form(text[:m.start()], abbr)
         if full and full.lower() != abbr.lower():
             out.append((abbr, full))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Разбор фразы (11.1): команда, указатель ответа, слабые слова, уточнения, предмет
+# ---------------------------------------------------------------------------
+CMD, POINTER, WEAK = SERVICE
+LIST = "list"                                       # вид ответа: нужен перечень мест (указатель ответа)
+# Знаки запроса «для опытных»: такая строка не разбирается (п. 5)
+OLD_SYNTAX_RE = re.compile(r'["*]|(?:^|\s)-\w|(?:^|\s)(?:или|or|\|)(?=\s|$)'
+                           r"|(?:^|\s)(?:док|doc|п|пункт|cl|re|рег|regex)\s*:", re.I)
+CLAUSE_RE = re.compile(r"(?:^|(?<=\s))(?:(?:в|по|из|согласно)\s+)?(?:пп?\.|пункт[а-яё]*)\s*(\d+(?:\.\d+)*)\.?"
+                       r"(?=\s|$|[,;])", re.I)
+SECTION_RE = re.compile(r"(?:^|(?<=\s))(?:(?:в|из)\s+)?раздел[а-яё]*\s+«?([\w-]+)»?", re.I)
+DOC_ABBR_RE = re.compile(r"(?:^|(?<=\s))(в|во|по|из|согласно)\s+([A-ZА-ЯЁ]{2,}(?:\s+(?:РК\s+)?№?\s*\d+)?)"
+                         r"(?=\s|$|[,;.])")
+DOC_PREP = {"в", "во", "по", "из", "согласно"}
+MAX_DOCS_FOR_ABBR = 5                               # «в ПУЭ» — фильтр, только если подходит немного документов
+# Указатели, которые не бывают предметом: фраза, которая с них начинается, — просьба («все склады ГСМ»)
+ENUM_POINTERS = {norm_token(w) for w in ("все", "перечень", "список")}
+# Связки, которые остаются между убранными словами: «нормы и точные ссылки на пункты в этих нормах»
+FRAME_WORDS = _SMALL | {"а", "также", "этих", "этой", "этом", "этого", "эти", "этим", "данных", "данной", "данном",
+                        "которых", "которые", "котором", "мне", "нам", "пожалуйста", "можно", "про"}
+_PUNCT = ".,;:!?()«»\"“”'—–"
+
+
+@dataclass
+class Phrase:
+    """
+    Разбор фразы. subject — что ищется (слова фразы без служебных и уточнений); weak — слабые слова предмета
+    (ищутся, но не обязательны); removed — [(слово, вид)] — команды и указатели ответа, не искались; answer —
+    LIST, если в фразе указатель ответа («перечень», «все»); doc, section, clause — уточнения из фразы (фильтры);
+    parsed — фраза разобрана (False — старый синтаксис или в ней только служебные слова: why).
+    """
+    text: str
+    parsed: bool = False
+    subject: str = ""
+    weak: list = field(default_factory=list)
+    removed: list = field(default_factory=list)
+    answer: str = ""
+    doc: str = ""
+    section: str = ""
+    section_name: str = ""
+    clause: str = ""
+    why: str = ""
+    old: bool = False                                # строка со знаками старого синтаксиса — не разбиралась
+    notes: list = field(default_factory=list)
+
+    @property
+    def required(self) -> str:
+        """Предмет без слабых слов и связок рядом с ними — то, что обязательно; только слабые — весь предмет."""
+        weak = {w.lower() for w in self.weak}
+        runs, cur = [], []
+        for w in self.subject.split():
+            if w.lower() in weak:
+                runs.append(cur)
+                cur = []
+            else:
+                cur.append(w)
+        words = [w for run in runs + [cur] for w in _strip_frame(run)]
+        return " ".join(words) if words else self.subject
+
+    def to_dict(self) -> dict:
+        return {"parsed": self.parsed, "subject": self.subject, "required": self.required, "weak": list(self.weak),
+                "removed": [{"word": w, "kind": k} for w, k in self.removed], "answer": self.answer,
+                "doc": self.doc, "section": self.section, "section_name": self.section_name,
+                "clause": self.clause, "why": self.why, "old": self.old, "notes": list(self.notes)}
+
+
+def _core(tok: str) -> str:
+    return tok.strip(_PUNCT)
+
+
+def _strip_frame(words: list) -> list:
+    """Без связок («и», «на», «в этих») в начале и в конце куска фразы."""
+    a, b = 0, len(words)
+    while a < b and words[a].lower() in FRAME_WORDS:
+        a += 1
+    while b > a and words[b - 1].lower() in FRAME_WORDS:
+        b -= 1
+    return words[a:b]
+
+
+def _service_keys(service: dict) -> list:
+    """[(основы слов, слово словаря, вид)] — длинные сначала: «где упоминается» раньше «где»."""
+    out = []
+    for word, kind in service.items():
+        key = tuple(norm_token(w) for w in WORD_RE.findall(word))
+        if key:
+            out.append((key, word, kind))
+    return sorted(out, key=lambda x: -len(x[0]))
+
+
+def _blank(text: str, a: int, b: int) -> str:
+    return text[:a] + " | " + text[b:]
+
+
+def parse_phrase(text: str, service: dict, docs=None, sections=(), keep=()) -> Phrase:
+    """
+    Фраза → Phrase (правила и словарь, без моделей: одна фраза всегда разбирается одинаково, ADR 0014).
+    service — служебные слова словаря {слово: вид}; docs(строка) → сколько документов библиотеки подходит
+    (для «в СН РК 2.02-03-2023», «в ПУЭ»); sections — [(ключ, название)] разделов библиотеки; keep — слова,
+    которые человек вернул («вернуть»): они не убираются.
+    Команды и указатели убираются, только если фраза — просьба: в ней есть команда («найди») или указатель из
+    нескольких слов («где упоминается», «точные ссылки»), или она начинается с «все», «перечень», «список» или
+    с двух служебных слов подряд («нормы и требования …»). Иначе это обычный запрос из слов, и «нормы», «ссылки»
+    в нём — предмет («ссылки на отмененные нормативы»).
+    """
+    ph = Phrase(text=text)
+    flat = " ".join((text or "").split())
+    if not flat:
+        ph.why = "пустая фраза"
+        return ph
+    if OLD_SYNTAX_RE.search(flat):
+        ph.why = "в строке есть знаки запроса для опытных (кавычки, ИЛИ, -слово, слово*, п:, док:, re:)"
+        ph.old = True
+        return ph
+    docs = docs or (lambda _s: 0)
+    keep = {k.lower() for k in keep}
+    # уточнения → фильтры
+    m = CLAUSE_RE.search(flat)
+    if m:
+        ph.clause = m.group(1)
+        flat = _blank(flat, m.start(), m.end())
+    for m in SECTION_RE.finditer(flat):
+        name = m.group(1).casefold()
+        hit = [(k, n) for k, n in sections if str(n).casefold() == name or str(k).casefold() == name]
+        if hit:
+            ph.section, ph.section_name = hit[0]
+            flat = _blank(flat, m.start(), m.end())
+            break
+    for desig, _kind, _flag, a, b in reversed(find_designations(flat)):
+        before = flat[:a].split()
+        prep = before[-1].lower() if before else ""
+        if prep in ("на", "о", "об", "про") or ph.doc:
+            continue
+        if docs(desig):
+            ph.doc = desig
+            flat = _blank(flat, a - len(prep) - 1 if prep in DOC_PREP else a, b)
+        else:
+            ph.notes.append(f"документа «{desig}» нет в библиотеке — искал его как слова")
+    if not ph.doc:
+        for m in DOC_ABBR_RE.finditer(flat):
+            n = docs(m.group(2))
+            if 1 <= n <= MAX_DOCS_FOR_ABBR:
+                ph.doc = " ".join(m.group(2).split())
+                flat = _blank(flat, m.start(), m.end())
+                break
+    # служебные слова
+    toks = flat.split()
+    cores = [_core(t) for t in toks]
+    stems = [tuple(norm_token(w) for w in WORD_RE.findall(c)) for c in cores]
+    kind = [None] * len(toks)
+    span_word = [""] * len(toks)
+    keys = _service_keys(service or {})
+    i = 0
+    while i < len(toks):
+        for key, word, k in keys:
+            j = i + len(key)
+            if j <= len(toks) and all(len(stems[x]) == 1 and stems[x][0] == key[x - i] for x in range(i, j)):
+                for x in range(i, j):
+                    kind[x], span_word[x] = k, word
+                i = j
+                break
+        else:
+            i += 1
+    meaning = [x for x in range(len(toks)) if toks[x] != "|" and cores[x].lower() not in FRAME_WORDS]
+    first = meaning[0] if meaning else None
+    second = next((x for x in meaning if x > first and span_word[x] != span_word[first]), None) if meaning else None
+    strong = any(kind[x] == POINTER and len(span_word[x].split()) > 1 for x in range(len(toks)))  # «где упоминается»
+    request = CMD in kind or strong or (first is not None and kind[first] == POINTER and (
+        stems[first] and stems[first][0] in ENUM_POINTERS or second is not None and kind[second] in (POINTER, WEAK)))
+    drop = [False] * len(toks)
+    for x in range(len(toks)):
+        phrase_text = " ".join(cores[y] for y in range(len(toks)) if span_word[y] == span_word[x] and kind[y]) \
+            if kind[x] else ""
+        if request and kind[x] in (CMD, POINTER) and span_word[x] not in keep and cores[x].lower() not in keep \
+                and phrase_text.lower() not in keep:
+            drop[x] = True
+    for x in range(len(toks)):
+        if drop[x] and (x == 0 or not drop[x - 1] or span_word[x - 1] != span_word[x]):
+            j = x
+            while j + 1 < len(toks) and drop[j + 1] and span_word[j + 1] == span_word[x] and kind[j + 1] == kind[x]:
+                j += 1
+            ph.removed.append((" ".join(cores[x:j + 1]), kind[x]))
+            if kind[x] == POINTER:
+                ph.answer = LIST
+    # предмет: оставшиеся слова кусками между убранными, без связок по краям кусков
+    runs, cur = [], []
+    for x, t in enumerate(toks):
+        if drop[x] or t == "|":
+            runs.append(cur)
+            cur = []
+        elif cores[x]:
+            cur.append(x)
+    runs.append(cur)
+    subject = []
+    for run in runs:
+        while run and cores[run[0]].lower() in FRAME_WORDS:
+            run = run[1:]
+        while run and cores[run[-1]].lower() in FRAME_WORDS:
+            run = run[:-1]
+        subject += run
+    ph.subject = " ".join(cores[x] for x in subject)
+    ph.weak = list(dict.fromkeys(cores[x] for x in subject if kind[x] == WEAK))
+    if not ph.subject and not ph.clause:            # «п. 7.4 в ПУЭ» — пункт; «найди нормы», «СН РК …» — как написано
+        ph.why = "кроме служебных слов и уточнений искать нечего — искал фразу как написано"
+        ph.removed, ph.answer, ph.weak, ph.doc, ph.section, ph.section_name = [], "", [], "", "", ""
+        return ph
+    ph.parsed = True
+    return ph
+
+
+def understood_text(ph: dict | None) -> str:
+    """
+    Строка «Понял так: …» — одна для терминала и HTML-отчёта (окно пишет её так же, results.js). Пусто, если разбор
+    ничего не поменял (обычный запрос из слов) или строка со знаками для опытных: она ищется как раньше.
+    """
+    if not ph or ph.get("old"):
+        return ""
+    if not ph.get("parsed"):
+        return f"Фразу не разбирал: {ph['why']}." if ph.get("why") else ""
+    if not (ph.get("removed") or ph.get("doc") or ph.get("section") or ph.get("clause") or ph.get("notes")
+            or ph["required"] != ph["subject"]):
+        return ""
+    parts = [f"ищу «{ph['required']}»"] if ph.get("required") else []
+    if ph.get("weak") and ph["required"] != ph["subject"]:
+        parts.append("желательно: " + ", ".join(ph["weak"]))
+    if ph.get("doc"):
+        parts.append(f"только в документе «{ph['doc']}»")
+    if ph.get("section_name"):
+        parts.append(f"в разделе «{ph['section_name']}»")
+    if ph.get("clause"):
+        parts.append(f"пункт {ph['clause']}")
+    out = "Понял так: " + "; ".join(parts) + "." if parts else "Понял так."
+    if ph.get("removed"):
+        out += " Не искал служебные слова: " + ", ".join(x["word"] for x in ph["removed"]) + "."
+    if ph.get("notes"):
+        out += " " + "; ".join(ph["notes"]).capitalize() + "."
     return out
 
 

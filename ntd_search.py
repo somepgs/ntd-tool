@@ -39,7 +39,8 @@ from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI
                         match_sections, norm_token, now_human, now_stamp, open_file, parse_query, path_key, pdf_link,
                         read_registry, safe_filename, section_doc_ids, section_label, section_names, setup_console,
                         spans_list, status_info, stem_text, token_matcher)
-from ntd_query import HEAD, REL, SAME, TEXT, key_fts, load_dictionary, match, plan_query
+from ntd_query import (HEAD, REL, SAME, TEXT, key_fts, load_dictionary, match, parse_phrase, plan_query,
+                       understood_text)
 
 try:
     import pymupdf
@@ -51,6 +52,9 @@ HELP_TEXT = """
   склад резервуар            сначала пункты со всеми словами, ниже — где есть не все слова;
                              окончания не важны (склада, складов…); --all-words — только все слова;
                              сокращения и связанные слова — из словаря поиска (--no-synonyms — без них)
+  найди нормы, где упоминается склад ГСМ в ПУЭ
+                             фраза: служебные слова («найди», «нормы») не ищутся, «в ПУЭ», «п. 7.4»,
+                             «в разделе …» — фильтры, «требования» — желательно (--no-smart — как написано)
   "категория помещения"      точная фраза подряд
   склад ИЛИ хранилище        любое из слов
   молниезащита -здание       исключить пункты со словом «здание»
@@ -328,6 +332,8 @@ class SearchRequest:
     limit: int = 50
     all_words: bool = False             # «Все слова обязательно»: без яруса «не все слова» (спецификация 11, 11.4)
     synonyms: bool = True               # словарь поиска (спецификация 11, 11.3); False — «Без синонимов»
+    smart: bool = True                  # «Понимать фразу» (спецификация 11, 11.1); False — искать как написано
+    keep: list = field(default_factory=list)   # служебные слова, которые человек вернул («вернуть»)
 
 
 @dataclass
@@ -343,6 +349,7 @@ class SearchResult:
     спецификация 11); missing — каких слов запроса нет ни в пункте, ни в заголовке; in_head — слова, которые
     есть только в заголовке: [{word, head}]; related — чем нашлись слова яруса 3: [{word, text, kind, of, basis}].
     expansions — что добавил словарь поиска (для строки «Также искал»): [{word, text, kind, of, basis}].
+    phrase — как понята фраза («Понимать фразу», 11.1): предмет, слабые и убранные слова, уточнения.
     """
     query: Query | None = None
     hits: list = field(default_factory=list)
@@ -354,6 +361,7 @@ class SearchResult:
     soft: bool = False                          # были ярусы: запрос из простых слов без «Все слова обязательно»
     absent: list = field(default_factory=list)  # слова запроса, которых нет ни в одном документе
     expansions: list = field(default_factory=list)  # добавлено словарём поиска (спецификация 11, 11.3)
+    phrase: dict | None = None                  # разбор фразы для «Понял так» (11.1; Phrase.to_dict)
 
     @property
     def docs(self) -> int:
@@ -391,6 +399,15 @@ def _variant_dict(word: str, v) -> dict:
     return {"word": word, "text": v.text, "kind": v.kind, "of": v.of, "basis": v.basis}
 
 
+def _use_plan(q, d):
+    """План запроса со словарём d (None — без словаря); ярус 1 — слова запроса или их «то же» (11.3)."""
+    plan = plan_query(q.terms, d)
+    if not plan.empty:
+        q.fts = plan.fts()
+        q.stems |= plan.stems((SAME,))
+    return plan
+
+
 def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> SearchResult:
     """
     Поиск целиком: разбор запроса, разделы → документы (отсутствующие разделы — по одним правилам),
@@ -398,16 +415,27 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
     reg — статусы из реестра (None — прочитать); indexing — идёт обновление индекса (меняет только текст
     пояснения про разделы).
     """
-    q = parse_query(req.text or "", regex=req.regex or None, doc=req.doc or None, clause=req.clause or None)
-    res = SearchResult(query=q)
+    text, doc, clause, wanted = req.text or "", req.doc or None, req.clause or None, list(req.sections)
+    sections = list_sections(con, st.library)
+    phrase = None
+    if req.smart and not req.regex and text.strip():   # «Понимать фразу» (спецификация 11, 11.1)
+        phrase = parse_phrase(text, load_dictionary(st).service, docs=lambda s: len(doc_ids_for(con, s) or []),
+                              sections=[(x["key"], x["name"]) for x in sections], keep=req.keep)
+        if phrase.parsed:
+            text = phrase.required
+            doc, clause = doc or phrase.doc or None, clause or phrase.clause or None
+            wanted = wanted or ([phrase.section] if phrase.section else [])
+    q = parse_query(text, regex=req.regex or None, doc=doc, clause=clause)
+    res = SearchResult(query=q, phrase=phrase.to_dict() if phrase else None)
+    if res.phrase is not None:          # для кнопки «Изменить» окна: документ из фразы → поле «Документ»
+        res.phrase["doc_ids"] = (doc_ids_for(con, phrase.doc) or []) if phrase.parsed and phrase.doc else []
     if q.errors:
         res.errors = list(q.errors)
         return res
     if q.is_empty():
         res.empty = True
         return res
-    sections = list_sections(con, st.library)
-    sec_ids, unknown = section_doc_ids(con, req.sections, sections)
+    sec_ids, unknown = section_doc_ids(con, wanted, sections)
     res.missing = list(dict.fromkeys(section_label(x) for x in unknown))
     if sec_ids is not None and not sec_ids:
         res.errors = [missing_sections_text(res.missing, indexing, searched=False)]
@@ -417,18 +445,26 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
     ids = req.doc_ids
     if sec_ids is not None:
         ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
-    plan = None
+    plan, wq = None, None
     if q.plain and q.terms and q.regex is None:
         d = load_dictionary(st) if req.synonyms else None
-        plan = plan_query(q.terms, d)
+        plan = _use_plan(q, d)
         if d is not None and d.errors:
             res.note = " ".join(x for x in [res.note, "; ".join(d.errors) + "."] if x)
-        if not plan.empty:              # ярус 1 — слова запроса или их «то же» из словаря (спецификация 11, 11.3)
-            q.fts = plan.fts()
-            q.stems |= plan.stems((SAME,))
-            res.expansions = [_variant_dict(w, v) for w, v in plan.variants()]
+        res.expansions = [_variant_dict(w, v) for w, v in plan.variants()]
+        if phrase is not None and phrase.parsed and phrase.required != phrase.subject:
+            # слабые слова («требования») — ищутся, но не обязательны: сначала пункты и с ними
+            wq = parse_query(phrase.subject, doc=doc, clause=clause)
+            wplan = _use_plan(wq, d)
+            q.stems |= wq.stems
+            seen = {(x["word"], x["text"], x["kind"]) for x in res.expansions}
+            res.expansions += [x for x in (_variant_dict(w, v) for w, v in wplan.variants())
+                               if (x["word"], x["text"], x["kind"]) not in seen]
     try:
-        rows = run_search(con, q, req.limit, req.kind, ids=ids)
+        rows = run_search(con, wq, req.limit, req.kind, ids=ids) if wq is not None else []
+        got = {h["id"] for h in rows}
+        rows += [h for h in run_search(con, q, req.limit, req.kind, ids=ids) if h["id"] not in got][
+            :max(0, req.limit - len(rows))]
         for h in rows:
             h.update(tier=1, missing=[], head_words=[], rel=[])
         # Ярусы (спецификация 11): ярус 1 — ровно то, что дал строгий поиск по тексту пункта (со словарём —
@@ -692,6 +728,8 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     else:
         parts.append("<div class='box'>Ничего не найдено. Попробуйте меньше слов, другое слово или "
                      "окончание со звёздочкой (молниезащит*).</div>")
+    if understood_text(res.phrase):
+        parts.append(f"<div class='box'>{html.escape(understood_text(res.phrase))}</div>")
     if res.absent:
         parts.append(f"<div class='box'>{html.escape(absent_text(res.absent))}</div>")
     if res.expansions:
@@ -837,7 +875,10 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
     res = search(con, st, SearchRequest(text=text, regex=args.regex, doc=args.doc, clause=args.clause,
                                         sections=list(sections or []), kind=args.kind, limit=limit,
                                         all_words=bool(getattr(args, "all_words", False)),
-                                        synonyms=not getattr(args, "no_synonyms", False)), reg=reg)
+                                        synonyms=not getattr(args, "no_synonyms", False),
+                                        smart=not getattr(args, "no_smart", False)), reg=reg)
+    if understood_text(res.phrase):
+        print(understood_text(res.phrase))
     for e in res.errors:
         print("! " + e)
     if res.errors:
@@ -884,6 +925,8 @@ def cli_args(argv=None):
                     help="только пункты, где есть все слова запроса (без пунктов с частью слов)")
     ap.add_argument("--no-synonyms", action="store_true",
                     help="без словаря поиска: не искать сокращения, равнозначные и связанные слова")
+    ap.add_argument("--no-smart", action="store_true",
+                    help="не разбирать фразу: искать все слова как написано (без «Понимать фразу»)")
     ap.add_argument("--list", action="store_true", help="список документов в индексе")
     ap.add_argument("--report", metavar="ДОКУМЕНТ", help="HTML-отчёт по документу")
     ap.add_argument("--no-html", action="store_true", help="не создавать HTML-отчёт")
