@@ -7,6 +7,7 @@ from pathlib import Path
 
 import ntd_eval
 from ntd_common import TOOL_DIR, NtdError
+from ntd_registry import backup_dir
 
 from .library import add_library_folder, remove_library_folder, save_library
 from .windows import make_shortcuts, open_with_system, pick_path
@@ -38,6 +39,10 @@ def api_open(req, b):
         if not st.registry.exists():
             raise NtdError("Реестра ещё нет — он появится после первой индексации.")
         open_with_system(st.registry)
+    elif what == "backups":                   # копии реестра (спецификация 07)
+        if not backup_dir(st).is_dir():
+            raise NtdError("Копий реестра ещё нет — первая появится, когда программа в следующий раз изменит реестр.")
+        open_with_system(backup_dir(st))
     elif what == "tables":
         st.tables_dir.mkdir(parents=True, exist_ok=True)
         open_with_system(st.tables_dir)

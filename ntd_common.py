@@ -73,6 +73,7 @@ class Settings:
     web_app_window: bool = True
     library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
     etalon: Path = TOOL_DIR / "эталон_поиска.xlsx"      # эталонный набор вопросов (спецификация 00)
+    registry_backups: int = 20                          # сколько копий реестра хранить (спецификация 07)
 
 
 def resolve_path(p: str) -> Path:
@@ -153,6 +154,7 @@ def load_settings(config_path=None) -> Settings:
         web_app_window=gb("web", "app_window", True),
         library_raw=library_raw,
         etalon=resolve_path(g("eval", "etalon", "эталон_поиска.xlsx") or "эталон_поиска.xlsx"),
+        registry_backups=max(1, gi("registry", "backups", 20)),
     )
 
 

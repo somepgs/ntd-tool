@@ -25,6 +25,7 @@ import pytest
 from conftest import write_config
 
 import ntd_index
+import ntd_registry
 from ntd_common import connect_db, load_settings
 
 FOLDERS = ["norm", "norm/oil", "norm/oil/rus", "norm/general", "arch", "arch/oil"]
@@ -151,19 +152,13 @@ def expected_place(base, library):
 
 @contextlib.contextmanager
 def registry_locked(path):
-    """Реестр открыт в Excel: прочитать можно, сохранить нельзя."""
-    from openpyxl.workbook.workbook import Workbook
-    real = Workbook.save
-
-    def save(self, filename):
-        if Path(filename) == Path(path):
-            raise PermissionError(13, "Permission denied", str(filename))
-        return real(self, filename)
-    Workbook.save = save
+    """Реестр открыт в Excel: прочитать можно, открыть на запись (и сохранить) нельзя."""
+    real = ntd_registry._locked
+    ntd_registry._locked = lambda p: Path(p) == Path(path) or real(p)
     try:
         yield
     finally:
-        Workbook.save = real
+        ntd_registry._locked = real
 
 
 @pytest.mark.parametrize("seed", range(CASES))
