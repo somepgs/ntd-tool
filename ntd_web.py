@@ -98,8 +98,11 @@ class App:
         self.last_ping, self.bye_at = time.time(), None
 
     def registry(self) -> dict:
+        """Статусы документов по реестру. Перечитываются, когда изменился реестр или индекс (строка документа
+        находится по отпечатку файла из индекса)."""
         try:
-            m = self.st.registry.stat().st_mtime
+            m = (self.st.registry.stat().st_mtime,) + tuple(
+                f.stat().st_mtime for f in (self.st.index_db, Path(str(self.st.index_db) + "-wal")) if f.exists())
         except OSError:
             return {}
         if self._reg[0] != m:

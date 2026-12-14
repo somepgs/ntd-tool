@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"   # 2 — таблица fingerprints (отпечатки файлов, спецификация 07)
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +273,8 @@ CREATE TABLE IF NOT EXISTS images(
 CREATE INDEX IF NOT EXISTS ix_images_doc ON images(doc_id);
 CREATE TABLE IF NOT EXISTS failed(
     path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, error TEXT, at TEXT);
+CREATE TABLE IF NOT EXISTS fingerprints(
+    path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, sha256 TEXT);
 """
 FTS_SQL = ("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
            "stems, tokenize = 'unicode61 remove_diacritics 0')")
@@ -303,7 +305,7 @@ def connect_db(st: Settings, create: bool = False, rebuild: bool = False) -> sql
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     if rebuild:
-        for t in ("chunks_fts", "chunks", "pages", "images", "docs", "failed", "meta"):
+        for t in ("chunks_fts", "chunks", "pages", "images", "docs", "failed", "fingerprints", "meta"):
             con.execute(f"DROP TABLE IF EXISTS {t}")
         con.commit()
     if create:
@@ -697,8 +699,7 @@ def norm_name_for_match(s: str) -> str:
 # Реестр статусов документов — в ntd_registry.py; здесь — подписи для показа
 # ---------------------------------------------------------------------------
 # Прежние имена остаются доступными из ntd_common.
-from ntd_registry import (REG_HEADERS, REG_STATUSES, read_registry, rename_registry_rows,  # noqa: E402,F401
-                          update_registry)
+from ntd_registry import REG_HEADERS, REG_STATUSES, path_key, read_registry, update_registry  # noqa: E402,F401
 
 
 def doc_labels(name: str, title: str, entry):
@@ -726,6 +727,8 @@ def status_info(entry):
     label = entry["status"] + (f" ({extra})" if extra else "")
     if any(w in s for w in ("отмен", "утрат", "не действ", "заменён", "заменен")):
         return "bad", label
+    if str(entry.get("presence") or "").startswith("файл изменился"):   # статус вписан для прежней редакции
+        return "warn", label + " — файл изменился, проверьте статус"
     if s.startswith("действ"):
         return "ok", label
     if "не провер" in s:

@@ -39,7 +39,7 @@ from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, now_human,
                         ocr_plan, safe_filename, setup_console, stem_text)
-from ntd_registry import move_documents, path_key, previous_docs, update_registry
+from ntd_registry import path_key, update_fingerprints, update_registry
 
 try:
     import pymupdf
@@ -739,28 +739,12 @@ def main(argv=None) -> int:
     # --force без --only пересоздаёт индекс целиком; с --only — переиндексирует только выбранные файлы
     rebuild = args.force and not args.only
     files = collect_files(st, args.only)
-    # Документ, у которого изменилась папка библиотеки (а с ней — путь в библиотеке и раздел), переносится
-    # вместе со своей строкой реестра Excel: статус, вписанный человеком, привязан к этому пути.
-    stay_old, wait, move_note = {}, set(), ""
-    if rebuild:
-        # Перед пересозданием: старый индекс ещё есть — переносим строки реестра заранее. Что перенести нельзя,
-        # пишется под прежней папкой библиотеки (путь в библиотеке не меняется) — перенесём в следующий раз.
-        prev = previous_docs(st)
-        moving, fresh = {}, {}
-        for root, p in files:
-            key, rel = path_key(p), str(p.relative_to(root))
-            old = prev.get(key)
-            if old is None:
-                fresh[key] = rel
-            elif old[1].lower() != rel.lower():
-                moving[key] = (old[0], old[1], rel)
-        plan = move_documents(st, moving, fresh)
-        wait, move_note = plan.wait, plan.note
-        stay_old = {key: (Path(moving[key][0]), moving[key][1]) for key in plan.stay}
     con = connect_db(st, create=True, rebuild=rebuild)
+    # Отпечатки файлов (SHA-256) — ключ строки реестра (ADR 0011): только у новых и изменённых файлов
+    fp_done, fp_errors = update_fingerprints(con, files, prune=not args.only)
     known = {path_key(r["path"]): r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
     failed = {path_key(r["path"]): r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
-    todo, skipped_failed, moving, fresh = [], [], {}, {}
+    todo, skipped_failed, moved = [], [], 0
     for root, p in files:
         try:
             s = p.stat()
@@ -769,39 +753,17 @@ def main(argv=None) -> int:
         key = path_key(p)
         k, f = known.get(key), failed.get(key)
         rel = str(p.relative_to(root))
-        if key in wait:
-            continue                                        # новый документ подождёт (см. ntd_registry.hold_back)
         if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (args.force or args.only):
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
         elif (args.force or args.ocr_all or k is None or k["size"] != s.st_size
               or k["mtime"] != int(s.st_mtime)):
-            todo.append((stay_old[key][0] if key in stay_old else root, p, s.st_size, int(s.st_mtime)))
-        if k is None:
-            fresh[key] = rel
-        elif (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
+            todo.append((root, p, s.st_size, int(s.st_mtime)))
+        if k is not None and (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
+            moved += (path_key(k["root"]), k["relpath"].lower()) != (path_key(root), rel.lower())
             # Список папок библиотеки изменился (или путь записан в другом регистре): документ теперь в другой
-            # папке и, возможно, в другом разделе. Неизменённый файл не перечитываем — только запоминаем это.
-            moving[key] = (k["root"], k["relpath"], rel, k["id"], str(p), str(root))
-    if moving:
-        plan = move_documents(st, {key: m[:3] for key, m in moving.items()}, fresh)
-        stay, wait, move_note = plan.stay, plan.wait, plan.note
-        for key, (old_root, _old_rel, rel, doc_id, path_s, root_s) in moving.items():
-            if key in stay:      # остаётся в прежней папке библиотеки; обновляется только написание пути
-                con.execute("UPDATE docs SET path=? WHERE id=?", (path_s, doc_id))
-            else:                # переносим сразу, до перечитывания: сбой при чтении не разлучит его с реестром
-                con.execute("UPDATE docs SET path=?, root=?, relpath=? WHERE id=?", (path_s, root_s, rel, doc_id))
-        todo = [(Path(moving[path_key(p)][0]) if path_key(p) in stay else root, p, size, mtime)
-                for root, p, size, mtime in todo if path_key(p) not in wait]
-    file_of = {path_key(p): p for _r, p in files} if stay_old else {}
-    for key, (old_root, old_rel) in stay_old.items():
-        # Пересоздание: документ, оставленный в прежнем разделе, сразу записывается в индекс под прежним путём
-        # (пока без текста). Если пересоздание прервут или файл не прочитается, в следующий раз программа
-        # увидит прежний путь и перенесёт документ вместе с его строкой реестра.
-        p = file_of[key]
-        con.execute("INSERT INTO docs(path, root, relpath, name, title, ext, size, mtime, pages, chunks, tables, "
-                    "ocr_pages, images_no_text, indexed_at, warnings) VALUES(?,?,?,?,?,?,-1,-1,0,0,0,0,0,?,?)",
-                    (str(p), str(old_root), old_rel, p.name, "", p.suffix.lower(), now_human(),
-                     "Документ ещё не прочитан — обновите индекс (если не поможет, см. журнал индексации)."))
+            # папке и, возможно, в другом разделе. Неизменённый файл не перечитываем — только обновляем путь.
+            # Строку реестра переносить не нужно: она находится по отпечатку файла.
+            con.execute("UPDATE docs SET path=?, root=?, relpath=? WHERE id=?", (str(p), str(root), rel, k["id"]))
     con.commit()
     removed = []
     if not args.only:
@@ -813,15 +775,19 @@ def main(argv=None) -> int:
 
     print(f"Библиотека: {'; '.join(str(p) for p in st.library)}")
     print(f"Файлов: {len(files)} | к индексации: {len(todo)} | удалено из индекса: {len(removed)}")
-    if move_note:
-        print(move_note)
+    if moved:
+        print(f"Папки библиотеки изменились — документы перенесены в новые разделы: {moved}")
+    if fp_done:
+        print(f"Отпечатки файлов посчитаны: {fp_done} (новые и изменённые файлы)")
+    for e in fp_errors:
+        print(f"  ! отпечаток не посчитан (строка реестра найдётся по пути): {e}")
     if skipped_failed:
         print(f"Пропущено файлов, которые не открылись в прошлый раз и с тех пор не менялись: "
               f"{len(skipped_failed)} (список — в index_log.txt; повторить: ключ --force)")
     print(ocr_note)
     print("Таблицы: " + ("ищутся" if opts.tables else "не ищутся"))
     log = [f"Индексация {now_human()}", ocr_note, ""]
-    t_all, errors, done = time.time(), [], 0
+    t_all, errors, done, stopped = time.time(), [], 0, False
 
     for i, (root, path, size, mtime) in enumerate(todo, 1):
         t0 = time.time()
@@ -866,6 +832,7 @@ def main(argv=None) -> int:
             con.rollback()
             print("\nОстановлено. Уже обработанные документы сохранены — при следующем запуске "
                   "индексация продолжится с места остановки.")
+            stopped = True
             break
         except Exception as e:
             con.rollback()
@@ -882,10 +849,13 @@ def main(argv=None) -> int:
     if done:
         con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
         con.commit()
-    docs = [dict(r) for r in con.execute("SELECT relpath, title FROM docs ORDER BY relpath")]
+    docs = [dict(r) for r in con.execute("SELECT d.path, d.relpath, d.title, IFNULL(f.sha256, '') AS sha256 "
+                                         "FROM docs d LEFT JOIN fingerprints f ON f.path = d.path")]
     total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
     con.close()
-    reg_msg = update_registry(st, docs)
+    # Индекс неполный (остановили) — реестр не трогаем, иначе непрочитанные документы стали бы «файл не найден»
+    reg_msg = ("реестр не обновлён: индексация остановлена — он обновится при следующем запуске" if stopped
+               else update_registry(st, docs))
 
     print()
     print(f"Готово за {time.time() - t_all:.0f} с. Обработано: {done}, ошибок: {len(errors)}.")

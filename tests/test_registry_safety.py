@@ -227,25 +227,3 @@ def test_read_only_registry_is_not_touched(tmp_path, clock):
     assert msg.startswith("реестр НЕ обновлён") and "только для чтения" in msg
     assert st.registry.read_bytes() == before
     assert not backup_dir(st).exists()
-
-
-def test_moving_rows_is_also_saved_safely(tmp_path, clock, capsys):
-    st = settings(tmp_path)
-    update_registry(st, docs("a.pdf"))
-    set_status(st, "a.pdf", "действует")
-    before = st.registry.read_bytes()
-    res = ntd_registry.rename_registry_rows(st, {"a.pdf": "x/a.pdf"})
-    assert res["moved"] == 1 and not res["error"]
-    assert rows(st.registry)[0] == ("x/a.pdf", None, "действует")
-    (copy,) = backup_dir(st).iterdir()
-    assert copy.read_bytes() == before
-    assert "Реестр: копия сохранена" in capsys.readouterr().out
-
-
-def test_moving_rows_in_registry_with_chart_is_refused(tmp_path, clock):
-    st = settings(tmp_path)
-    make_registry_with_chart(st)
-    before = st.registry.read_bytes()
-    res = ntd_registry.rename_registry_rows(st, {"a.pdf": "x/a.pdf"})
-    assert res["moved"] == 0 and "фигуры или рисунки" in res["error"]
-    assert st.registry.read_bytes() == before

@@ -33,7 +33,7 @@ from pathlib import Path
 
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, NtdError,
                         connect_db, doc_labels, highlight_ranges, list_sections, load_settings, make_snippet,
-                        match_sections, now_human, now_stamp, open_file, parse_query, pdf_link, read_registry,
+                        match_sections, now_human, now_stamp, open_file, parse_query, path_key, pdf_link, read_registry,
                         safe_filename, section_names, setup_console, spans_list, status_info, token_matcher)
 
 try:
@@ -159,7 +159,7 @@ def print_hits(hits, q, reg, show: int = 10) -> None:
         rng = highlight_ranges(text, q)
         a, b = make_snippet(text, rng, 360)
         snip = ("…" if a > 0 else "") + colorize(text, rng, a, b) + ("…" if b < len(text) else "")
-        entry = reg.get(h["relpath"].lower())
+        entry = reg.get(path_key(h["path"]))
         lvl, label = status_info(entry)
         main_label, sub = doc_labels(h["name"], h["title"], entry)
         col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(lvl, ANSI_DIM)
@@ -302,7 +302,7 @@ def build_html(hits, q, query_text: str, reg, st, with_images: bool = True) -> P
         a, b = make_snippet(text, rng, 700)
         snip = ("…" if a else "") + esc_hl(text[a:b], [(x - a, y - a) for x, y in rng if x >= a and y <= b]) + \
                ("…" if b < len(text) else "")
-        entry = reg.get(h["relpath"].lower())
+        entry = reg.get(path_key(h["path"]))
         lvl, label = status_info(entry)
         title, sub = doc_labels(h["name"], h["title"], entry)
         link = pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
@@ -351,7 +351,7 @@ def list_docs(con, reg, ids=None, st=None) -> None:
           f"{'OCR':>4} {'Карт':>4}  Статус")
     for i, r in enumerate(rows, 1):
         name = r["relpath"][-44:]
-        entry = reg.get(r["relpath"].lower())
+        entry = reg.get(path_key(r["path"]))
         lvl, label = status_info(entry)
         col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(lvl, ANSI_DIM)
         desig = (entry or {}).get("designation", "")
@@ -374,10 +374,10 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
     cache, parts = {}, []
     for doc_id in ids[:5]:
         d = con.execute("SELECT * FROM docs WHERE id=?", (doc_id,)).fetchone()
-        lvl, label = status_info(reg.get(d["relpath"].lower()))
+        lvl, label = status_info(reg.get(path_key(d["path"])))
         ocr = [r["page"] for r in con.execute("SELECT page FROM pages WHERE doc_id=? AND ocr<>'' ORDER BY page",
                                               (doc_id,))]
-        main_label, sub = doc_labels(d["name"], d["title"], reg.get(d["relpath"].lower()))
+        main_label, sub = doc_labels(d["name"], d["title"], reg.get(path_key(d["path"])))
         parts.append(f"<div class='box'><h2 style='margin:4px 0'>{html.escape(main_label)}</h2>"
                      f"<a href='{html.escape(link(d['path'], None))}'>{html.escape(d['relpath'])}</a> "
                      f"<span class='badge st-{lvl}'>{html.escape(label)}</span><br>"
