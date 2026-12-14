@@ -36,6 +36,7 @@ POST_ROUTES = {
     "/api/refs": api_tools.api_refs,
     "/api/diff": api_tools.api_diff,
     "/api/check": api_tools.api_check,
+    "/api/eval": api_tools.api_eval,
     "/api/settings": api_settings.api_settings,
     "/api/pick": api_settings.api_pick,
     "/api/open": api_settings.api_open,

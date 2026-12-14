@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import openpyxl
-from conftest import FAILED, INDEXED, MAIN_PDF, run_tool
+from conftest import EMPTY_PDF, FAILED, INDEXED, MAIN_PDF, run_tool
 
 
 def chunks(db, relpath, kind=None):
@@ -104,7 +104,7 @@ def test_long_document(db):
 
 
 def test_blank_pdf_is_indexed_without_fragments(db):
-    assert doc(db, "Ошибки/ТЕСТ пустой.pdf")["chunks"] == 0
+    assert doc(db, EMPTY_PDF)["chunks"] == 0
 
 
 def test_registry_is_prefilled_for_checking(ws):

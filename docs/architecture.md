@@ -30,6 +30,7 @@ flowchart LR
 | `ntd_search.py` | поиск (`run_search`), картинки участков страниц, HTML-отчёты, поиск в терминале |
 | `ntd_refs.py` | перечень ссылок на другие документы → Excel |
 | `ntd_diff.py` | сравнение двух редакций по пунктам → HTML |
+| `ntd_eval.py` | проверка качества поиска по эталону: шаблон `эталон_поиска.xlsx`, recall@10 и MRR@10 всего и по разделам, сравнение с прошлым прогоном, отчёт Excel и история CSV ([спецификация 00](specs/00-etalon-i-metriki.md)); ищет через `parse_query` и `run_search`, как окно |
 | `ntd_check.py` | проверка установки |
 | `ntd_web.py` | окно программы: HTTP-сервер, API, фоновая индексация, ярлыки и диалоги Windows |
 | `web/` | интерфейс без сборки и внешних библиотек: `index.html`, `app.css`, `app.js` |
@@ -37,7 +38,7 @@ flowchart LR
 
 ## 3. Данные
 
-**Настройки** — `config.ini` (секции `[paths]`, `[ocr]`, `[index]`, `[search]`, `[web]`). В репозитории
+**Настройки** — `config.ini` (секции `[paths]`, `[ocr]`, `[index]`, `[search]`, `[web]`, `[eval]`). В репозитории
 лежит только шаблон `config.example.ini`; `config.ini` создаётся из него при первом запуске.
 
 **Индекс** — `ntd_index.sqlite` (версия схемы `SCHEMA_VERSION` в `ntd_common.py`):

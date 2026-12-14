@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+import ntd_eval
 from ntd_common import TOOL_DIR, NtdError
 
 from .library import add_library_folder, remove_library_folder, save_library
@@ -42,6 +43,9 @@ def api_open(req, b):
         open_with_system(st.tables_dir)
     elif what == "folder":
         open_with_system(TOOL_DIR)
+    elif what == "etalon":                    # нет эталона — создаётся шаблон
+        ntd_eval.create_template(st.etalon)
+        open_with_system(st.etalon)
     elif what == "result":
         name = Path(str(b.get("name") or "")).name
         open_with_system(st.results_dir / name)

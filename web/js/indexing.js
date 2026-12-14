@@ -1,6 +1,6 @@
 /* Поиск по НТД — окно программы.
-   Вкладка «Индекс»: обновление индекса и его журнал. */
-import { $, api, busy, esc, plural, S, toast, view } from "./core.js";
+   Вкладка «Индекс»: обновление индекса и его журнал, проверка качества поиска по эталону. */
+import { $, api, busy, esc, plural, S, toast, view, withToken } from "./core.js";
 import { renderDocs } from "./docs.js";
 import { drawWhere, fillDocSelect, repeatSearch } from "./search.js";
 import { sectionsChanged } from "./sections.js";
@@ -40,6 +40,15 @@ export async function renderIndex() {
       <pre class="log" id="jobLog"></pre>
     </div>
     <pre class="log" id="checkLog" hidden></pre>
+    <div class="block">
+      <h2>Качество поиска</h2>
+      <p class="lead">Ищет каждый вопрос из вашего эталона (Excel: вопрос и правильные файл и пункт) и считает, как часто правильное место попадает в первую десятку (recall@10) и насколько высоко (MRR@10). Нужно, чтобы доработки поиска проверялись цифрами на ваших документах. Если эталона ещё нет, программа создаст шаблон.</p>
+      <div class="row-actions">
+        <button type="button" class="primary" data-act="eval">Проверить качество поиска</button>
+        <button type="button" data-act="etalon">Открыть эталон в Excel</button>
+      </div>
+      <div class="out" id="evalOut"></div>
+    </div>
   </section>`;
   view.querySelector(".page").addEventListener("click", onIndexAction);
   drawJob(s.job || {}, true);
@@ -107,9 +116,37 @@ async function pollJob() {
 }
 
 async function onIndexAction(e) {
+  const ob = e.target.closest("button[data-open]");
+  if (ob) {
+    const r = await api("/api/open", { what: "result", name: ob.dataset.open });
+    if (r.error) toast(r.error, true);
+    return;
+  }
   const b = e.target.closest("button[data-act]");
   if (!b) return;
   const act = b.dataset.act;
+  if (act === "etalon") {
+    const r = await api("/api/open", { what: "etalon" });
+    if (r.error) toast(r.error, true);
+    return;
+  }
+  if (act === "eval") {
+    const out = $("#evalOut");
+    busy(b, true, "Проверяю…");
+    out.textContent = "";
+    const r = await api("/api/eval", {});
+    busy(b, false);
+    if (r.error) { out.innerHTML = `<p class="note err">${esc(r.error)}</p>`; return; }
+    if (r.created) {
+      out.innerHTML = `<p>Эталона ещё не было — создан шаблон: <b>${esc(r.etalon)}</b>. Впишите свои вопросы и правильные места (подсказки — на листе «Как заполнять»), сохраните файл и нажмите «Проверить качество поиска» снова.</p>`;
+      return;
+    }
+    out.innerHTML = (r.warnings || []).map((w) => `<p class="note">${esc(w)}</p>`).join("") +
+      `<div class="row-actions"><button type="button" class="primary" data-open="${esc(r.name)}">Открыть отчёт в Excel</button>` +
+      `<a class="btn" href="${esc(withToken(r.url))}">Скачать</a></div>` +
+      `<pre class="log mt">${esc(r.lines.join("\n"))}</pre>`;
+    return;
+  }
   if (act === "index" || act === "reindex") {
     if (act === "reindex" && !confirm("Пересоздать индекс? Все документы будут прочитаны заново — это может занять несколько минут.")) return;
     S.logLines = [];

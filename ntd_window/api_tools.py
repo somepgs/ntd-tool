@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Адреса API: индексация, отчёт по документу, перечень ссылок, сравнение, проверка установки."""
+"""Адреса API: индексация, отчёт по документу, перечень ссылок, сравнение, качество поиска, проверка установки."""
 from __future__ import annotations
 
 import re
 import urllib.parse
 from pathlib import Path
 
+import ntd_eval
 from ntd_common import NtdError
 from ntd_search import doc_report
 
@@ -78,6 +79,24 @@ def api_diff(req, b):
     summary = next((x for x in out.splitlines() if x.startswith("Изменено")), "")
     return req.reply({"url": f"/results/{urllib.parse.quote(Path(m.group(1).strip()).name)}",
                       "summary": summary})
+
+
+def api_eval(req, b):
+    """Проверка качества поиска по эталону (спецификация 00): итог для окна и отчёт Excel."""
+    st = req.app.st
+    if not st.index_db.exists():
+        raise NtdError("Индекс ещё не создан — сначала нажмите «Обновить индекс».")
+    con = req.app.db()
+    try:
+        res = ntd_eval.evaluate(st, con=con)
+    finally:
+        con.close()
+    if res["created"]:
+        return req.reply({"created": True, "etalon": str(res["etalon"])})
+    name = res["report"].name
+    return req.reply({"created": False, "etalon": str(res["etalon"]), "lines": ntd_eval.summary_lines(res),
+                      "warnings": res["warnings"], "name": name,
+                      "url": f"/results/{urllib.parse.quote(name)}"})
 
 
 def api_check(req, b):

@@ -120,6 +120,15 @@
       "options": { "cwd": "${workspaceFolder}" },
       "problemMatcher": [],
       "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 11. Проверить качество поиска по эталону",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_eval.py"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
     }
   ],
   "inputs": [

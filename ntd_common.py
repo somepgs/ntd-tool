@@ -72,6 +72,7 @@ class Settings:
     web_port: int = 8765
     web_app_window: bool = True
     library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
+    etalon: Path = TOOL_DIR / "эталон_поиска.xlsx"      # эталонный набор вопросов (спецификация 00)
 
 
 def resolve_path(p: str) -> Path:
@@ -151,6 +152,7 @@ def load_settings(config_path=None) -> Settings:
         web_port=max(1024, min(65000, gi("web", "port", 8765))),
         web_app_window=gb("web", "app_window", True),
         library_raw=library_raw,
+        etalon=resolve_path(g("eval", "etalon", "эталон_поиска.xlsx") or "эталон_поиска.xlsx"),
     )
 
 
