@@ -94,6 +94,17 @@ def test_api_requires_token(app):
     assert call(app, "GET", f"/api/state?t={app.token}", token=False)[0] == 200
 
 
+def test_every_api_address_requires_token_and_origin(app):
+    """Каждый адрес из таблиц адресов (и новый тоже) закрыт токеном, POST — ещё и проверкой Origin."""
+    from ntd_window.server import GET_ROUTES, POST_ROUTES
+    assert GET_ROUTES and POST_ROUTES
+    for path in [*GET_ROUTES, "/file/1", "/results/x.html"]:
+        assert call(app, "GET", path, token=False)[0] == 403, path
+    for path in [*POST_ROUTES, "/api/bye"]:
+        assert call(app, "POST", path, {}, token=False)[0] == 403, path
+        assert call(app, "POST", path, {}, origin="http://evil.example")[0] == 403, path
+
+
 def test_foreign_origin_is_rejected_for_post(app):
     assert call(app, "POST", "/api/search", {"q": "склад"}, origin="http://evil.example")[0] == 403
     assert call(app, "POST", "/api/search", {"q": "склад"}, origin=f"http://127.0.0.1:{app.port}")[0] == 200
