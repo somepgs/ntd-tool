@@ -1,0 +1,852 @@
+/* Поиск по НТД — логика окна программы.
+   Без внешних библиотек и без интернета: всё общается только с программой на этом компьютере. */
+"use strict";
+(() => {
+  const TOKEN = document.querySelector('meta[name="ntd-token"]').content;
+  const view = document.getElementById("view");
+  const barStatus = document.getElementById("barStatus");
+  const jobline = document.getElementById("jobline");
+  const S = {
+    state: null, docs: null, hits: [], sel: -1, ndocs: 0, limited: false, errors: [], searched: false,
+    mode: "words", kind: "", docId: "", clause: "", q: "", lastQ: { q: "", mode: "words" },
+    logLines: [], logSeq: 0, jobPoll: null, closed: false,
+  };
+
+  // ---------- мелочи ----------
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const plural = (n, one, few, many) => {
+    const a = Math.abs(n) % 100, b = a % 10;
+    if (a > 10 && a < 20) return many;
+    if (b === 1) return one;
+    if (b >= 2 && b <= 4) return few;
+    return many;
+  };
+  const withToken = (url) => {
+    const [base, hash] = url.split("#");
+    return base + (base.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(TOKEN) + (hash ? "#" + hash : "");
+  };
+
+  async function api(path, body) {
+    const opt = { headers: { "X-NTD-Token": TOKEN }, cache: "no-store" };
+    if (body !== undefined) {
+      opt.method = "POST";
+      opt.headers["Content-Type"] = "application/json";
+      opt.body = JSON.stringify(body);
+    }
+    let r;
+    try {
+      r = await fetch(path, opt);
+    } catch (e) {
+      return { error: "Программа не отвечает. Если окно оставалось открытым долго, запустите программу снова ярлыком." };
+    }
+    let data = {};
+    try { data = await r.json(); } catch (e) { data = {}; }
+    if (!r.ok && !data.error) data.error = `Ошибка программы (код ${r.status}).`;
+    return data;
+  }
+
+  let toastTimer = null;
+  function toast(msg, isError = false) {
+    const t = $("#toast");
+    t.textContent = msg;
+    t.className = "toast show" + (isError ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = "toast"; }, isError ? 7000 : 2800);
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) { /* запасной способ ниже */ }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  function busy(btn, on, label) {
+    if (!btn) return;
+    if (on) {
+      btn.dataset.label = btn.textContent;
+      btn.textContent = label;
+      btn.disabled = true;
+    } else {
+      btn.textContent = btn.dataset.label || btn.textContent;
+      btn.disabled = false;
+    }
+  }
+
+  // ---------- связь с программой: окно открыто / закрыто ----------
+  const ping = () => { if (!S.closed) fetch(withToken("/api/ping"), { cache: "no-store" }).catch(() => {}); };
+  ping();
+  setInterval(ping, 20000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) ping(); });
+  window.addEventListener("pagehide", () => {
+    try { navigator.sendBeacon(withToken("/api/bye")); } catch (e) { /* окно закрывается */ }
+  });
+
+  // ---------- состояние и шапка ----------
+  async function loadState() {
+    const s = await api("/api/state");
+    if (!s.error) {
+      S.state = s;
+      renderBar();
+    }
+    return s;
+  }
+
+  function renderBar() {
+    const s = S.state;
+    if (!s) return;
+    const job = s.job || {};
+    let text;
+    if (job.running) {
+      text = job.doc_n ? `${job.kind}: ${job.doc_i} из ${job.doc_n}` : `${job.kind}…`;
+    } else if (s.index_exists) {
+      text = `В индексе ${s.docs} ${plural(s.docs, "документ", "документа", "документов")}`;
+    } else {
+      text = "Индекс ещё не создан";
+    }
+    barStatus.textContent = text;
+    jobline.classList.toggle("on", !!job.running);
+    if (job.running) startJobPoll();
+  }
+
+  async function loadDocs(force = false) {
+    if (S.docs && !force) return S.docs;
+    const r = await api("/api/docs");
+    S.docs = r.error ? [] : r.docs;
+    return S.docs;
+  }
+
+  // ---------- переходы между разделами ----------
+  const TABS = ["search", "docs", "index", "tools", "settings"];
+  function parseHash() {
+    const h = location.hash.replace(/^#\/?/, "");
+    const i = h.indexOf("?");
+    const name = (i >= 0 ? h.slice(0, i) : h) || "search";
+    return { name: TABS.includes(name) ? name : "search", params: new URLSearchParams(i >= 0 ? h.slice(i + 1) : "") };
+  }
+
+  async function route() {
+    if (S.closed) return;
+    const { name, params } = parseHash();
+    $$(".tabs a").forEach((a) => {
+      if (a.dataset.tab === name) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    });
+    if (name === "search") await renderSearch(params);
+    else if (name === "docs") await renderDocs();
+    else if (name === "index") await renderIndex();
+    else if (name === "tools") renderTools();
+    else if (name === "settings") renderSettings();
+  }
+  window.addEventListener("hashchange", route);
+
+  // ======================================================================
+  // ПОИСК
+  // ======================================================================
+  const EXAMPLES = [
+    { q: "противопожарное расстояние резервуар", mode: "words" },
+    { q: "\"категория помещения\"", mode: "words" },
+    { q: "молниезащит* заземлени*", mode: "words" },
+    { q: "склад ИЛИ хранилище -жилой", mode: "words" },
+    { q: "не менее\\s+\\d+(,\\d+)?\\s*м\\b", mode: "re" },
+  ];
+
+  function recent() {
+    try { return JSON.parse(localStorage.getItem("ntd.recent") || "[]"); } catch (e) { return []; }
+  }
+  function remember(q, mode) {
+    try {
+      const list = recent().filter((x) => !(x.q === q && x.mode === mode));
+      list.unshift({ q, mode });
+      localStorage.setItem("ntd.recent", JSON.stringify(list.slice(0, 12)));
+    } catch (e) { /* память браузера недоступна — не страшно */ }
+  }
+
+  function searchHTML() {
+    return `
+<section class="search">
+  <div class="search-head">
+    <form class="qline" id="qform" role="search" autocomplete="off">
+      <input id="q" type="search" spellcheck="false" placeholder="Что найти, например: противопожарное расстояние резервуар" aria-label="Что найти">
+      <div class="seg" role="radiogroup" aria-label="Режим поиска" id="mode">
+        <button type="button" role="radio" data-v="words" aria-checked="true" title="Слова с учётом окончаний">Слова</button>
+        <button type="button" role="radio" data-v="re" aria-checked="false" title="Регулярное выражение: числа, размеры, шаблоны">Шаблон</button>
+      </div>
+      <button class="primary" type="submit">Найти</button>
+      <button type="button" id="helpBtn" aria-expanded="false" aria-controls="help">Как искать</button>
+    </form>
+    <div class="filters">
+      <label>Документ <select id="fdoc"><option value="">Все документы</option></select></label>
+      <div class="seg small" role="radiogroup" aria-label="Что показывать" id="kind">
+        <button type="button" role="radio" data-v="" aria-checked="true">Всё</button>
+        <button type="button" role="radio" data-v="text" aria-checked="false">Текст</button>
+        <button type="button" role="radio" data-v="table" aria-checked="false">Таблицы</button>
+        <button type="button" role="radio" data-v="ocr" aria-checked="false">Распознанное со сканов</button>
+      </div>
+      <label>Пункт <input id="fclause" size="9" placeholder="4.2.3"></label>
+      <button type="button" class="link" id="fclear">Сбросить фильтры</button>
+    </div>
+    <div class="help" id="help" hidden>
+      <table>
+        <tr><td><code>склад резервуар</code></td><td>все слова в одном пункте; окончания не важны</td></tr>
+        <tr><td><code>"категория помещения"</code></td><td>точная фраза</td></tr>
+        <tr><td><code>склад ИЛИ хранилище</code></td><td>любое из слов</td></tr>
+        <tr><td><code>молниезащита -здание</code></td><td>без пунктов со словом «здание»</td></tr>
+        <tr><td><code>молниезащит*</code></td><td>слова, которые так начинаются</td></tr>
+        <tr><td><code>п:4.2.3</code></td><td>пункт с этим номером и его подпункты (или поле «Пункт»)</td></tr>
+      </table>
+      <p>Режим «Шаблон» — регулярное выражение для чисел и размеров: <code>не менее\\s+\\d+(,\\d+)?\\s*м\\b</code> найдёт «не менее 50 м» и «не менее 1,5 м». <code>\\d</code> — цифра, <code>\\s</code> — пробел, <code>+</code> — один раз или больше, <code>?</code> — может не быть, <code>(а|б)</code> — или.</p>
+      <p>Клавиши: <kbd>/</kbd> — к строке поиска, <kbd>↑</kbd> <kbd>↓</kbd> — по найденному.</p>
+    </div>
+  </div>
+  <div class="work">
+    <div class="results">
+      <div class="rsum" id="rsum" hidden></div>
+      <ul class="hits" id="hits" aria-label="Найденные фрагменты"></ul>
+    </div>
+    <aside class="preview" id="preview" aria-label="Оригинал и цитата"></aside>
+  </div>
+</section>`;
+  }
+
+  function setSeg(id, value) {
+    $$(`#${id} button`).forEach((b) => b.setAttribute("aria-checked", String(b.dataset.v === value)));
+  }
+
+  async function fillDocSelect() {
+    const docs = await loadDocs();
+    const sel = $("#fdoc");
+    if (!sel) return;
+    sel.innerHTML = `<option value="">Все документы</option>` +
+      docs.map((d) => `<option value="${d.id}">${esc(d.label)}</option>`).join("");
+    sel.value = S.docId || "";
+  }
+
+  function bindSearch() {
+    $("#qform").addEventListener("submit", (e) => { e.preventDefault(); doSearch(); });
+    $("#mode").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-v]");
+      if (!b) return;
+      S.mode = b.dataset.v;
+      setSeg("mode", S.mode);
+      $("#q").focus();
+    });
+    $("#kind").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-v]");
+      if (!b) return;
+      S.kind = b.dataset.v;
+      setSeg("kind", S.kind);
+      if (S.searched) doSearch();
+    });
+    $("#fdoc").addEventListener("change", (e) => { S.docId = e.target.value; if (S.searched) doSearch(); });
+    $("#fclear").addEventListener("click", () => {
+      S.docId = ""; S.kind = ""; S.clause = "";
+      $("#fdoc").value = ""; $("#fclause").value = ""; setSeg("kind", "");
+      if (S.searched && $("#q").value.trim()) doSearch();
+    });
+    $("#helpBtn").addEventListener("click", (e) => {
+      const h = $("#help");
+      h.hidden = !h.hidden;
+      e.currentTarget.setAttribute("aria-expanded", String(!h.hidden));
+    });
+    const hits = $("#hits");
+    hits.addEventListener("click", (e) => {
+      const b = e.target.closest(".hit");
+      if (b) select(Number(b.dataset.i));
+    });
+    hits.addEventListener("keydown", (e) => {
+      const n = S.hits.length;
+      if (!n) return;
+      let i = null;
+      if (e.key === "ArrowDown") i = Math.min(S.sel + 1, n - 1);
+      else if (e.key === "ArrowUp") i = Math.max(S.sel - 1, 0);
+      else if (e.key === "Home") i = 0;
+      else if (e.key === "End") i = n - 1;
+      if (i !== null) { e.preventDefault(); select(i, true); }
+    });
+    $("#preview").addEventListener("click", onPreviewAction);
+  }
+
+  async function renderSearch(params) {
+    if (!$(".search")) {
+      view.innerHTML = searchHTML();
+      bindSearch();
+    }
+    const q = params.get("q");
+    const mode = params.get("mode") === "re" ? "re" : "words";
+    if (q !== null) {
+      S.kind = params.get("kind") || "";
+      S.docId = params.get("doc") || "";
+      S.clause = params.get("clause") || "";
+    }
+    $("#q").value = q !== null ? q : S.q;
+    $("#fclause").value = S.clause;
+    S.mode = q !== null ? mode : S.mode;
+    setSeg("mode", S.mode);
+    setSeg("kind", S.kind);
+    await fillDocSelect();
+    const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched);
+    if (changed && (q || S.clause)) {
+      await doSearch(Number(params.get("sel") || 0));
+    } else {
+      renderHits();
+      if (S.hits.length) select(Math.max(0, S.sel), false, false);
+      else renderPreviewEmpty();
+    }
+    if (!S.searched) $("#q").focus();
+  }
+
+  async function doSearch(selIndex = 0) {
+    const q = $("#q").value.trim();
+    S.clause = $("#fclause").value.trim();
+    S.docId = $("#fdoc").value;
+    if (!q && !S.clause) {
+      $("#q").focus();
+      toast("Введите, что найти");
+      return;
+    }
+    S.q = q;
+    S.lastQ = { q, mode: S.mode };
+    const rsum = $("#rsum");
+    rsum.hidden = false;
+    rsum.textContent = "Ищу…";
+    const res = await api("/api/search", {
+      q, mode: S.mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
+    });
+    S.searched = true;
+    if (res.error) {
+      S.errors = [res.error];
+      S.hits = [];
+    } else {
+      S.errors = res.errors || [];
+      S.hits = res.hits || [];
+      S.ndocs = res.docs || 0;
+      S.limited = !!res.limited;
+    }
+    S.sel = -1;
+    renderHits();
+    if (S.hits.length) select(Math.min(selIndex, S.hits.length - 1));
+    else renderPreviewEmpty();
+    if (q && !S.errors.length) remember(q, S.mode);
+    updateHash();
+  }
+
+  function updateHash() {
+    const p = new URLSearchParams();
+    if (S.lastQ.q) p.set("q", S.lastQ.q);
+    if (S.lastQ.mode === "re") p.set("mode", "re");
+    if (S.kind) p.set("kind", S.kind);
+    if (S.docId) p.set("doc", S.docId);
+    if (S.clause) p.set("clause", S.clause);
+    if (S.sel > 0) p.set("sel", String(S.sel));
+    history.replaceState(null, "", "#/search" + (p.toString() ? "?" + p.toString() : ""));
+  }
+
+  function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }
+
+  function renderHits() {
+    const ul = $("#hits"), rsum = $("#rsum");
+    if (!ul) return;
+    if (!S.searched) {
+      rsum.hidden = true;
+      ul.innerHTML = "";
+      return;
+    }
+    rsum.hidden = false;
+    if (S.errors.length) {
+      rsum.innerHTML = `<span class="err">${esc(S.errors.join(" "))}</span>`;
+      ul.innerHTML = "";
+      return;
+    }
+    const n = S.hits.length;
+    if (!n) {
+      rsum.textContent = "Ничего не найдено.";
+      ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.</li>`;
+      return;
+    }
+    rsum.textContent = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
+      `${plural(S.ndocs, "документе", "документах", "документах")}` +
+      (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
+    ul.innerHTML = S.hits.map((h, i) => {
+      const tags = [];
+      if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
+      if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
+      tags.push(`<span class="tag st-${h.status.level}">${esc(statusShort(h.status))}</span>`);
+      return `<li><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
+        `<span class="hit-top"><span class="hit-doc" title="${esc(h.relpath)}">${esc(h.label)}</span>` +
+        `<span class="hit-loc">${esc(h.loc)}</span></span>` +
+        `<span class="hit-snip">${h.snippet}</span>` +
+        `<span class="hit-tags">${tags.join("")}</span></button></li>`;
+    }).join("");
+  }
+
+  function select(i, focus = false, setHash = true) {
+    if (i < 0 || i >= S.hits.length) return;
+    S.sel = i;
+    $$("#hits .hit").forEach((b) => b.setAttribute("aria-selected", String(Number(b.dataset.i) === i)));
+    const btn = $(`#hits .hit[data-i="${i}"]`);
+    if (btn) {
+      if (focus) btn.focus();
+      btn.scrollIntoView({ block: "nearest" });
+    }
+    renderPreview(S.hits[i]);
+    if (setHash) updateHash();
+  }
+
+  function renderPreviewEmpty() {
+    const p = $("#preview");
+    if (!p) return;
+    const st = S.state || {};
+    if (st.index_exists === false) {
+      p.innerHTML = `<div class="empty">
+        <h2>Индекс ещё не создан</h2>
+        <p>Программа ищет по индексу — заранее прочитанному тексту ваших нормативов. Его нужно создать один раз, дальше он обновляется за секунды.</p>
+        <ol>
+          <li>Укажите папку с нормативами. <a href="#/settings">Открыть настройки</a></li>
+          <li>Обновите индекс. <a href="#/index">Перейти к индексу</a></li>
+        </ol></div>`;
+      return;
+    }
+    if (S.searched) {
+      p.innerHTML = `<p class="pempty">Здесь будет участок страницы оригинала и пункт целиком.</p>`;
+      return;
+    }
+    const chip = (x) => `<button type="button" class="chip" data-q="${esc(x.q)}" data-mode="${x.mode}">${esc(x.q)}</button>`;
+    const rec = recent();
+    p.innerHTML = `<div class="empty">
+      <h2>Найдите пункт нормы</h2>
+      <p>Ищутся все формы слова: «склад» найдёт и «склада», и «складов». Выберите результат слева — здесь появится участок страницы оригинала с выделенными словами. По нему сверяйте цитату.</p>
+      <div class="chips-h">Например</div><div class="chips">${EXAMPLES.map(chip).join("")}</div>
+      ${rec.length ? `<div class="chips-h">Недавние запросы</div><div class="chips">${rec.map(chip).join("")}</div>` : ""}
+    </div>`;
+    $$(".chip", p).forEach((b) => b.addEventListener("click", () => {
+      $("#q").value = b.dataset.q;
+      S.mode = b.dataset.mode === "re" ? "re" : "words";
+      setSeg("mode", S.mode);
+      doSearch();
+    }));
+  }
+
+  function renderPreview(h) {
+    const p = $("#preview");
+    if (!p || !h) return;
+    const pages = h.page ? (h.page_end && h.page_end !== h.page ? `${h.page}–${h.page_end}` : String(h.page)) : "—";
+    const st = h.status;
+    const stSub = [st.date, st.from].filter(Boolean).join(", ") || (st.level === "unknown" ? "впишите в реестр" : "");
+    const imgs = (h.images || []).map((pg, k) => {
+      const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(S.lastQ.q)}&mode=${S.lastQ.mode}`);
+      const cap = h.kind === "ocr"
+        ? `Оригинал, стр. ${pg}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
+        : `Оригинал, стр. ${pg}. Найденные слова выделены маркером.`;
+      return `<figure class="sheet"><img alt="Участок страницы ${pg} оригинала" src="${esc(src)}">` +
+        `<figcaption>${cap}</figcaption></figure>`;
+    }).join("");
+    const openHref = withToken(`/file/${h.doc_id}` + (h.page ? `#page=${h.page}` : ""));
+    const openBtn = h.ext === ".pdf"
+      ? `<a class="btn primary" target="_blank" rel="noopener" href="${esc(openHref)}">Открыть PDF на стр. ${h.page || 1}</a>`
+      : `<button type="button" class="primary" data-act="open-doc">Открыть файл</button>`;
+    const noImg = h.ext === ".pdf" ? "" :
+      `<p class="note">Для файлов ${esc(h.ext.slice(1).toUpperCase())} картинки страницы нет — сверяйте цитату с самим файлом.</p>`;
+    p.innerHTML = `
+      <div class="stamp">
+        <div class="c c-doc"><span class="k">Документ</span><span class="v">${esc(h.label)}</span>${h.sub ? `<span class="s">${esc(h.sub)}</span>` : ""}</div>
+        <div class="c c-cl"><span class="k">Пункт</span><span class="v">${esc(h.clause || "—")}</span></div>
+        <div class="c c-pg"><span class="k">Стр.</span><span class="v">${esc(pages)}</span></div>
+        <div class="c c-file"><span class="k">Файл</span><span class="v v-small">${esc(h.relpath)}</span></div>
+        <div class="c c-st st-${st.level}"><span class="k">Статус в РК</span><span class="v">${esc(st.text)}</span>${stSub ? `<span class="s">${esc(stSub)}</span>` : ""}</div>
+        <div class="c c-src"><span class="k">Источник текста</span><span class="v v-small">${esc(h.source)}</span></div>
+      </div>
+      <div class="pactions">
+        ${openBtn}
+        <button type="button" data-act="copy">Копировать цитату</button>
+        <button type="button" data-act="report">Отчёт по документу</button>
+        <button type="button" class="link" data-act="in-doc">Искать только в этом документе</button>
+      </div>
+      ${imgs}${noImg}
+      <h3 class="quote-h">${h.cut ? "Фрагмент целиком" : "Текст фрагмента"} — дословно, как в файле</h3>
+      <div class="quote">${h.full}</div>`;
+    $$(".sheet img", p).forEach((img) => img.addEventListener("error", () => {
+      const f = img.closest(".sheet");
+      if (f) f.outerHTML = `<p class="note">Картинку страницы показать не удалось — откройте PDF.</p>`;
+    }));
+  }
+
+  async function onPreviewAction(e) {
+    const b = e.target.closest("[data-act]");
+    if (!b || S.sel < 0) return;
+    const h = S.hits[S.sel];
+    const act = b.dataset.act;
+    if (act === "copy") {
+      toast((await copyText(h.cite)) ? "Цитата скопирована" : "Не удалось скопировать — выделите текст вручную", false);
+    } else if (act === "report") {
+      await openReport(h.doc_id, b);
+    } else if (act === "in-doc") {
+      S.docId = String(h.doc_id);
+      $("#fdoc").value = S.docId;
+      doSearch();
+    } else if (act === "open-doc") {
+      const r = await api("/api/open", { what: "doc", doc_id: h.doc_id });
+      if (r.error) toast(r.error, true);
+    }
+  }
+
+  async function openReport(docId, btn) {
+    busy(btn, true, "Готовлю отчёт…");
+    const r = await api("/api/report", { doc_id: docId });
+    busy(btn, false);
+    if (r.error) toast(r.error, true);
+    else window.open(withToken(r.url), "_blank", "noopener");
+  }
+
+  // ======================================================================
+  // ДОКУМЕНТЫ
+  // ======================================================================
+  async function renderDocs() {
+    view.innerHTML = `<section class="page">
+      <div class="page-head"><h1>Документы</h1>
+        <div class="tools">
+          <input id="dfilter" type="search" placeholder="Найти документ" aria-label="Найти документ">
+          <button type="button" data-act="registry">Открыть реестр в Excel</button>
+          <button type="button" data-act="tables">Папка с таблицами</button>
+        </div>
+      </div>
+      <div id="dlist" class="loading">Загружаю список…</div>
+      <p class="note">Статус и обозначение заполняются в реестре Excel: «Статус в РК», «Дата проверки», «Чем подтверждён статус». Сохраните реестр — здесь он обновится сам. Пометку «(авто)» у обозначения уберите, когда проверите его.</p>
+    </section>`;
+    const docs = await loadDocs(true);
+    $("#dfilter").addEventListener("input", (e) => drawDocTable(e.target.value));
+    view.querySelector(".page").addEventListener("click", onDocsAction);
+    drawDocTable("");
+    if (!docs.length) {
+      $("#dlist").innerHTML = (S.state && S.state.index_exists === false)
+        ? `<div class="empty"><h2>Документов пока нет</h2><p>Укажите папку с нормативами в <a href="#/settings">настройках</a> и обновите <a href="#/index">индекс</a>.</p></div>`
+        : `<p class="note">В индексе нет документов.</p>`;
+    }
+  }
+
+  function drawDocTable(filter) {
+    const f = filter.trim().toLowerCase();
+    const docs = (S.docs || []).filter((d) => !f || `${d.label} ${d.sub} ${d.relpath}`.toLowerCase().includes(f));
+    if (!docs.length && (S.docs || []).length) {
+      $("#dlist").innerHTML = `<p class="note">Нет документов с «${esc(filter)}» в названии.</p>`;
+      return;
+    }
+    if (!docs.length) return;
+    const rows = docs.map((d) => {
+      const warn = d.warnings ? `<span class="d-warn" title="${esc(d.warnings)}">${esc(d.warnings.split("\n")[0])}</span>` : "";
+      const open = d.ext === ".pdf"
+        ? `<a class="btn" target="_blank" rel="noopener" href="${esc(withToken(`/file/${d.id}`))}">Открыть</a>`
+        : `<button type="button" data-act="open" data-id="${d.id}">Открыть</button>`;
+      return `<tr>
+        <td><span class="d-name">${esc(d.label)}</span>${d.sub ? `<span class="d-sub">${esc(d.sub)}</span>` : ""}<span class="d-path">${esc(d.relpath)}</span>${warn}</td>
+        <td><span class="tag st-${d.status.level}">${esc(d.status.label)}</span></td>
+        <td class="num">${d.pages || "—"}</td><td class="num">${d.chunks}</td><td class="num">${d.tables || "—"}</td>
+        <td class="num">${d.ocr_pages || "—"}</td><td class="num">${d.images || "—"}</td>
+        <td class="acts">${open}<button type="button" data-act="report" data-id="${d.id}">Отчёт</button><button type="button" data-act="find" data-id="${d.id}">Искать в нём</button></td>
+      </tr>`;
+    }).join("");
+    $("#dlist").className = "";
+    $("#dlist").innerHTML = `<table class="reg"><thead><tr>
+      <th>Документ</th><th>Статус в РК</th><th class="num">Стр.</th><th class="num">Фрагменты</th><th class="num">Таблицы</th>
+      <th class="num">Распознано, стр.</th><th class="num">Картинки без текста</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  async function onDocsAction(e) {
+    const b = e.target.closest("button[data-act]");
+    if (!b) return;
+    const act = b.dataset.act, id = Number(b.dataset.id);
+    if (act === "report") await openReport(id, b);
+    else if (act === "find") {
+      S.docId = String(id);
+      S.searched = false; S.hits = []; S.sel = -1;
+      location.hash = "#/search";
+      setTimeout(() => { const q = $("#q"); if (q) q.focus(); }, 50);
+    } else if (act === "open") {
+      const r = await api("/api/open", { what: "doc", doc_id: id });
+      if (r.error) toast(r.error, true);
+    } else if (act === "registry" || act === "tables") {
+      const r = await api("/api/open", { what: act });
+      if (r.error) toast(r.error, true);
+    }
+  }
+
+  // ======================================================================
+  // ИНДЕКС
+  // ======================================================================
+  async function renderIndex() {
+    const s = await loadState();
+    if (s.error) { view.innerHTML = `<section class="page"><p class="note">${esc(s.error)}</p></section>`; return; }
+    const libs = s.library.length
+      ? s.library.map((p, i) => `<span class="${s.library_ok[i] ? "" : "bad"}">${esc(p)}${s.library_ok[i] ? "" : " — папка не найдена"}</span>`).join("<br>")
+      : `<span class="bad">не указана</span> — <a href="#/settings">указать в настройках</a>`;
+    view.innerHTML = `<section class="page">
+      <h1>Индекс</h1>
+      <dl class="facts">
+        <dt>Папка с нормативами</dt><dd>${libs}</dd>
+        <dt>В индексе</dt><dd>${s.index_exists ? `${s.docs} ${plural(s.docs, "документ", "документа", "документов")}, ${s.chunks} ${plural(s.chunks, "фрагмент", "фрагмента", "фрагментов")}` : "индекс ещё не создан"}</dd>
+        <dt>Последнее обновление</dt><dd>${esc(s.last_indexed || "—")}</dd>
+        <dt>Распознавание сканов</dt><dd>${esc(s.ocr.note)}</dd>
+      </dl>
+      <div class="row-actions">
+        <button type="button" class="primary" data-act="index">Обновить индекс</button>
+        <button type="button" data-act="reindex">Пересоздать индекс</button>
+        <button type="button" data-act="check">Проверить установку</button>
+      </div>
+      <p class="note">«Обновить» читает только новые и изменённые файлы. «Пересоздать» читает все документы заново — это дольше. Искать можно и во время обновления.</p>
+      <div class="jobbox" id="jobbox" hidden>
+        <div class="job-head"><span id="jobTitle"></span><span id="jobCount"></span></div>
+        <div class="progress"><i id="jobBar"></i></div>
+        <div class="job-prog" id="jobProg"></div>
+        <pre class="log" id="jobLog"></pre>
+      </div>
+      <pre class="log" id="checkLog" hidden></pre>
+    </section>`;
+    view.querySelector(".page").addEventListener("click", onIndexAction);
+    drawJob(s.job || {}, true);
+  }
+
+  function logLineHTML(t) {
+    const cls = /ОШИБКА|не удалось/i.test(t) ? "e" : /^\s*!/.test(t) ? "w" : "";
+    return cls ? `<span class="${cls}">${esc(t)}</span>` : esc(t);
+  }
+
+  function drawJob(job, full = false) {
+    const box = $("#jobbox");
+    if (!box) return;
+    if (!job.running && !S.logLines.length) { box.hidden = true; return; }
+    box.hidden = false;
+    $("#jobTitle").textContent = job.running ? `${job.kind || "Индексация"}…`
+      : (job.exit_code === 0 ? "Индекс обновлён" : job.exit_code === 2 ? "Индекс обновлён, часть файлов не открылась" : "Индексация завершена");
+    $("#jobCount").textContent = job.doc_n ? `документ ${job.doc_i} из ${job.doc_n}` : "";
+    $("#jobBar").style.width = job.doc_n ? `${Math.round((100 * job.doc_i) / job.doc_n)}%` : (job.running ? "3%" : "100%");
+    $("#jobProg").textContent = job.progress || "";
+    const log = $("#jobLog");
+    if (full) log.innerHTML = S.logLines.map(logLineHTML).join("\n");
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function startJobPoll() {
+    if (!S.jobPoll) S.jobPoll = setInterval(pollJob, 1200);
+  }
+
+  async function pollJob() {
+    const d = await api(`/api/index/status?from=${S.logSeq}`);
+    if (d.error) return;
+    const log = $("#jobLog");
+    for (const l of d.lines) {
+      S.logLines.push(l.t);
+      S.logSeq = l.n;
+      if (log) log.insertAdjacentHTML("beforeend", (log.innerHTML ? "\n" : "") + logLineHTML(l.t));
+    }
+    if (S.logLines.length > 4000) S.logLines = S.logLines.slice(-4000);
+    if (S.state) S.state.job = d;
+    renderBar();
+    drawJob(d);
+    if (!d.running) {
+      clearInterval(S.jobPoll);
+      S.jobPoll = null;
+      S.docs = null;
+      await loadState();
+      const msg = d.exit_code === 0 ? "Индекс обновлён"
+        : d.exit_code === 2 ? "Индекс обновлён, но часть файлов не открылась — смотрите журнал"
+        : "Индексация завершилась с ошибкой — смотрите журнал";
+      toast(msg, d.exit_code !== 0 && d.exit_code !== 2);
+      if (parseHash().name === "index") renderIndex();
+    }
+  }
+
+  async function onIndexAction(e) {
+    const b = e.target.closest("button[data-act]");
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act === "index" || act === "reindex") {
+      if (act === "reindex" && !confirm("Пересоздать индекс? Все документы будут прочитаны заново — это может занять несколько минут.")) return;
+      S.logLines = [];
+      S.logSeq = 0;
+      const r = await api("/api/index/start", { force: act === "reindex" });
+      if (r.error) { toast(r.error, true); return; }
+      const log = $("#jobLog");
+      if (log) log.innerHTML = "";
+      if (S.state) S.state.job = { running: true, kind: act === "reindex" ? "Пересоздание индекса" : "Обновление индекса" };
+      renderBar();
+      drawJob(S.state.job, true);
+      startJobPoll();
+    } else if (act === "check") {
+      busy(b, true, "Проверяю…");
+      const r = await api("/api/check", {});
+      busy(b, false);
+      const out = $("#checkLog");
+      out.hidden = false;
+      out.innerHTML = r.error ? `<span class="e">${esc(r.error)}</span>` : (r.output || "").split("\n").map((t) =>
+        /\[НЕТ \]/.test(t) ? `<span class="e">${esc(t)}</span>` : /\[ !! \]/.test(t) ? `<span class="w">${esc(t)}</span>` : esc(t)).join("\n");
+    }
+  }
+
+  // ======================================================================
+  // СРАВНЕНИЕ И ССЫЛКИ
+  // ======================================================================
+  function renderTools() {
+    const win = !!(S.state && S.state.windows);
+    const pick = (id) => win ? `<button type="button" data-pick="${id}">Выбрать файл…</button>` : "";
+    view.innerHTML = `<section class="page">
+      <h1>Сравнение и ссылки</h1>
+      <div class="block">
+        <h2>Сравнить две редакции документа</h2>
+        <p class="lead">Покажет изменённые, новые, исключённые и перенумерованные пункты: удалённое будет зачёркнуто, добавленное — выделено. Старую редакцию не обязательно класть в папку с нормативами.</p>
+        <div class="filepick"><label for="fold">Старая редакция</label><div class="pickrow"><input id="fold" placeholder="Путь к файлу PDF, DOCX или TXT">${pick("fold")}</div></div>
+        <div class="filepick"><label for="fnew">Новая редакция</label><div class="pickrow"><input id="fnew" placeholder="Путь к файлу PDF, DOCX или TXT">${pick("fnew")}</div></div>
+        <button type="button" class="primary" data-act="diff">Сравнить</button>
+        <div class="out" id="diffOut"></div>
+      </div>
+      <div class="block">
+        <h2>Перечень ссылок на другие документы</h2>
+        <p class="lead">Найдёт в ваших документах обозначения СП РК, СН РК, СТ РК, ГОСТ, СНиП, ПУЭ, ТР ТС, законов и приказов и составит таблицу Excel: где упомянуты, есть ли файл в библиотеке, какой статус в реестре. Документы, применимость которых в РК надо проверить, будут отмечены.</p>
+        <button type="button" class="primary" data-act="refs">Составить перечень</button>
+        <div class="out" id="refsOut"></div>
+      </div>
+    </section>`;
+    view.querySelector(".page").addEventListener("click", onToolsAction);
+  }
+
+  async function onToolsAction(e) {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.pick) {
+      busy(b, true, "Выбор файла…");
+      const r = await api("/api/pick", { kind: "file", title: b.dataset.pick === "fold" ? "Старая редакция" : "Новая редакция" });
+      busy(b, false);
+      if (r.error) toast(r.error, true);
+      else if (r.path) $("#" + b.dataset.pick).value = r.path;
+      return;
+    }
+    if (b.dataset.act === "diff") {
+      const out = $("#diffOut");
+      busy(b, true, "Сравниваю… (со сканами — до нескольких минут)");
+      out.textContent = "";
+      const r = await api("/api/diff", { old: $("#fold").value, new: $("#fnew").value });
+      busy(b, false);
+      if (r.error) { out.innerHTML = `<p class="note err">${esc(r.error)}</p>`; return; }
+      out.innerHTML = `<p>${esc(r.summary)}</p><a class="btn" target="_blank" rel="noopener" href="${esc(withToken(r.url))}">Открыть отчёт о сравнении</a>`;
+      window.open(withToken(r.url), "_blank", "noopener");
+    } else if (b.dataset.act === "refs") {
+      const out = $("#refsOut");
+      busy(b, true, "Составляю перечень…");
+      out.textContent = "";
+      const r = await api("/api/refs", {});
+      busy(b, false);
+      if (r.error) { out.innerHTML = `<p class="note">${esc(r.error)}</p>`; return; }
+      out.innerHTML = `<div class="row-actions"><button type="button" class="primary" data-open="${esc(r.name)}">Открыть в Excel</button>` +
+        `<a class="btn" href="${esc(withToken(r.url))}">Скачать</a></div>` +
+        `<pre class="log mt">${esc(r.summary.join("\n"))}</pre>`;
+    } else if (b.dataset.open) {
+      const r = await api("/api/open", { what: "result", name: b.dataset.open });
+      if (r.error) toast(r.error, true);
+    }
+  }
+
+  // ======================================================================
+  // НАСТРОЙКИ
+  // ======================================================================
+  function renderSettings() {
+    const s = S.state || { library: [], windows: false };
+    const win = !!s.windows;
+    view.innerHTML = `<section class="page">
+      <h1>Настройки</h1>
+      <div class="block">
+        <h2>Папка с нормативами</h2>
+        <div class="pickrow">
+          <input id="slib" value="${esc((s.library || []).join(" | "))}" aria-label="Папка с нормативами" placeholder="Например: C:\\НТД">
+          ${win ? `<button type="button" data-act="pick-lib">Выбрать папку…</button>` : ""}
+          <button type="button" class="primary" data-act="save-lib">Сохранить</button>
+        </div>
+        <p class="note">Подпапки тоже просматриваются. Несколько папок разделяйте вертикальной чертой: <code>D:\\НТД | D:\\НПА</code>. После изменения обновите индекс.</p>
+      </div>
+      <div class="block">
+        <h2>Ярлык программы</h2>
+        <p class="lead">Ярлык «Поиск по НТД» появится на рабочем столе и в меню «Пуск». Программа будет открываться двойным щелчком, без VS Code.</p>
+        <button type="button" data-act="shortcut" ${win ? "" : "disabled"}>Создать ярлыки</button>
+        <div class="out" id="scOut"></div>
+      </div>
+      <div class="block">
+        <h2>Файлы программы</h2>
+        <div class="row-actions">
+          <button type="button" data-act="registry">Открыть реестр в Excel</button>
+          <button type="button" data-act="tables">Папка с таблицами</button>
+          <button type="button" data-act="folder">Папка программы</button>
+        </div>
+      </div>
+      <div class="block">
+        <h2>Работа программы</h2>
+        <p class="lead">Программа работает только на этом компьютере, по сети её не видно, интернет ей не нужен. Когда окно закрыто, она завершается сама.</p>
+        <button type="button" data-act="quit">Завершить работу</button>
+        <p class="meta">Адрес 127.0.0.1:${esc(s.port || "")}. Python ${esc(s.python || "")}. Папка программы: ${esc(s.tool_dir || "")}.</p>
+      </div>
+    </section>`;
+    view.querySelector(".page").addEventListener("click", onSettingsAction);
+  }
+
+  async function onSettingsAction(e) {
+    const b = e.target.closest("button[data-act]");
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act === "pick-lib") {
+      busy(b, true, "Выбор папки…");
+      const cur = $("#slib").value.split("|")[0].trim();
+      const r = await api("/api/pick", { kind: "folder", initial: cur });
+      busy(b, false);
+      if (r.error) toast(r.error, true);
+      else if (r.path) $("#slib").value = r.path;
+    } else if (act === "save-lib") {
+      busy(b, true, "Сохраняю…");
+      const r = await api("/api/settings", { library: $("#slib").value });
+      busy(b, false);
+      if (r.error) { toast(r.error, true); return; }
+      await loadState();
+      toast("Сохранено. Обновите индекс, чтобы изменения учлись.");
+    } else if (act === "shortcut") {
+      busy(b, true, "Создаю…");
+      const r = await api("/api/shortcut", {});
+      busy(b, false);
+      $("#scOut").innerHTML = r.error ? `<p class="note">${esc(r.error)}</p>`
+        : `<p>Ярлыки созданы:</p><ul>${r.created.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+    } else if (["registry", "tables", "folder"].includes(act)) {
+      const r = await api("/api/open", { what: act });
+      if (r.error) toast(r.error, true);
+    } else if (act === "quit") {
+      if (!confirm("Завершить работу программы?")) return;
+      const r = await api("/api/quit", {});
+      if (r.error) { toast(r.error, true); return; }
+      S.closed = true;
+      view.innerHTML = `<div class="closed"><h2>Программа завершена</h2><p>Это окно можно закрыть. Чтобы снова начать работу, запустите ярлык «Поиск по НТД».</p></div>`;
+      barStatus.textContent = "";
+    }
+  }
+
+  // ---------- клавиша «/» — к строке поиска ----------
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "/" || e.ctrlKey || e.altKey || e.metaKey) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
+    const q = $("#q");
+    if (q) { e.preventDefault(); q.focus(); q.select(); }
+  });
+
+  // ---------- старт ----------
+  (async () => {
+    await loadState();
+    if (!location.hash) history.replaceState(null, "", "#/search");
+    await route();
+  })();
+})();

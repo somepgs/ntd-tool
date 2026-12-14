@@ -1,0 +1,320 @@
+# -*- coding: utf-8 -*-
+"""
+Генератор синтетических тестовых документов для «Поиск по НТД».
+
+Все документы вымышленные: обозначение «ТЕСТ 9.99-999-2026», значения и требования
+выдуманы. Это не нормативы — только материал для проверки программы.
+
+Нужны только PyMuPDF и python-docx (они уже есть в requirements.txt): без LibreOffice
+и без системных шрифтов, поэтому генератор одинаково работает в облаке и на Windows.
+
+Запуск вручную:   python tests/make_test_docs.py <папка>
+В тестах:         build_library(папка) — см. tests/conftest.py
+"""
+from __future__ import annotations
+
+import io
+import random
+import sys
+from pathlib import Path
+
+import docx
+import pymupdf
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Cm, Pt
+
+DESIG = "ТЕСТ 9.99-999-2026"
+HEADER = f"{DESIG} (тестовый документ)"
+FILL = ("Требования настоящего раздела распространяются на проектируемые и реконструируемые объекты. "
+        "Решения принимаются с учётом исходных данных задания на проектирование и технических условий. ")
+REFS_TEXT = ("2.1 Использованы: СНиП 2.07.01-89*, СП 4.13130.2013, ГОСТ Р 50571.5.54-2013, "
+             "СТ РК ГОСТ Р 12.4.026-2002, ТР ТС 004/2011, ПУЭ, Закон Республики Казахстан от 11 апреля "
+             "2014 года № 188-V «О гражданской защите», приказ Министра по чрезвычайным ситуациям "
+             "Республики Казахстан от 21 февраля 2022 года № 55.")
+SCAN_LINES = ["Резервуары для хранения топлива размещаются",
+              "на расстоянии не менее 40 м от зданий",
+              "вахтового посёлка и мест отдыха персонала."]
+TABLE_ROWS = [("Здания вахтового посёлка", "{dist}", "от стенки резервуара"),
+              ("Автомобильная дорога", "1,5", "от бровки"),
+              ("Сварочный пост", "30", "—"),
+              ("Ангар горной техники", "25", "при степени огнестойкости II")]
+A4 = pymupdf.paper_rect("a4")
+BODY = A4 + (62, 72, -56, -72)          # поле текста: колонтитулы остаются в верхних/нижних 8 % страницы
+CSS = ("body {font-size: 11pt; line-height: 1.35} p {margin: 0 0 5pt 0} "
+       "table {border-collapse: collapse; margin: 4pt 0 8pt 0} "
+       "td, th {border: 0.8pt solid black; padding: 2pt 5pt; font-size: 10pt}")
+
+
+# ---------------------------------------------------------------------------
+# Содержание основного документа (две редакции — для проверки сравнения)
+# ---------------------------------------------------------------------------
+def main_blocks(edition: int = 1) -> list:
+    """Блоки документа: (вид, текст). Виды: title, p, h (заголовок жирным), table, img."""
+    dist = "50" if edition == 1 else "60"
+    b = [("title", "ТЕСТОВЫЙ ДОКУМЕНТ ДЛЯ ПРОВЕРКИ ПРОГРАММЫ (НЕ НОРМАТИВ)"),
+         ("p", "Склады нефтепродуктов. Требования (вымышленный текст)"),
+         ("h", "1 Область применения"),
+         ("p", "1.1 Настоящий документ устанавливает требования к складам нефтепродуктов и ГСМ. " + FILL),
+         ("p", "1.2 Документ разработан в развитие СП РК 2.02-101-2014 и ГОСТ 12.1.004-91. " + FILL * 2),
+         ("h", "2 Нормативные ссылки"),
+         ("p", REFS_TEXT),
+         ("h", "3 Общие положения")]
+    b += [("p", f"3.{i} Положение номер {i} общего раздела. " + FILL * 3) for i in range(1, 9)]
+    b += [("h", "4 Размещение"),
+          ("p", "4.1 Склады следует размещать с подветренной стороны по отношению к жилой застройке. " + FILL * 2),
+          ("p", "4.2 Расстояния"),
+          ("p", f"4.2.3 Противопожарные расстояния от резервуаров склада до зданий вахтового посёлка "
+                f"принимаются не менее {dist} м, до автомобильных дорог — не менее 1,5 м от бровки. "
+                f"Расстояния определяются по таблице 1.")]
+    if edition == 2:
+        b.append(("p", "4.2.4 Расстояние до площадок хранения б/у оборудования принимается не менее 15 м."))
+    b += [("p", "Таблица 1 – Противопожарные расстояния (вымышленные значения)"),
+          ("table", dist),
+          ("h", "5 Расчёты"),
+          ("p", "5.1 Расчётный тепловой поток определяется по формуле:"),
+          ("img", "formula"),
+          ("p", "где k — коэффициент теплопередачи; F — площадь поверхности; η — коэффициент полезного действия."),
+          ("p", "5.2 Дополнительные требования к размещению резервуаров приведены во вставке:"),
+          ("img", "scan")]
+    if edition == 1:
+        b.append(("p", "5.3 Этот пункт будет исключён во второй редакции. " + FILL))
+    b.append(("h", "6 Требования к молниезащите"))
+    num = "6.1" if edition == 1 else "6.2"
+    b.append(("p", f"{num} Резервуары склада должны быть защищены от прямых ударов молнии и вторичных "
+                   f"проявлений. " + FILL))
+    b += [("p", f"6.{i} Требование по заземлению номер {i}: сопротивление растеканию тока определяется "
+                f"расчётом. " + FILL * 2) for i in range(3, 9)]
+    b += [("h", "Приложение А (обязательное)"),
+          ("p", "А.1 Перечень исходных данных для проектирования складов ГСМ. " + FILL)]
+    return b
+
+
+# ---------------------------------------------------------------------------
+# Картинки: формула и «скан-вставка» с текстом (для проверки OCR)
+# ---------------------------------------------------------------------------
+def png_of_html(html: str, width: float, height: float, dpi: int = 200, noise: int = 0) -> bytes:
+    d = pymupdf.open()
+    page = d.new_page(width=width, height=height)
+    page.insert_htmlbox(page.rect + (4, 4, -4, -4), html)
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+    rnd = random.Random(1)
+    for _ in range(noise):                         # немного «грязи», как на настоящем скане
+        pix.set_pixel(rnd.randrange(pix.width), rnd.randrange(pix.height), (rnd.choice((120, 200)),))
+    return pix.tobytes("png")
+
+
+def images() -> dict:
+    formula = png_of_html("<p style='font-size:16pt'><i>Q</i> = <i>k</i> · <i>F</i> · "
+                          "(<i>t</i><sub>в</sub> − <i>t</i><sub>н</sub>) · η</p>", 260, 40)
+    scan = png_of_html("<p style='font-size:14pt; line-height:1.5'>" + "<br>".join(SCAN_LINES) + "</p>",
+                       430, 92, noise=2500)
+    return {"formula": formula, "scan": scan}
+
+
+# ---------------------------------------------------------------------------
+# PDF
+# ---------------------------------------------------------------------------
+def _esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def blocks_html(blocks) -> str:
+    out = []
+    for kind, text in blocks:
+        if kind == "title":
+            out.append(f"<p><b>{_esc(text)}</b></p>")
+        elif kind == "h":
+            out.append(f"<p style='margin-top:6pt'><b>{_esc(text)}</b></p>")
+        elif kind == "table":
+            rows = "".join("<tr>" + "".join(f"<td>{_esc(c.format(dist=text))}</td>" for c in r) + "</tr>"
+                           for r in TABLE_ROWS)
+            out.append("<table><tr><th>Объект</th><th>Расстояние, м</th><th>Примечание</th></tr>"
+                       + rows + "</table>")
+        elif kind == "img":
+            width = 200 if text == "formula" else 420
+            out.append(f"<p><img src='{text}.png' width='{width}'></p>")
+        else:
+            out.append(f"<p>{_esc(text)}</p>")
+    return "\n".join(out)
+
+
+def stamp_page(page, number: int, header: str = HEADER) -> None:
+    """Колонтитулы: одинаковая шапка и номер страницы внизу."""
+    page.insert_htmlbox(pymupdf.Rect(62, 26, 540, 44), f"<p style='font-size:9pt'>{_esc(header)}</p>")
+    page.insert_htmlbox(pymupdf.Rect(62, A4.height - 44, 540, A4.height - 26),
+                        f"<p style='font-size:9pt; text-align:right'>Страница {number}</p>")
+
+
+def story_pdf(html: str, imgs: dict | None = None, header: str = HEADER) -> pymupdf.Document:
+    arch = pymupdf.Archive()
+    for name, data in (imgs or {}).items():
+        arch.add(data, f"{name}.png")
+    buf = io.BytesIO()
+    story = pymupdf.Story(html=html, user_css=CSS, archive=arch)
+    writer = pymupdf.DocumentWriter(buf)
+    more = True
+    while more:
+        dev = writer.begin_page(A4)
+        more, _ = story.place(BODY)
+        story.draw(dev)
+        writer.end_page()
+    writer.close()
+    doc = pymupdf.open("pdf", buf.getvalue())
+    for i, page in enumerate(doc, 1):
+        stamp_page(page, i, header)
+    return doc
+
+
+def build_main_pdf(path: Path, edition: int = 1, imgs: dict | None = None) -> None:
+    doc = story_pdf(blocks_html(main_blocks(edition)), imgs or images())
+    doc.save(path)
+
+
+def build_scan_pdf(src: Path, path: Path, pages: int = 3, dpi: int = 200) -> None:
+    """Полностью сканированная копия: только картинки, без текстового слоя."""
+    s = pymupdf.open(src)
+    out = pymupdf.open()
+    for page in list(s)[:pages]:
+        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+        p = out.new_page(width=page.rect.width, height=page.rect.height)
+        p.insert_image(p.rect, stream=pix.tobytes("jpg", jpg_quality=75))
+    out.save(path)
+
+
+def build_hyphen_pdf(path: Path) -> None:
+    """Перенос слова на следующую строку и номер пункта отдельным блоком."""
+    d = pymupdf.open()
+    page = d.new_page()
+
+    def line(x0, y, x1, text):
+        page.insert_htmlbox(pymupdf.Rect(x0, y - 12, x1, y + 6), f"<p style='font-size:11pt'>{text}</p>")
+    line(72, 100, 98, "7.1")
+    line(100, 100, 540, "Противопожарные мероприятия на складе")
+    line(72, 116, 540, "должны обеспечивать безопасность и включать противопо-")
+    line(72, 132, 540, "жарные разрывы между резервуарами.")
+    line(72, 156, 540, "7.2 Второй пункт про молниезащиту и заземление резервуаров.")
+    d.save(path)
+
+
+def build_long_pdf(path: Path, pages: int = 35) -> None:
+    """Длинный документ: ровно `pages` страниц, на каждой — раздел с двумя пунктами."""
+    d = pymupdf.open()
+    for i in range(1, pages + 1):
+        page = d.new_page(width=A4.width, height=A4.height)
+        html = (f"<p><b>{i} Раздел номер {i}</b></p>"
+                f"<p>{i}.1 Требование раздела {i} к проездам и площадкам. {FILL * 2}</p>"
+                f"<p>{i}.2 Требование раздела {i} к освещению территории. {FILL}</p>")
+        if i == 17:
+            html += "<p>17.3 Уникальная фраза для поиска: светоотражающая разметка проездов.</p>"
+        page.insert_htmlbox(BODY, html, css=CSS)
+        stamp_page(page, i, "ТЕСТ 9.99-998-2026 (длинный тестовый документ)")
+    d.save(path)
+
+
+def build_blank_pdf(path: Path) -> None:
+    d = pymupdf.open()
+    d.new_page()
+    d.save(path)
+
+
+def build_password_pdf(path: Path) -> None:
+    d = pymupdf.open()
+    page = d.new_page()
+    page.insert_htmlbox(BODY, "<p>1.1 Этот файл защищён паролем на открытие.</p>")
+    d.save(path, encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="owner-test", user_pw="user-test")
+
+
+def build_broken_pdf(path: Path) -> None:
+    path.write_bytes(b"This is not a PDF file. " * 20)
+
+
+# ---------------------------------------------------------------------------
+# DOCX и TXT
+# ---------------------------------------------------------------------------
+def _page_field(paragraph) -> None:
+    fld = OxmlElement("w:fldSimple")
+    fld.set(qn("w:instr"), "PAGE")
+    r = OxmlElement("w:r")
+    t = OxmlElement("w:t")
+    t.text = "1"
+    r.append(t)
+    fld.append(r)
+    paragraph._p.append(fld)
+
+
+def build_docx(path: Path, edition: int = 1, imgs: dict | None = None) -> None:
+    imgs = imgs or images()
+    d = docx.Document()
+    sec = d.sections[0]
+    sec.top_margin = sec.bottom_margin = Cm(2)
+    sec.header.paragraphs[0].text = HEADER
+    fp = sec.footer.paragraphs[0]
+    fp.text = "Страница "
+    _page_field(fp)
+    d.styles["Normal"].font.size = Pt(11)
+    for kind, text in main_blocks(edition):
+        if kind == "table":
+            t = d.add_table(rows=1, cols=3)
+            t.style = "Table Grid"
+            for c, h in zip(t.rows[0].cells, ("Объект", "Расстояние, м", "Примечание")):
+                c.text = h
+            for row in TABLE_ROWS:
+                for c, v in zip(t.add_row().cells, row):
+                    c.text = v.format(dist=text)
+        elif kind == "img":
+            d.add_picture(io.BytesIO(imgs[text]), width=Cm(7 if text == "formula" else 15))
+        else:
+            r = d.add_paragraph().add_run(text)
+            r.bold = kind in ("title", "h")
+    d.save(path)
+
+
+TXT_CP1251 = f"""{DESIG} (текстовая версия в кодировке Windows-1251)
+
+1 Общие положения
+1.1 Текстовый файл в кодировке Windows-1251 должен читаться без искажений: ёлка, щётка, объём, подъезд.
+1.2 Для проверки перечня ссылок упомянут СН РК 3.02-07-2014.
+"""
+
+
+def build_txt_cp1251(path: Path) -> None:
+    path.write_bytes(TXT_CP1251.replace("\n", "\r\n").encode("cp1251"))
+
+
+# ---------------------------------------------------------------------------
+# Вся тестовая библиотека
+# ---------------------------------------------------------------------------
+def build_library(root: Path) -> dict:
+    """
+    root/library — что индексируется; root/diff — две редакции для сравнения.
+    Возвращает словарь путей.
+    """
+    root = Path(root)
+    lib, diff = root / "library", root / "diff"
+    for p in (lib / "Пожарная безопасность", lib / "Ошибки", diff):
+        p.mkdir(parents=True, exist_ok=True)
+    imgs = images()
+    main_pdf = lib / "Пожарная безопасность" / f"{DESIG}.pdf"
+    build_main_pdf(main_pdf, 1, imgs)
+    build_docx(lib / "ТЕСТ docx-версия.docx", 1, imgs)
+    build_scan_pdf(main_pdf, lib / "ТЕСТ скан 3 стр.pdf")
+    build_hyphen_pdf(lib / "ТЕСТ переносы.pdf")
+    build_long_pdf(lib / "ТЕСТ 35 страниц.pdf")
+    build_txt_cp1251(lib / "ТЕСТ кодировка 1251.txt")
+    build_blank_pdf(lib / "Ошибки" / "ТЕСТ пустой.pdf")
+    build_password_pdf(lib / "Ошибки" / "ТЕСТ с паролем.pdf")
+    build_broken_pdf(lib / "Ошибки" / "ТЕСТ битый.pdf")
+    build_main_pdf(diff / "old.pdf", 1, imgs)
+    build_main_pdf(diff / "new.pdf", 2, imgs)
+    return {"root": root, "library": lib, "main_pdf": main_pdf,
+            "old": diff / "old.pdf", "new": diff / "new.pdf"}
+
+
+if __name__ == "__main__":
+    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("test_lib")
+    paths = build_library(target)
+    files = sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file())
+    print("Готово:", target.resolve())
+    for f in files:
+        print("  ", f)

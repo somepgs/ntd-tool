@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="ntd-token" content="__NTD_TOKEN__">
+<title>Поиск по НТД</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="#/search"><img src="/static/favicon.svg" alt="" width="24" height="24"><span>Поиск по НТД</span></a>
+  <nav class="tabs" aria-label="Разделы">
+    <a href="#/search" data-tab="search">Поиск</a>
+    <a href="#/docs" data-tab="docs">Документы</a>
+    <a href="#/index" data-tab="index">Индекс</a>
+    <a href="#/tools" data-tab="tools">Сравнение и ссылки</a>
+    <a href="#/settings" data-tab="settings">Настройки</a>
+  </nav>
+  <div class="bar-status" id="barStatus" aria-live="polite"></div>
+  <div class="jobline" id="jobline" aria-hidden="true"></div>
+</header>
+<main id="view"></main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,9 @@
+# Библиотеки набора «Поиск по НТД».
+# Нужен Python 3.11–3.14: под Python 3.15 пока нет onnxruntime, а его требует PyMuPDF 2.x.
+# Установка (в терминале VS Code, из папки набора):
+#     pymanager exec "-V:3.14" -m venv --clear .venv
+#     .venv\Scripts\python -m pip install -r requirements.txt
+pymupdf>=2.2,<3             # PDF: текст с координатами, таблицы, картинки, OCR (Tesseract встроен), картинки страниц
+snowballstemmer>=3.0,<4     # русская морфология: «склада», «складов» → «склад»
+openpyxl>=3.1,<4            # Excel: таблицы из НТД, реестр статусов, перечень ссылок
+python-docx>=1.2,<2         # чтение DOCX

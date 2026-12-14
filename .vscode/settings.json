@@ -1,0 +1,21 @@
+{
+  // Настройки только для этой папки
+  "files.encoding": "utf8",
+  "editor.wordWrap": "on",
+  "files.exclude": {
+    "**/__pycache__": true,
+    "ntd_index.sqlite-wal": true,
+    "ntd_index.sqlite-shm": true
+  },
+  "search.exclude": {
+    "**/.venv": true,
+    "results": true,
+    "tables": true,
+    "tessdata": true
+  },
+  "files.watcherExclude": {
+    "**/.venv/**": true,
+    "**/results/**": true,
+    "**/tables/**": true
+  }
+}

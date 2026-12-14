@@ -1,0 +1,212 @@
+# -*- coding: utf-8 -*-
+"""
+ntd_check.py — проверка установки
+=================================
+
+Запуск:
+    python ntd_check.py                     — проверить всё
+    python ntd_check.py --download-tessdata best — заменить файлы языков OCR в папке tessdata
+        на более точные (и в 2–3 раза более медленные) модели tessdata_best; «fast» — вернуть
+        быстрые модели, которые идут в комплекте. Нужен доступ к raw.githubusercontent.com.
+
+Проверяется: версия Python, библиотеки, полнотекстовый поиск SQLite (FTS5), config.ini,
+папка с нормативами, файлы языков OCR (и пробное распознавание), индекс и реестр.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+from ntd_common import (TOOL_DIR, fts5_available, find_tessdata, latest_indexed, load_settings, ocr_plan,
+                        setup_console)
+
+OK, BAD, WARN = "  [ OK ]", "  [НЕТ ]", "  [ !! ]"
+TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_{variant}/main/{lang}.traineddata"
+PIP_HINT = "    → в терминале VS Code: python -m pip install -r requirements.txt"
+
+
+VENV_HINT = ("    → создайте окружение на Python 3.14 (в терминале VS Code, в папке программы):\n"
+             "        pymanager install 3.14\n"
+             "        pymanager exec \"-V:3.14\" -m venv --clear .venv\n"
+             "        .venv\\Scripts\\python -m pip install -r requirements.txt")
+
+
+def python_version_status(v):
+    """(метка, подсказка) для версии Python. Проверено на 3.11–3.14."""
+    if v < (3, 11):
+        return BAD, "    → нужен Python 3.11–3.14 (PyMuPDF 2.x не работает на версиях ниже 3.11)\n" + VENV_HINT
+    if v >= (3, 15):
+        return WARN, ("    → версия новее проверенных (3.11–3.14): для неё могут ещё не выйти пакеты,\n"
+                      "      нужные PyMuPDF (например, onnxruntime). Если библиотеки не ставятся —\n" + VENV_HINT)
+    return OK, ""
+
+
+def download_tessdata(st, variant: str) -> None:
+    target = TOOL_DIR / "tessdata"
+    target.mkdir(exist_ok=True)
+    langs = [x.strip() for x in st.ocr_languages.split("+") if x.strip()]
+    for lang in langs:
+        dst = target / f"{lang}.traineddata"
+        url = TESSDATA_URL.format(variant=variant, lang=lang)
+        print(f"  Скачиваю {url} …", flush=True)
+        try:
+            tmp = dst.with_suffix(".part")
+            with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+                while True:
+                    block = r.read(1 << 20)
+                    if not block:
+                        break
+                    f.write(block)
+            tmp.replace(dst)
+            print(f"{OK} {dst.name}: {dst.stat().st_size / 1e6:.1f} МБ")
+        except Exception as e:
+            print(f"{BAD} не удалось скачать {lang}: {e}")
+            print(f"    → скачайте вручную (например, дома) по ссылке выше и положите файл в {target}")
+
+
+def ocr_selftest(langs: str, tessdata: str) -> str:
+    """Пробное распознавание: рисуем строку текста и распознаём её."""
+    import pymupdf
+    doc = pymupdf.open()
+    page = doc.new_page(width=420, height=80)
+    fonts = [Path(r"C:\Windows\Fonts\arial.ttf"), Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")]
+    font = next((f for f in fonts if f.exists()), None)
+    if font and "rus" in langs:
+        page.insert_font(fontname="F0", fontfile=str(font))
+        page.insert_text((20, 50), "Проверка OCR 2026", fontname="F0", fontsize=22)
+        expect = ("Проверка", "2026")
+    else:
+        page.insert_text((20, 50), "OCR test 2026", fontname="helv", fontsize=22)
+        expect = ("test", "2026")
+    pix = page.get_pixmap(dpi=300)
+    data = pix.pdfocr_tobytes(language=langs, tessdata=tessdata)
+    with pymupdf.open("pdf", data) as od:
+        text = od[0].get_text().strip()
+    ok = all(e.lower() in text.lower() for e in expect)
+    return ("OK", text) if ok else ("FAIL", text)
+
+
+def main(argv=None) -> int:
+    setup_console()
+    ap = argparse.ArgumentParser(description="Проверка установки набора «Поиск по НТД».")
+    ap.add_argument("--download-tessdata", choices=["fast", "best"],
+                    help="скачать файлы языков OCR в папку tessdata: fast — быстрые, best — точнее, но медленнее")
+    ap.add_argument("--config", help="другой файл настроек вместо config.ini")
+    args = ap.parse_args(argv)
+    st = load_settings(args.config)
+    problems = 0
+
+    print("\n1. Python")
+    v = sys.version_info
+    level, hint = python_version_status(tuple(v[:2]))
+    print(f"{level} Python {v.major}.{v.minor}.{v.micro}: {sys.executable}")
+    if hint:
+        print(hint)
+    if level == BAD:
+        problems += 1
+    in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+    print(f"{OK if in_venv else WARN} виртуальное окружение: {'да (' + sys.prefix + ')' if in_venv else 'нет'}")
+    if not in_venv:
+        print("    → рекомендуется окружение .venv на Python 3.14 (README, шаги 2 и 4):\n" + VENV_HINT.split("\n", 1)[1])
+
+    print("\n2. Библиотеки")
+    from importlib import metadata
+    for mod, name in (("pymupdf", "PyMuPDF"), ("snowballstemmer", "snowballstemmer"),
+                      ("openpyxl", "openpyxl"), ("docx", "python-docx")):
+        try:
+            __import__(mod)
+            try:
+                ver = metadata.version(name)
+            except metadata.PackageNotFoundError:
+                ver = ""
+            print(f"{OK} {name} {ver}")
+        except ImportError:
+            print(f"{BAD} {name} не установлена")
+            print(PIP_HINT)
+            problems += 1
+
+    print("\n3. Полнотекстовый поиск SQLite (FTS5)")
+    if fts5_available():
+        print(f"{OK} FTS5 есть")
+    else:
+        print(f"{BAD} FTS5 нет — нужен Python с python.org или из Microsoft Store")
+        problems += 1
+
+    print("\n4. Настройки")
+    print(f"{OK if st.config_path.exists() else BAD} файл настроек: {st.config_path}")
+    if not st.library:
+        print(f"{BAD} папка с нормативами не указана (строка library = … в config.ini)")
+        problems += 1
+    for lib in st.library:
+        if lib.is_dir():
+            counts = {}
+            for dirpath, _d, names in os.walk(lib):
+                for nm in names:
+                    ext = os.path.splitext(nm)[1].lower()
+                    if ext in st.extensions and not nm.startswith("~$"):
+                        counts[ext] = counts.get(ext, 0) + 1
+            desc = ", ".join(f"{k[1:].upper()}: {n}" for k, n in sorted(counts.items())) or "подходящих файлов нет"
+            print(f"{OK} {lib} — {desc}")
+        else:
+            print(f"{BAD} папка не найдена: {lib}")
+            print("    → исправьте путь в config.ini (строка library = …)")
+            problems += 1
+
+    print("\n5. OCR (распознавание сканов)")
+    if args.download_tessdata:
+        download_tessdata(st, args.download_tessdata)
+    td, langs = find_tessdata(st)
+    print(f"{OK if td else WARN} файлы языков: {td or 'не найдены'}" + (f" ({', '.join(langs)})" if langs else ""))
+    on, use, tessdata, note = ocr_plan(st)
+    print(f"{OK if on else WARN} {note}")
+    if on:
+        try:
+            res, text = ocr_selftest(use, tessdata)
+            print(f"{OK if res == 'OK' else WARN} пробное распознавание: «{text}»")
+        except Exception as e:
+            print(f"{BAD} пробное распознавание не удалось: {e}")
+            problems += 1
+    else:
+        print("    → без OCR сканы и картинки-вставки не попадут в поиск. Как включить — README, раздел «OCR».")
+        print("      Файлы языков идут в комплекте в папке tessdata; скачать заново: python ntd_check.py --download-tessdata fast")
+
+    print("\n6. Индекс и реестр")
+    if st.index_db.exists():
+        import sqlite3
+        con = sqlite3.connect(st.index_db)
+        try:
+            nd = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            nc = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            last = latest_indexed(con)
+            print(f"{OK} индекс: документов {nd}, фрагментов {nc}; последнее обновление: {last or '—'}")
+        except sqlite3.Error as e:
+            print(f"{WARN} индекс повреждён или старый ({e}) → python ntd_index.py --force")
+        con.close()
+    else:
+        print(f"{WARN} индекса ещё нет → запустите индексацию: python ntd_index.py")
+    print(f"{OK if st.registry.exists() else WARN} реестр статусов: "
+          f"{st.registry if st.registry.exists() else 'появится после первой индексации'}")
+
+    print("\n7. Окно программы")
+    web = TOOL_DIR / "web" / "index.html"
+    print(f"{OK if web.exists() else BAD} файлы окна: {web.parent}")
+    if not web.exists():
+        print("    → распакуйте архив заново: папка web должна лежать рядом со скриптами")
+        problems += 1
+    if os.name == "nt":
+        pw = Path(sys.executable).with_name("pythonw.exe")
+        print(f"{OK if pw.exists() else WARN} запуск без консоли (pythonw.exe): {pw if pw.exists() else 'не найден'}")
+        edge = [Path(b) / r"Microsoft\Edge\Application\msedge.exe" for b in
+                (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")) if b]
+        has_edge = any(e.exists() for e in edge)
+        print(f"{OK if has_edge else WARN} Microsoft Edge: {'есть — окно откроется как программа' if has_edge else 'не найден — окно откроется в браузере по умолчанию'}")
+
+    print("\n" + ("Всё готово к работе." if not problems else f"Найдено проблем: {problems}. Исправьте пункты [НЕТ ]."))
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

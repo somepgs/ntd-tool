@@ -1,0 +1,12 @@
+{
+  // Рекомендуемые расширения. При открытии папки VS Code предложит их установить
+  // (или: панель «Расширения» → в поиске набрать @recommended).
+  "recommendations": [
+    "ms-python.python",              // Python: запуск и отладка скриптов
+    "ms-python.vscode-pylance",      // подсказки и проверка кода Python
+    "ms-python.debugpy",             // отладчик Python
+    "ms-python.vscode-python-envs",  // Python Environments: виртуальные окружения и пакеты
+    "ms-ceintl.vscode-language-pack-ru", // интерфейс VS Code на русском (по желанию)
+    "usernamehw.errorlens"           // ошибки в коде показываются прямо в строке (по желанию)
+  ]
+}

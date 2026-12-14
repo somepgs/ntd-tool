@@ -1,0 +1,178 @@
+# -*- coding: utf-8 -*-
+"""
+ntd_refs.py — на какие документы ссылаются нормативы из вашей библиотеки
+========================================================================
+
+Запуск:
+    python ntd_refs.py                — по всей библиотеке
+    python ntd_refs.py --doc "2.04"   — только по документам, в имени которых есть «2.04»
+
+Результат — Excel в папке results, три листа:
+  «Сводка»        — каждое найденное обозначение (СП РК, СН РК, СТ РК, ГОСТ, СНиП, ПУЭ, ТР ТС,
+                    законы, кодексы, приказы, постановления): сколько раз и где упомянуто, есть ли
+                    такой файл в библиотеке, статус из реестра и пометка «проверить применимость
+                    в РК» для российских, советских и межгосударственных документов;
+  «Упоминания»    — каждое упоминание: документ, страница, пункт, текст вокруг;
+  «По документам» — на что ссылается каждый документ.
+
+Обозначения находятся по шаблонам: возможны пропуски и ошибки, особенно в тексте после OCR.
+Пометка о применимости — подсказка по виду обозначения, а не вывод о статусе документа.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from collections import OrderedDict
+from pathlib import Path
+
+from ntd_common import (NtdError, connect_db, designation_base, find_designations, load_settings,
+                        norm_name_for_match, now_stamp, open_file, read_registry, setup_console, status_info)
+
+NOT_FILES = ("Закон РК", "Кодекс РК", "Приказ", "Постановление")
+
+
+def main(argv=None) -> int:
+    setup_console()
+    ap = argparse.ArgumentParser(description="Перечень документов, на которые ссылается библиотека НТД.")
+    ap.add_argument("-d", "--doc", help="только документы с этим текстом в имени/обозначении")
+    ap.add_argument("--no-open", action="store_true", help="не открывать Excel автоматически")
+    ap.add_argument("--config", help="другой файл настроек вместо config.ini")
+    args = ap.parse_args(argv)
+
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        raise NtdError("Не установлена библиотека openpyxl: python -m pip install -r requirements.txt")
+
+    st = load_settings(args.config)
+    con = connect_db(st)
+    reg = read_registry(st)
+    docs = {r["id"]: dict(r) for r in con.execute("SELECT id, relpath, name, title FROM docs")}
+    if args.doc:
+        f = args.doc.casefold()
+        ids = {i for i, d in docs.items() if f in f"{d['relpath']} {d['title'] or ''}".casefold()}
+        if not ids:
+            print(f"Документ «{args.doc}» не найден в индексе.")
+            return 1
+    else:
+        ids = set(docs)
+
+    def confirmed_designation(d) -> str:
+        """Обозначение, подтверждённое вами в реестре (без пометки «(авто)»)."""
+        v = (reg.get(d["relpath"].lower()) or {}).get("designation", "")
+        return "" if v.endswith("(авто)") else v
+
+    # сопоставление — по имени файла и подтверждённому обозначению (автоопределённому не доверяем)
+    library = [(norm_name_for_match(Path(d["name"]).stem + " " + confirmed_designation(d)), d)
+               for d in docs.values()]
+
+    mentions = []
+    for row in con.execute("SELECT doc_id, page, clause, kind, text FROM chunks ORDER BY doc_id, seq"):
+        if row["doc_id"] not in ids:
+            continue
+        src = docs[row["doc_id"]]
+        own = norm_name_for_match(Path(src["name"]).stem + " " + confirmed_designation(src))
+        flat = re.sub(r"\s+", " ", row["text"])
+        for desig, kind, flag, a, b in find_designations(row["text"]):
+            if desig.upper() in own:
+                continue                       # документ упоминает сам себя
+            mentions.append({"doc": src, "page": row["page"], "clause": row["clause"], "ocr": row["kind"] == "ocr",
+                             "desig": desig, "kind": kind, "flag": flag,
+                             "ctx": ("…" if a > 90 else "") + flat[max(0, a - 90): b + 90] + ("…" if b + 90 < len(flat) else "")})
+    con.close()
+    if not mentions:
+        print("Ссылок на документы не найдено.")
+        return 0
+
+    summary = OrderedDict()
+    for m in sorted(mentions, key=lambda m: (m["kind"], m["desig"].upper())):
+        s = summary.setdefault(m["desig"].upper(), {"desig": m["desig"], "kind": m["kind"], "flag": m["flag"],
+                                                     "n": 0, "docs": OrderedDict()})
+        s["n"] += 1
+        s["docs"][m["doc"]["relpath"]] = 1
+    for key, s in summary.items():
+        if s["kind"] in NOT_FILES:
+            s["lib"], s["status"] = "—", ""
+            continue
+        exact = [d for name, d in library if key in name]
+        if exact:
+            s["lib"] = "есть: " + "; ".join(d["relpath"] for d in exact[:3])
+            s["status"] = status_info(reg.get(exact[0]["relpath"].lower()))[1]
+            continue
+        base = designation_base(key)
+        other = [d for name, d in library if base != key and base in name]
+        s["lib"] = ("другая редакция?: " + "; ".join(d["relpath"] for d in other[:3])) if other else "нет в библиотеке"
+        s["status"] = ""
+
+    wb = openpyxl.Workbook()
+    head_fill = PatternFill("solid", fgColor="DDEBF7")
+    warn_fill = PatternFill("solid", fgColor="FFF1D6")
+
+    def sheet(ws, headers, rows, widths):
+        ws.append(headers)
+        for c in ws[1]:
+            c.font, c.fill = Font(bold=True), head_fill
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+        for r in rows:
+            ws.append(r)
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        for row in ws.iter_rows(min_row=2):
+            for c in row:
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+
+    ws = wb.active
+    ws.title = "Сводка"
+    sheet(ws, ["Обозначение (как найдено)", "Тип", "Упоминаний", "В скольких документах", "В каких документах",
+               "Есть в библиотеке", "Статус по реестру", "Пометка для проверки"],
+          [[s["desig"], s["kind"], s["n"], len(s["docs"]), "\n".join(list(s["docs"])[:15]), s["lib"],
+            s["status"], s["flag"]] for s in summary.values()],
+          (34, 14, 12, 12, 50, 40, 24, 46))
+    for row in ws.iter_rows(min_row=2):
+        if row[7].value:
+            row[7].fill = warn_fill
+    ws2 = wb.create_sheet("Упоминания")
+    sheet(ws2, ["Документ (файл)", "Стр.", "Пункт", "Найденное обозначение", "Тип", "Текст вокруг", "Источник текста"],
+          [[m["doc"]["relpath"], m["page"] or "", m["clause"], m["desig"], m["kind"], m["ctx"],
+            "OCR — сверить" if m["ocr"] else "текстовый слой"] for m in mentions],
+          (44, 7, 14, 30, 14, 90, 16))
+    ws3 = wb.create_sheet("По документам")
+    by_doc = OrderedDict()
+    for m in mentions:
+        by_doc.setdefault(m["doc"]["relpath"], OrderedDict())[m["desig"]] = m["kind"]
+    sheet(ws3, ["Документ (файл)", "Ссылается на", "Тип"],
+          [[rel, d, k] for rel, refs in by_doc.items() for d, k in refs.items()], (50, 40, 16))
+    ws.cell(row=ws.max_row + 2, column=1,
+            value="Обозначения найдены автоматически по шаблонам: возможны пропуски и ошибки. Пометка о "
+                  "применимости — подсказка по виду обозначения, а не вывод о статусе документа.").font = Font(italic=True)
+
+    st.results_dir.mkdir(parents=True, exist_ok=True)
+    out = st.results_dir / f"ссылки_на_документы_{now_stamp()}.xlsx"
+    wb.save(out)
+
+    print(f"Упоминаний: {len(mentions)}, разных обозначений: {len(summary)}, "
+          f"документов просмотрено: {len(ids)}.\n")
+    for s in list(summary.values())[:40]:
+        line = f"  {s['desig']:<36} {s['n']:>3} упом. в {len(s['docs'])} док. — {s['lib']}"
+        if s["flag"]:
+            line += f"  [{s['flag']}]"
+        print(line)
+    if len(summary) > 40:
+        print(f"  … всего {len(summary)} — полностью в Excel.")
+    print(f"\nExcel: {out}")
+    if st.open_report and not args.no_open:
+        open_file(out)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except NtdError as e:
+        print(f"\n{e}")
+        sys.exit(1)

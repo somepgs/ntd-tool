@@ -1,0 +1,8 @@
+# Пакетные файлы Windows хранятся как есть, с переводами строк CRLF (так их ждёт cmd.exe)
+*.cmd -text
+*.bat -text
+
+# Двоичные файлы
+*.traineddata binary
+*.ico binary
+*.png binary

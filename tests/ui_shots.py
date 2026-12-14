@@ -1,0 +1,85 @@
+# -*- coding: utf-8 -*-
+"""
+Скриншоты окна программы на тестовой библиотеке — чтобы проверить интерфейс глазами.
+
+    python -m pip install playwright      # один раз; браузер не скачивается — берётся Chrome
+    python tests/ui_shots.py              # картинки — в tests/_shots/ (в git не попадают)
+
+Chrome ищется по переменной CHROME_PATH (в облачной сессии Claude Code она задана),
+иначе — браузер, установленный самой Playwright. Ошибки JavaScript на странице печатаются.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import quote
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent), str(HERE)]
+
+from conftest import run_tool, write_config  # noqa: E402
+from make_test_docs import build_library  # noqa: E402
+from test_web import start_server, stop_server  # noqa: E402
+
+PAGES = [  # (имя файла, адрес внутри окна, ширина окна)
+    ("search", "#/search?q=" + quote("противопожарные расстояния"), 1440),
+    ("search_regex", "#/search?mode=re&q=" + quote(r"не менее \d+ м"), 1440),
+    ("search_narrow", "#/search?q=" + quote("резервуары"), 1100),
+    ("docs", "#/docs", 1440),
+    ("index", "#/index", 1440),
+    ("tools", "#/tools", 1440),
+    ("settings", "#/settings", 1440),
+]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", default=str(HERE / "_shots"), help="куда сохранить картинки")
+    ap.add_argument("--only", help="снять только страницы, в имени которых есть этот текст")
+    args = ap.parse_args()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("Нужна Playwright:  python -m pip install playwright")
+        return 1
+    import os
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="ntd_ui_"))
+    lib = build_library(tmp)
+    cfg = write_config(tmp / "config.ini", lib["library"], tmp)
+    print("Индексация тестовой библиотеки…", flush=True)
+    rc, log = run_tool("ntd_index.py", "--config", cfg)
+    if rc not in (0, 2):
+        print(log)
+        return 1
+    app = start_server(cfg)
+    errors = []
+    try:
+        with sync_playwright() as p:
+            chrome = os.environ.get("CHROME_PATH")
+            browser = p.chromium.launch(executable_path=chrome) if chrome else p.chromium.launch()
+            for name, frag, width in PAGES:
+                if args.only and args.only not in name:
+                    continue
+                page = browser.new_page(viewport={"width": width, "height": 900}, device_scale_factor=1)
+                page.on("pageerror", lambda e, n=name: errors.append(f"{n}: {e}"))
+                page.on("console", lambda m, n=name: m.type == "error" and errors.append(f"{n}: {m.text}"))
+                page.goto(f"http://127.0.0.1:{app.port}/{frag}", wait_until="load")
+                page.wait_for_timeout(1500)      # «тишины» в сети не бывает: окно постоянно шлёт сигнал «я открыто»
+                path = out / f"{name}.png"
+                page.screenshot(path=str(path), full_page=True)
+                print(f"  {path}")
+                page.close()
+            browser.close()
+    finally:
+        stop_server(app)
+    for e in errors:
+        print("Ошибка на странице:", e)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

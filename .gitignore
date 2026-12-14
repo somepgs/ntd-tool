@@ -1,0 +1,30 @@
+# Окружение и кэш Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Личные настройки и данные пользователя — в репозиторий не попадают
+config.ini
+ntd_index.sqlite
+ntd_index.sqlite-*
+results/
+tables/
+index_log.txt
+ntd_web.log
+.ntd_web.json
+~$*
+
+# Документы не храним: репозиторий публичный. Тестовые документы создаёт tests/make_test_docs.py
+*.pdf
+*.doc
+*.docx
+*.xls
+*.xlsx
+*.dwg
+
+# Артефакты разработки
+tests/_shots/
+test_lib/

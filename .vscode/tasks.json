@@ -1,0 +1,163 @@
+{
+  // Запуск: Ctrl+Shift+P → «Tasks: Run Task» (по-русски «Задачи: Запустить задачу») → выбрать «НТД …».
+  // Ctrl+Shift+B — сразу открыть окно программы.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "НТД. Открыть окно программы",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_web.py"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД. Создать ярлыки на рабочем столе и в меню «Пуск»",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_web.py", "--make-shortcut"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 0. Проверить установку",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_check.py"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 1. Обновить индекс (новые и изменённые файлы)",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_index.py"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 2. Поиск в терминале (интерактивно)",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_search.py"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true, "clear": true }
+    },
+    {
+      "label": "НТД 3. Поиск по запросу",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_search.py", "--", "${input:query}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 4. Поиск чисел и шаблонов (регулярное выражение)",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_search.py", "--doc", "${input:docOptional}", "--regex", "${input:regex}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 5. Показать пункт документа",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_search.py", "--doc", "${input:doc}", "--clause", "${input:clause}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 6. Список документов в индексе",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_search.py", "--list"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 7. Отчёт по документу (формулы-картинки, сканы, таблицы, пункты)",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_search.py", "--report", "${input:doc}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 8. Ссылки на другие документы (Excel)",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_refs.py", "--doc", "${input:docOptional}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 9. Сравнить две редакции документа",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_diff.py", "${input:oldFile}", "${input:newFile}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "НТД 10. Пересоздать индекс полностью",
+      "type": "process",
+      "command": "${command:python.interpreterPath}",
+      "args": ["ntd_index.py", "--force"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    }
+  ],
+  "inputs": [
+    {
+      "id": "query",
+      "type": "promptString",
+      "description": "Запрос. Примеры: противопожарное расстояние склад | \"категория помещения\" | склад ИЛИ хранилище -жилой | молниезащит*"
+    },
+    {
+      "id": "regex",
+      "type": "promptString",
+      "description": "Регулярное выражение. Пример: не менее\\s+\\d+(,\\d+)?\\s*м"
+    },
+    {
+      "id": "doc",
+      "type": "promptString",
+      "description": "Документ: часть имени файла или обозначения, например 2.02-101"
+    },
+    {
+      "id": "docOptional",
+      "type": "promptString",
+      "description": "Документ (часть имени) — или оставьте пустым, чтобы искать во всех",
+      "default": ""
+    },
+    {
+      "id": "clause",
+      "type": "promptString",
+      "description": "Номер пункта, например 4.2.3 (покажет и его подпункты)"
+    },
+    {
+      "id": "oldFile",
+      "type": "promptString",
+      "description": "Старая редакция: полный путь к файлу (Проводник → правый щелчок → «Копировать как путь»)"
+    },
+    {
+      "id": "newFile",
+      "type": "promptString",
+      "description": "Новая редакция: полный путь к файлу"
+    }
+  ]
+}

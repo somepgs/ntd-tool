@@ -1,0 +1,501 @@
+# -*- coding: utf-8 -*-
+"""
+ntd_search.py — поиск по индексу НТД
+====================================
+
+Запуск без параметров — интерактивный режим (вводите запросы один за другим):
+    python ntd_search.py
+
+Разовый запрос:
+    python ntd_search.py противопожарное расстояние склад
+    python ntd_search.py "\"категория помещения\" ИЛИ взрывопожароопасность"
+    python ntd_search.py --regex "не менее\\s+\\d+(,\\d+)?\\s*м" --doc "2.02"
+    python ntd_search.py --doc "СП РК 2.04" --clause 4.2.3     (показать пункт целиком)
+    python ntd_search.py --list                                  (список документов в индексе)
+    python ntd_search.py --report "СП РК 2.04"                   (отчёт: где формулы-картинки, сканы, таблицы)
+
+Результат: краткая выдача в терминале и HTML-отчёт (папка results): дословный текст
+фрагмента, документ, страница, номер пункта, статус документа из реестра, кнопка
+«Копировать цитату», картинка участка страницы оригинала с подсветкой найденных слов
+и ссылка, открывающая PDF на нужной странице.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import re
+import sqlite3
+import sys
+from collections import OrderedDict
+from pathlib import Path
+
+from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, NtdError,
+                        connect_db, doc_labels, highlight_ranges, load_settings, make_snippet, now_human, now_stamp,
+                        open_file, parse_query, pdf_link, read_registry, safe_filename, setup_console,
+                        spans_list, status_info, token_matcher)
+
+try:
+    import pymupdf
+except ImportError:
+    pymupdf = None
+
+HELP_TEXT = """
+Как писать запрос:
+  склад резервуар            все слова в одном пункте; окончания не важны (склада, складов…)
+  "категория помещения"      точная фраза подряд
+  склад ИЛИ хранилище        любое из слов
+  молниезащита -здание       исключить пункты со словом «здание»
+  молниезащит*               слова, начинающиеся так
+  док:"СП РК 2.04"           искать только в документах, где в имени/обозначении есть этот текст
+  п:4.2.3 док:"2.04"         показать пункт 4.2.3 (и подпункты) из документа
+  re: не менее\\s+\\d+\\s*м     регулярное выражение — числа, размеры, шаблоны
+  ?                          эта подсказка;  Enter на пустой строке — выход
+"""
+MARKER_RE = re.compile(r"\[(?:КАРТИНКА|ВСТАВКА-КАРТИНКА|ТАБЛИЦА|Таблица)[^\]]*\]")
+KIND_LABEL = {"ocr": "OCR — сверить с оригиналом", "table": "таблица"}
+
+
+# ---------------------------------------------------------------------------
+# Поиск
+# ---------------------------------------------------------------------------
+def doc_ids_for(con, filt: str):
+    if not filt:
+        return None
+    f = filt.casefold()
+    return [r["id"] for r in con.execute("SELECT id, relpath, title FROM docs")
+            if f in f"{r['relpath']} {r['title'] or ''}".casefold()]
+
+
+def run_search(con, q, limit: int, kind: str | None = None, ids=None):
+    """ids — список id документов (None — все); фильтр «док:» из запроса сужает его."""
+    fids = doc_ids_for(con, q.doc_filter)
+    if fids is not None:
+        ids = fids if ids is None else [i for i in ids if i in set(fids)]
+    if ids is not None and not ids:
+        return []
+    where, params = [], []
+    if ids is not None:
+        where.append(f"c.doc_id IN ({','.join('?' * len(ids))})")
+        params += ids
+    if kind:
+        where.append("c.kind = ?")
+        params.append(kind)
+    if q.clause:
+        where.append("(c.clause = ? OR c.clause LIKE ? OR c.clause LIKE ?)")
+        params += [q.clause, q.clause + ".%", q.clause + " /%"]
+    cols = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.text, c.spans, "
+            "d.path, d.relpath, d.name, d.title, d.ext")
+    if q.fts:
+        sql = (f"SELECT {cols}, bm25(chunks_fts) AS score FROM chunks_fts "
+               f"JOIN chunks c ON c.id = chunks_fts.rowid JOIN docs d ON d.id = c.doc_id "
+               f"WHERE chunks_fts MATCH ?" + "".join(" AND " + w for w in where) +
+               " ORDER BY score LIMIT ?")
+        rows = con.execute(sql, [q.fts] + params + [limit if q.regex is None else 20000])
+    else:
+        sql = (f"SELECT {cols}, 0 AS score FROM chunks c JOIN docs d ON d.id = c.doc_id" +
+               (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY d.relpath, c.seq")
+        rows = con.execute(sql, params)
+    hits = []
+    for r in rows:
+        if q.regex is not None and not q.regex.search(r["text"]):
+            continue
+        hits.append(dict(r))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def location(h) -> str:
+    parts = []
+    if h["page"]:
+        parts.append(f"стр. {h['page']}" + (f"–{h['page_end']}" if h["page_end"] and h["page_end"] != h["page"] else ""))
+    if h["clause"]:
+        c = h["clause"]
+        parts.append(c if c.startswith(("Статья", "Глава", "Параграф", "Раздел", "Приложение", "Таблица"))
+                     or "бап" in c else f"п. {c}")
+    return ", ".join(parts) or "место не определено"
+
+
+# ---------------------------------------------------------------------------
+# Вывод в терминал
+# ---------------------------------------------------------------------------
+def colorize(text: str, ranges, a: int, b: int) -> str:
+    out, pos = [], a
+    for x, y in ranges:
+        if y <= a or x >= b:
+            continue
+        x, y = max(x, a), min(y, b)
+        out.append(text[pos:x])
+        out.append(ANSI_HL + text[x:y] + ANSI_RESET)
+        pos = y
+    out.append(text[pos:b])
+    return "".join(out)
+
+
+def print_hits(hits, q, reg, show: int = 10) -> None:
+    for i, h in enumerate(hits[:show], 1):
+        text = h["text"]
+        rng = highlight_ranges(text, q)
+        a, b = make_snippet(text, rng, 360)
+        snip = ("…" if a > 0 else "") + colorize(text, rng, a, b) + ("…" if b < len(text) else "")
+        entry = reg.get(h["relpath"].lower())
+        lvl, label = status_info(entry)
+        main_label, sub = doc_labels(h["name"], h["title"], entry)
+        col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(lvl, ANSI_DIM)
+        kind = f"  [{KIND_LABEL[h['kind']]}]" if h["kind"] in KIND_LABEL else ""
+        print(f"\n{ANSI_BOLD}[{i}] {main_label}{ANSI_RESET} — {location(h)}{kind}  "
+              f"{col}({label}){ANSI_RESET}")
+        print(f"{ANSI_DIM}    {h['relpath']}" + (f" · {sub}" if sub else "") + ANSI_RESET)
+        print("    " + snip.replace("\n", "\n    "))
+    if len(hits) > show:
+        print(f"\n… и ещё {len(hits) - show}. Все результаты — в HTML-отчёте.")
+
+
+# ---------------------------------------------------------------------------
+# HTML-отчёт
+# ---------------------------------------------------------------------------
+CSS = """
+body{font-family:"Segoe UI",Arial,sans-serif;margin:0;background:#f3f4f6;color:#1d1f23}
+header{background:#1f3a5f;color:#fff;padding:14px 24px}
+header h1{font-size:19px;margin:0 0 4px} header div{font-size:13.5px;opacity:.9}
+.wrap{max-width:1120px;margin:0 auto;padding:12px 24px 40px}
+.note{background:#fff7e0;border:1px solid #f0d58a;padding:9px 14px;border-radius:6px;font-size:13.5px;line-height:1.45}
+.box{background:#fff;border:1px solid #dde1e6;border-radius:8px;padding:10px 16px;margin:12px 0;font-size:14px}
+.box ol{margin:4px 0;padding-left:22px} .box a{color:#1f4fbf;text-decoration:none}
+.hit{background:#fff;border:1px solid #dde1e6;border-radius:8px;padding:12px 16px;margin:14px 0}
+.meta{font-size:14px;margin-bottom:4px} .meta b{font-size:15px}
+.meta a{color:#1f4fbf;text-decoration:none} .file{font-size:12.5px;color:#666;margin-bottom:6px}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;margin-left:6px;vertical-align:1px}
+.b-ocr{background:#fde2e2;color:#9b1c1c}.b-table{background:#e3effd;color:#1c4b9b}
+.st-ok{background:#e1f5e5;color:#17692c}.st-bad{background:#d92d2d;color:#fff;font-weight:700}
+.st-warn{background:#fff1d6;color:#8a5a00}.st-unknown{background:#eceef1;color:#555}
+.snip,.full{white-space:pre-wrap;line-height:1.55}
+.snip{font-size:15px} .full{font-size:14px;margin-top:6px;border-left:3px solid #c9d3e0;padding-left:10px}
+mark{background:#ffe066;padding:0 1px;border-radius:2px} .mk{color:#b42318;font-weight:600}
+details{margin-top:6px} summary{cursor:pointer;color:#1f4fbf;font-size:13.5px}
+.snap{margin-top:8px} .snap div{font-size:12.5px;color:#666}
+.snap img{max-width:100%;border:1px solid #c8ccd4;border-radius:3px}
+button{font-size:12.5px;padding:3px 10px;margin-top:8px;cursor:pointer;border:1px solid #9aa4b2;border-radius:4px;background:#f8fafc}
+table.t{border-collapse:collapse;font-size:13.5px} table.t td,table.t th{border:1px solid #d5d9e0;padding:3px 8px;text-align:left;vertical-align:top}
+"""
+JS = """
+function copyCite(i){var t=document.getElementById('cite'+i).value;
+ function ok(){var b=document.getElementById('btn'+i);b.textContent='Скопировано ✓';setTimeout(function(){b.textContent='Копировать цитату';},1500);}
+ function fb(){var a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();
+  try{document.execCommand('copy');ok();}catch(e){alert('Не удалось скопировать');} a.remove();}
+ if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,fb);}else{fb();}}
+"""
+
+
+def esc_hl(text: str, ranges) -> str:
+    out, pos = [], 0
+    for x, y in ranges:
+        out.append(html.escape(text[pos:x]))
+        out.append("<mark>" + html.escape(text[x:y]) + "</mark>")
+        pos = y
+    out.append(html.escape(text[pos:]))
+    return MARKER_RE.sub(lambda m: f'<span class="mk">{m.group()}</span>', "".join(out))
+
+
+def render_region(doc, pno: int, bbox, matcher=None, dpi: int = 100):
+    """PNG участка страницы pno (на всю ширину листа) с подсветкой подходящих слов. None — не вышло."""
+    if not (1 <= pno <= len(doc)):
+        return None
+    page = doc[pno - 1]
+    pr = page.rect
+    r = pymupdf.Rect(pr.x0 + 18, max(pr.y0, bbox[1] - 5), pr.x1 - 18, min(pr.y1, bbox[3] + 5))
+    if r.height > 700:
+        r.y1 = r.y0 + 700
+    if r.is_empty:
+        return None
+    annots = []
+    try:
+        if matcher:
+            for w in page.get_text("words", clip=r):
+                if matcher(w[4]):
+                    annots.append(page.add_highlight_annot(pymupdf.Rect(w[:4])))
+    except Exception:
+        pass
+    try:
+        return page.get_pixmap(clip=r, dpi=dpi).tobytes("png")
+    except Exception:
+        return None
+    finally:
+        for a in annots:
+            try:
+                page.delete_annot(a)
+            except Exception:
+                pass
+
+
+def render_snapshots(h, matcher, cache, max_regions: int = 2, dpi: int = 100):
+    """Картинки участков страницы оригинала с подсветкой найденных слов (base64 для HTML)."""
+    if pymupdf is None or h["ext"] != ".pdf":
+        return []
+    spans = spans_list(h["spans"])
+    if not spans:
+        return []
+    doc = cache.get(h["path"])
+    if doc is None:
+        try:
+            doc = pymupdf.open(h["path"])
+        except Exception:
+            return []
+        cache[h["path"]] = doc
+    out = []
+    for pno, bbox in spans[:max_regions]:
+        png = render_region(doc, pno, bbox, matcher, dpi)
+        if png:
+            out.append((pno, base64.b64encode(png).decode("ascii")))
+    return out
+
+
+def html_page(title: str, subtitle: str, body: str) -> str:
+    return (f"<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'><title>{html.escape(title)}</title>"
+            f"<style>{CSS}</style><script>{JS}</script></head><body><header><h1>{html.escape(title)}</h1>"
+            f"<div>{subtitle}</div></header><div class='wrap'>{body}</div></body></html>")
+
+
+def build_html(hits, q, query_text: str, reg, st, with_images: bool = True) -> Path:
+    cache, parts = {}, []
+    parts.append("<div class='note'><b>Это автоматический поиск.</b> Цитату для работы сверяйте по "
+                 "оригиналу (картинка страницы ниже и ссылка открывают PDF). Номер пункта определён "
+                 "программой — проверьте. Фрагменты с пометкой <b>OCR</b> распознаны с картинки и могут "
+                 "содержать ошибки. Статус документа берётся из вашего реестра: <b>«статус не проверен»</b> "
+                 "означает, что действие документа в РК ещё не подтверждено.</div>")
+    by_doc = OrderedDict()
+    for i, h in enumerate(hits, 1):
+        by_doc.setdefault(h["relpath"], [i, 0, h])
+        by_doc[h["relpath"]][1] += 1
+    if by_doc:
+        items = "".join(f"<li><a href='#h{first}'>{html.escape(Path(h['name']).stem)}</a> — "
+                        f"{cnt} <span style='color:#777'>({html.escape(rel)})</span></li>"
+                        for rel, (first, cnt, h) in by_doc.items())
+        parts.append(f"<div class='box'><b>Найдено в документах:</b><ol>{items}</ol></div>")
+    else:
+        parts.append("<div class='box'>Ничего не найдено. Попробуйте меньше слов, другое слово или "
+                     "окончание со звёздочкой (молниезащит*).</div>")
+    for i, h in enumerate(hits, 1):
+        text = h["text"]
+        rng = highlight_ranges(text, q)
+        a, b = make_snippet(text, rng, 700)
+        snip = ("…" if a else "") + esc_hl(text[a:b], [(x - a, y - a) for x, y in rng if x >= a and y <= b]) + \
+               ("…" if b < len(text) else "")
+        entry = reg.get(h["relpath"].lower())
+        lvl, label = status_info(entry)
+        title, sub = doc_labels(h["name"], h["title"], entry)
+        link = pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
+        kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
+                if h["kind"] in KIND_LABEL else "")
+        loc = location(h)
+        cite = (f"«{text}»\n— файл «{title}»" + (f" ({sub})" if sub else "") + f", {loc}.\n"
+                f"[Сверить с оригиналом. Статус документа: {label}.]")
+        parts.append(f"<div class='hit' id='h{i}'><div class='meta'><b>{i}.</b> "
+                     f"<a href='{html.escape(link)}' title='Открыть файл'><b>{html.escape(title)}</b></a>"
+                     f" — {html.escape(loc)}{kind}<span class='badge st-{lvl}'>{html.escape(label)}</span></div>"
+                     f"<div class='file'>{html.escape(h['relpath'])}" + (f" · {html.escape(sub)}" if sub else "") +
+                     f"</div><div class='snip'>{snip}</div>")
+        if b - a < len(text):
+            parts.append(f"<details><summary>Полный текст фрагмента ({len(text)} симв.)</summary>"
+                         f"<div class='full'>{esc_hl(text, rng)}</div></details>")
+        parts.append(f"<textarea id='cite{i}' hidden>{html.escape(cite)}</textarea>"
+                     f"<button id='btn{i}' onclick='copyCite({i})'>Копировать цитату</button>")
+        if with_images and i <= st.report_images:
+            for pno, b64 in render_snapshots(h, token_matcher(q, text), cache):
+                parts.append(f"<div class='snap'><div>Оригинал, стр. {pno}:</div>"
+                             f"<img src='data:image/png;base64,{b64}' alt='стр. {pno}'></div>")
+        parts.append("</div>")
+    for d in cache.values():
+        d.close()
+    sub = (f"Запрос: <b>{html.escape(query_text)}</b> · найдено: {len(hits)} · {now_human()}")
+    st.results_dir.mkdir(parents=True, exist_ok=True)
+    path = st.results_dir / f"поиск_{now_stamp()}_{safe_filename(query_text, 40)}.html"
+    path.write_text(html_page("Поиск по НТД", sub, "".join(parts)), encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Список документов и отчёт по документу
+# ---------------------------------------------------------------------------
+def list_docs(con, reg) -> None:
+    rows = con.execute("SELECT * FROM docs ORDER BY relpath").fetchall()
+    if not rows:
+        print("Индекс пуст.")
+        return
+    print(f"{'№':>3}  {'Файл':<44} {'Обозначение':<28} {'Стр':>4} {'Фрг':>5} {'Табл':>4} "
+          f"{'OCR':>4} {'Карт':>4}  Статус")
+    for i, r in enumerate(rows, 1):
+        name = r["relpath"][-44:]
+        entry = reg.get(r["relpath"].lower())
+        lvl, label = status_info(entry)
+        col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(lvl, ANSI_DIM)
+        desig = (entry or {}).get("designation", "")
+        if not desig or desig.endswith("(авто)"):
+            desig = f"{r['title']} (авто)" if r["title"] and r["title"] != Path(r["name"]).stem else "—"
+        print(f"{i:>3}  {name:<44} {desig[:28]:<28} {r['pages'] or 0:>4} {r['chunks'] or 0:>5} "
+              f"{r['tables'] or 0:>4} {r['ocr_pages'] or 0:>4} {r['images_no_text'] or 0:>4}  "
+              f"{col}{label}{ANSI_RESET}")
+    print("\nФрг — фрагментов; OCR — страниц распознано; Карт — картинок без текста (формулы, рисунки).")
+
+
+def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link=None) -> Path | None:
+    """HTML-отчёт по документу. link(path, page) — как строить ссылки на страницы (по умолчанию file://)."""
+    link = link or pdf_link
+    if ids is None:
+        ids = doc_ids_for(con, filt)
+    if not ids:
+        print(f"Документ «{filt}» не найден в индексе. Список: python ntd_search.py --list")
+        return None
+    cache, parts = {}, []
+    for doc_id in ids[:5]:
+        d = con.execute("SELECT * FROM docs WHERE id=?", (doc_id,)).fetchone()
+        lvl, label = status_info(reg.get(d["relpath"].lower()))
+        ocr = [r["page"] for r in con.execute("SELECT page FROM pages WHERE doc_id=? AND ocr<>'' ORDER BY page",
+                                              (doc_id,))]
+        main_label, sub = doc_labels(d["name"], d["title"], reg.get(d["relpath"].lower()))
+        parts.append(f"<div class='box'><h2 style='margin:4px 0'>{html.escape(main_label)}</h2>"
+                     f"<a href='{html.escape(link(d['path'], None))}'>{html.escape(d['relpath'])}</a> "
+                     f"<span class='badge st-{lvl}'>{html.escape(label)}</span><br>"
+                     + (f"<i>{html.escape(sub)}</i><br>" if sub else "") +
+                     f"Страниц: {d['pages']}, фрагментов: {d['chunks']}, таблиц: {d['tables']}, "
+                     f"страниц с OCR: {len(ocr)}{' (' + ', '.join(map(str, ocr)) + ')' if ocr else ''}, "
+                     f"картинок без текста: {d['images_no_text']}. Проиндексирован: {d['indexed_at']}.")
+        if d["warnings"]:
+            parts.append("<ul>" + "".join(f"<li>{html.escape(w)}</li>" for w in d["warnings"].split("\n")) + "</ul>")
+        parts.append("</div>")
+        imgs = con.execute("SELECT * FROM images WHERE doc_id=? AND status<>'ocr' ORDER BY page, y0",
+                           (doc_id,)).fetchall()
+        if imgs:
+            parts.append(f"<div class='box'><b>Картинки без распознанного текста</b> (формулы, рисунки, схемы) — "
+                         f"их содержание есть только в оригинале: {len(imgs)}</div>")
+            if with_images and pymupdf is not None and d["ext"] == ".pdf":
+                try:
+                    pdf = cache.get(d["path"]) or pymupdf.open(d["path"])
+                    cache[d["path"]] = pdf
+                    for im in imgs[:60]:
+                        page = pdf[im["page"] - 1]
+                        r = pymupdf.Rect(im["x0"] - 6, im["y0"] - 6, im["x1"] + 6, im["y1"] + 6) & page.rect
+                        b64 = base64.b64encode(page.get_pixmap(clip=r, dpi=110).tobytes("png")).decode()
+                        parts.append(f"<div class='hit'><a href='{html.escape(link(d['path'], im['page']))}'>"
+                                     f"стр. {im['page']}</a><div class='snap'><img src='data:image/png;base64,{b64}'>"
+                                     f"</div></div>")
+                except Exception as e:
+                    parts.append(f"<div class='box'>Не удалось показать картинки: {html.escape(str(e))}</div>")
+        tabs = con.execute("SELECT page, clause FROM chunks WHERE doc_id=? AND kind='table' ORDER BY seq",
+                           (doc_id,)).fetchall()
+        if tabs:
+            rows = "".join(f"<tr><td>{t['page'] or '—'}</td><td>{html.escape(t['clause'] or '')}</td></tr>" for t in tabs)
+            parts.append(f"<div class='box'><b>Таблицы</b> (копии — в папке {html.escape(str(st.tables_dir))}):"
+                         f"<table class='t'><tr><th>Стр.</th><th>Пункт / таблица</th></tr>{rows}</table></div>")
+        cl = con.execute("SELECT clause, MIN(page) AS page, COUNT(*) AS n FROM chunks WHERE doc_id=? AND clause<>'' "
+                         "AND kind='text' GROUP BY clause ORDER BY MIN(seq)", (doc_id,)).fetchall()
+        if cl:
+            rows = "".join(f"<tr><td>{html.escape(c['clause'])}</td><td>{c['page'] or '—'}</td></tr>" for c in cl[:800])
+            parts.append(f"<div class='box'><details><summary>Пункты, найденные программой ({len(cl)}) — "
+                         f"проверьте, правильно ли определена нумерация</summary>"
+                         f"<table class='t'><tr><th>Пункт</th><th>Стр.</th></tr>{rows}</table></details></div>")
+    for p in cache.values():
+        p.close()
+    st.results_dir.mkdir(parents=True, exist_ok=True)
+    path = st.results_dir / f"отчёт_{now_stamp()}_{safe_filename(filt, 40)}.html"
+    path.write_text(html_page("Отчёт по документу", html.escape(filt) + " · " + now_human(), "".join(parts)),
+                    encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Основная логика
+# ---------------------------------------------------------------------------
+def do_search(con, st, text: str, args, reg) -> None:
+    q = parse_query(text, regex=args.regex, doc=args.doc, clause=args.clause)
+    for e in q.errors:
+        print("! " + e)
+    if q.errors:
+        return
+    if q.is_empty():
+        print("Пустой запрос. Подсказка: ?")
+        return
+    try:
+        hits = run_search(con, q, args.limit or st.max_results, args.kind)
+    except sqlite3.OperationalError as e:
+        print(f"! Не удалось выполнить запрос ({e}). Проверьте кавычки и знаки в запросе.")
+        return
+    shown = text or (f"re: {args.regex}" if args.regex else "") or ""
+    if q.doc_filter and "док:" not in shown:
+        shown += f"  [док: {q.doc_filter}]"
+    if q.clause and "п:" not in shown:
+        shown += f"  [п. {q.clause}]"
+    print(f"\nНайдено: {len(hits)}" + (" (показаны лучшие)" if len(hits) >= (args.limit or st.max_results) else ""))
+    print_hits(hits, q, reg)
+    if not args.no_html:
+        path = build_html(hits, q, shown.strip(), reg, st, with_images=not args.no_images)
+        print(f"\nHTML-отчёт: {path}")
+        if st.open_report and not args.no_open:
+            open_file(path)
+
+
+def main(argv=None) -> int:
+    setup_console()
+    ap = argparse.ArgumentParser(description="Поиск по индексу НТД. Без параметров — интерактивный режим.")
+    ap.add_argument("query", nargs="*", help="поисковый запрос")
+    ap.add_argument("-r", "--regex", help="регулярное выражение (числа, шаблоны)")
+    ap.add_argument("-d", "--doc", help="искать только в документах с этим текстом в имени/обозначении")
+    ap.add_argument("-p", "--clause", help="номер пункта, например 4.2.3")
+    ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"], help="только такие фрагменты")
+    ap.add_argument("-n", "--limit", type=int, help="сколько результатов (по умолчанию из config.ini)")
+    ap.add_argument("--list", action="store_true", help="список документов в индексе")
+    ap.add_argument("--report", metavar="ДОКУМЕНТ", help="HTML-отчёт по документу")
+    ap.add_argument("--no-html", action="store_true", help="не создавать HTML-отчёт")
+    ap.add_argument("--no-open", action="store_true", help="не открывать отчёт автоматически")
+    ap.add_argument("--no-images", action="store_true", help="без картинок страниц (быстрее)")
+    ap.add_argument("--config", help="другой файл настроек вместо config.ini")
+    args, unknown = ap.parse_known_args(argv)
+    bad = [u for u in unknown if u.startswith("--")]
+    if bad:
+        ap.error("неизвестные параметры: " + " ".join(bad))
+    args.query = list(args.query) + unknown     # «-слово» (исключение) попадает сюда
+
+    st = load_settings(args.config)
+    con = connect_db(st)
+    reg = read_registry(st)
+    if args.list:
+        list_docs(con, reg)
+        return 0
+    if args.report:
+        path = doc_report(con, st, reg, args.report, with_images=not args.no_images)
+        if path:
+            print(f"Отчёт: {path}")
+            if st.open_report and not args.no_open:
+                open_file(path)
+        return 0
+    text = " ".join(args.query).strip()
+    if text or args.regex or args.clause:
+        do_search(con, st, text, args, reg)
+        return 0
+    n_docs = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    print(f"Поиск по НТД — в индексе документов: {n_docs}.")
+    print(HELP_TEXT)
+    while True:
+        try:
+            s = input("Запрос> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not s:
+            break
+        if s in ("?", "help", "помощь"):
+            print(HELP_TEXT)
+            continue
+        reg = read_registry(st)          # реестр могли поправить в Excel — перечитываем
+        do_search(con, st, s, args, reg)
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except NtdError as e:
+        print(f"\n{e}")
+        sys.exit(1)
