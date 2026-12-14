@@ -28,6 +28,9 @@ DOC = "\n".join([
     "1.5 Складские помещения для нефтепродуктов проветриваются.",
     "1.6 Склад ГСМ обеспечивается первичными средствами пожаротушения.",
     "1.7 Кладовая инструмента запирается на замок.",
+    "1.8 Взрывчатые материалы (далее – ВМ) хранятся отдельно от горючих.",
+    "1.9 Ёмкости хранения топлива (далее – ЁХТ) заземляются.",
+    "1.10 Ёмкости хранения топлива окрашиваются в светлый цвет.",
 ])
 
 
@@ -157,11 +160,97 @@ def test_indexing_creates_the_dictionary_once(dws, dst):
     assert path.exists() and "Создан словарь поиска" in dws["out"]
     import openpyxl
     wb = openpyxl.load_workbook(path)
-    assert wb.sheetnames == [nq.SHEET_WORDS, nq.SHEET_SERVICE, nq.SHEET_HELP]
+    assert wb.sheetnames == [nq.SHEET_WORDS, nq.SHEET_SERVICE, nq.SHEET_PROPOSALS, nq.SHEET_HELP]
     assert [c.value for c in wb[nq.SHEET_WORDS][1]] == nq.WORD_HEADERS
     wb.close()
     before = path.read_bytes()
     assert nq.ensure_dictionary(dst) == "" and path.read_bytes() == before       # свой словарь не затирается
+
+
+# --- предложения программы: «(далее – …)» ---------------------------------------------------------------------
+@pytest.mark.parametrize("text, want", [
+    ("3. Взрывчатые материалы (далее – ВМ) подвергаются", [("ВМ", "Взрывчатые материалы")]),
+    ("выделение горючих газов или паров легковоспламеняющихся жидкостей (далее – ЛВЖ), если",
+     [("ЛВЖ", "легковоспламеняющихся жидкостей")]),
+    ("признаки опасных производственных объектов (далее - ОПО)", [("ОПО", "опасных производственных объектов")]),
+    ("склады горюче-смазочных материалов (далее — «ГСМ»)", [("ГСМ", "горюче-смазочных материалов")]),
+    ("Территория автозаправочных (далее – АЗС) и автогазозаправочных станций ( далее – АГЗС) очищается",
+     [("АЗС", "автозаправочных"), ("АГЗС", "автогазозаправочных станций")]),            # одно длинное слово
+    ("1. Утвердить. Правила пожарной безопасности (далее – Правила) применяются",
+     [("Правила", "Правила пожарной безопасности")]),
+    # буквы сокращения идут по порядку, но не подряд
+    ("1161. Устройства автоматического регулирования возбуждения, напряжения и реактивной мощности (далее – АРВ)",
+     [("АРВ", "автоматического регулирования возбуждения, напряжения и реактивной мощности")]),
+    ("Кроме того, предусматривается однофазное АПВ (далее – ОАПВ)", [("ОАПВ", "однофазное АПВ")]),  # АПВ внутри
+    ("общей мощностью до 2,5 мегавольтампер (далее – МВА)", [("МВА", "мегавольтампер")]),
+    ("контроль за состоянием оборудования подстанций (далее – ПС)", [("ПС", "подстанций")]),
+    # кавычки и тире по краям
+    ("№ 230 «Об утверждении Правил устройства электроустановок» (далее - ПУЭ)",
+     [("ПУЭ", "Правил устройства электроустановок")]),
+    ("Закона Республики Казахстан \"О гражданской защите\" (далее – Закон)",
+     [("Закон", 'Закона Республики Казахстан "О гражданской защите"')]),
+    ("соединение (устройства продольной компенсации – (далее – УПК)", [("УПК", "устройства продольной компенсации")]),
+    ("без сокращений (см. таблицу 2)", []),
+])
+def test_definitions_are_found_in_the_text(text, want):
+    assert nq.find_definitions(text) == want
+
+
+def test_indexing_fills_program_proposals(dws, dst):
+    assert "сокращений из норм" in dws["out"]
+    import openpyxl
+    wb = openpyxl.load_workbook(nq.dictionary_path(dst))
+    rows = [list(r) for r in wb[nq.SHEET_PROPOSALS].iter_rows(values_only=True)]
+    wb.close()
+    assert rows[0] == nq.PROPOSAL_HEADERS
+    vm = next(r for r in rows[1:] if r[0] == "ВМ")
+    assert vm[1:4] == ["Взрывчатые материалы", "ТЕСТ склады", "п. 1.8"] and "(далее – ВМ)" in vm[4]
+    assert vm[5] in (None, "")                                           # без «да» в словарь не попадает
+
+
+def test_proposal_is_searched_only_with_yes(dst, ddb, tmp_path):
+    st2 = dataclasses.replace(dst, registry=tmp_path / "реестр_НТД.xlsx")
+    nq.ensure_dictionary(st2)
+    assert "сокращений из норм" in nq.update_proposals(st2, ddb)
+    path = nq.dictionary_path(st2)
+    before = path.read_bytes()
+    assert nq.update_proposals(st2, ddb) == "" and path.read_bytes() == before   # не изменилось — не пишется
+    assert clauses(find(st2, ddb, "ЁХТ")) == ["1.9"]
+    import openpyxl
+    wb = openpyxl.load_workbook(path)
+    ws = wb[nq.SHEET_PROPOSALS]
+    row = next(r for r in ws.iter_rows(min_row=2) if r[0].value == "ЁХТ")
+    row[1].value = "ёмкость хранения топлива"                          # человек поправил полную форму
+    row[5].value = "да"
+    wb.save(path)
+    os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10_000_000))
+    res = find(st2, ddb, "ЁХТ")
+    assert set(clauses(res, 1)) == {"1.9", "1.10"}
+    x = res.expansions[0]
+    assert x["text"] == "ёмкость хранения топлива" and "ТЕСТ склады, п. 1.9" in x["basis"]
+    assert "предложение программы" in x["basis"]
+    assert nq.update_proposals(st2, ddb) == ""                          # индекс тот же — лист не переписан
+    wb = openpyxl.load_workbook(path)
+    kept = next(r for r in wb[nq.SHEET_PROPOSALS].iter_rows(min_row=2, values_only=True) if r[0] == "ЁХТ")
+    wb.close()
+    assert kept[1] == "ёмкость хранения топлива" and kept[5] == "да"      # пометка и правка сохраняются
+
+
+def test_unmarked_proposal_gets_the_new_guess(dst, ddb, tmp_path):
+    st2 = dataclasses.replace(dst, registry=tmp_path / "реестр_НТД.xlsx")
+    nq.ensure_dictionary(st2)
+    nq.update_proposals(st2, ddb)
+    path = nq.dictionary_path(st2)
+    import openpyxl
+    wb = openpyxl.load_workbook(path)
+    row = next(r for r in wb[nq.SHEET_PROPOSALS].iter_rows(min_row=2) if r[0].value == "ВМ")
+    row[1].value = "материалы"                                  # догадка прежней версии программы, без «да»
+    wb.save(path)
+    assert "сокращений из норм" in nq.update_proposals(st2, ddb)
+    wb = openpyxl.load_workbook(path)
+    got = next(r for r in wb[nq.SHEET_PROPOSALS].iter_rows(min_row=2, values_only=True) if r[0] == "ВМ")
+    wb.close()
+    assert got[1] == "Взрывчатые материалы"
 
 
 def test_edit_applies_on_the_next_search(dst, ddb, tmp_path):

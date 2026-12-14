@@ -41,7 +41,7 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text)
 from ntd_places import assign_places
-from ntd_query import ensure_dictionary
+from ntd_query import ensure_dictionary, find_definitions, update_proposals
 from ntd_registry import path_key, update_fingerprints, update_registry
 
 try:
@@ -694,6 +694,9 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
         if ch["heads"]:
             con.execute("INSERT INTO chunks_ctx(rowid, context) VALUES(?, ?)",
                         (c.lastrowid, stem_text(" ".join(ch["heads"]))))
+        if ch["kind"] != "table":            # «(далее – ВМ)» — для «Предложений программы» (спецификация 11, 11.3)
+            con.executemany("INSERT INTO definitions(doc_id, chunk_id, abbr, full) VALUES(?,?,?,?)",
+                            [(doc_id, c.lastrowid, a, f) for a, f in find_definitions(ch["text"])])
     con.executemany("INSERT OR REPLACE INTO pages(doc_id, page, chars, ocr, images, images_no_text, tables) "
                     "VALUES(?,?,?,?,?,?,?)",
                     [(doc_id, p["page"], p["chars"], p["ocr"], p["images"], p["images_no_text"], p["tables"])
@@ -982,6 +985,14 @@ def main(argv=None) -> int:
     dict_msg = ensure_dictionary(st)          # словарь поиска — рядом с реестром, один раз из шаблона (11.3)
     if dict_msg:
         print(dict_msg[0].upper() + dict_msg[1:])
+    if not stopped:                           # лист «Предложения программы» — сокращения «(далее – …)» из норм
+        con = connect_db(st)
+        try:
+            prop_msg = update_proposals(st, con)
+        finally:
+            con.close()
+        if prop_msg:
+            print(prop_msg[0].upper() + prop_msg[1:])
     if errors:
         print("Ошибки:")
         for e in errors:

@@ -18,6 +18,8 @@ search_dictionary.example.csv; дальше файл — пользовател�
 from __future__ import annotations
 
 import csv
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,9 +33,12 @@ RELATIONS = (SAME, PART, LINK)
 SERVICE = ("команда", "указатель ответа", "слабое слово")
 YES, NO = "да", "нет"
 
-SHEET_WORDS, SHEET_SERVICE, SHEET_HELP = "Слова", "Служебные слова", "Как заполнять"
+SHEET_WORDS, SHEET_SERVICE, SHEET_PROPOSALS, SHEET_HELP = ("Слова", "Служебные слова", "Предложения программы",
+                                                           "Как заполнять")
 WORD_HEADERS = ["Слово или фраза", "Связь", "С чем", "Основание", "Включено (да/нет)"]
 SERVICE_HEADERS = ["Слово", "Что это: команда / указатель ответа / слабое слово"]
+PROPOSAL_HEADERS = ["Сокращение", "Полная форма (определена автоматически — проверить)", "Документ",
+                    "Место (авто, проверить)", "Текст в норме", "Добавить (да/нет)"]
 HELP_LINES = [
     "Словарь поиска: какие слова программа ищет вместе со словами запроса.",
     "",
@@ -53,6 +58,11 @@ HELP_LINES = [
     "",
     "Лист «Служебные слова» — для разбора фразы (появится позже): команда («найди»), указатель ответа "
     "(«перечень»), слабое слово («требования»).",
+    "",
+    "Лист «Предложения программы» — сокращения, которые нормы объявляют сами: «Взрывчатые материалы (далее – ВМ)». "
+    "Программа заполняет его при каждом обновлении индекса. Полную форму она определяет сама — проверьте её "
+    "по столбцу «Текст в норме» и при необходимости исправьте. Пара ищется как «то же», только если в столбце "
+    "«Добавить» написано «да»; ваши «да» и исправления при обновлении сохраняются.",
     "",
     "Правка действует со следующего поиска, перезапуск не нужен. При обновлении программы файл не "
     "перезаписывается. Чтобы искать без словаря, отметьте «Без синонимов» под строкой поиска.",
@@ -232,9 +242,17 @@ def read_xlsx(path: Path) -> Dictionary:
         words = rows(SHEET_WORDS) if SHEET_WORDS in wb.sheetnames else \
             [(n, r) for n, r in enumerate(wb.worksheets[0].iter_rows(values_only=True), 1) if n > 1]
         service = rows(SHEET_SERVICE)
+        words += [(n, [r[0] if r else "", SAME, r[1] if len(r) > 1 else "", _proposal_basis(r),
+                       YES if _cell(r[5] if len(r) > 5 else "").lower() == YES else NO])
+                  for n, r in rows(SHEET_PROPOSALS)]
     finally:
         wb.close()
     return _rows_to_dict(words, service, str(path))
+
+
+def _proposal_basis(r) -> str:
+    vals = [_cell(v) for v in (list(r) + [""] * 6)[:6]]
+    return f"{vals[2]}, {vals[3]}: «{vals[4]}» — предложение программы" if vals[2] else "предложение программы"
 
 
 _CACHE: dict = {}
@@ -327,6 +345,7 @@ def ensure_dictionary(st) -> str:
             for cell in sh[1]:
                 cell.font = Font(bold=True)
                 cell.alignment = Alignment(wrap_text=True, vertical="top")
+        _proposals_sheet(wb)
         ws3 = wb.create_sheet(SHEET_HELP)
         ws3.column_dimensions["A"].width = 130
         for line in HELP_LINES:
@@ -337,6 +356,218 @@ def ensure_dictionary(st) -> str:
     except OSError as e:
         return f"словарь поиска не создан ({e}) — поиск использует шаблон"
     return f"создан словарь поиска: {path}"
+
+
+def _proposals_sheet(wb, index: int | None = None):
+    """Лист «Предложения программы» с заголовком и списком «да/нет» в «Добавить»."""
+    from openpyxl.styles import Alignment, Font
+    from openpyxl.worksheet.datavalidation import DataValidation
+    ws = wb.create_sheet(SHEET_PROPOSALS, index)
+    ws.append(PROPOSAL_HEADERS)
+    for col, w in zip("ABCDEF", (16, 50, 40, 30, 70, 14)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(wrap_text=True, vertical="top")
+    dv = DataValidation(type="list", formula1=f'"{YES},{NO}"', allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add("F2:F5000")
+    return ws
+
+
+def _locked(path: Path) -> bool:
+    """Файл открыт в Excel или «только для чтения»: открыть его на запись нельзя."""
+    try:
+        with open(path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+
+
+def collect_proposals(con) -> list:
+    """
+    Строки листа «Предложения программы» из индекса: [сокращение, полная форма, документ, место, текст в норме] —
+    каждая пара один раз (первое место по документам и порядку), по алфавиту сокращения.
+    """
+    seen, out = set(), []
+    for r in con.execute("SELECT x.abbr, x.full, d.name, c.place, c.clause, c.text FROM definitions x "
+                         "JOIN docs d ON d.id = x.doc_id LEFT JOIN chunks c ON c.id = x.chunk_id "
+                         "ORDER BY d.relpath, c.seq"):
+        abbr, full = r[0], r[1]
+        key = (abbr.lower(), full.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        text = r[5] or ""
+        i = text.find(abbr)
+        quote = _cell(text[max(0, i - len(full) - 40):i + len(abbr) + 1]) if i >= 0 else ""
+        place = r[3] or (f"п. {r[4]}" if r[4] else "")
+        out.append([_cell(abbr), _cell(full), _cell(Path(r[2]).stem), _cell(place), quote])
+    out.sort(key=lambda x: (x[0].lower(), x[1].lower()))
+    return out
+
+
+def update_proposals(st, con) -> str:
+    """
+    Обновить лист «Предложения программы» по индексу. Пометки человека (столбец «Добавить») сохраняются, а в строке
+    с «да» — и исправленная им полная форма; в строке без «да» полная форма — новая догадка программы. Строка с «да»,
+    которой больше нет в индексе, остаётся. Ничего не изменилось — файл не перезаписывается. Возвращает строку для
+    журнала ("" — нечего сказать).
+    """
+    path = dictionary_path(st)
+    if not path.exists():
+        return ""
+    found = collect_proposals(con)
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(path)
+    except Exception as e:  # noqa: BLE001 — словарь не открылся: индекс от этого не страдает
+        return f"словарь поиска: лист «{SHEET_PROPOSALS}» не обновлён ({e})"
+    try:
+        old_rows = []
+        if SHEET_PROPOSALS in wb.sheetnames:
+            ws = wb[SHEET_PROPOSALS]
+            old_rows = [[_cell(v) for v in (list(r) + [""] * 6)[:6]]
+                        for n, r in enumerate(ws.iter_rows(values_only=True), 1) if n > 1 and any(r)]
+        mark = {(r[0].lower(), r[2].lower(), r[3].lower()): r for r in old_rows}
+        rows, used = [], set()
+        for abbr, full, doc, place, quote in found:
+            k = (abbr.lower(), doc.lower(), place.lower())
+            old = mark.get(k)
+            if old is not None and k not in used:
+                used.add(k)
+                yes = old[5].lower() == YES
+                rows.append([abbr, old[1] if yes and old[1] else full, doc, place, quote, old[5]])
+            else:
+                rows.append([abbr, full, doc, place, quote, ""])
+        rows += [r for r in old_rows if r[5].lower() == YES and (r[0].lower(), r[2].lower(), r[3].lower()) not in used]
+        if [r[:6] for r in old_rows] == rows and SHEET_PROPOSALS in wb.sheetnames:
+            return ""
+        if _locked(path):
+            return (f"словарь поиска: лист «{SHEET_PROPOSALS}» не обновлён — файл {path.name} открыт в Excel; "
+                    "закройте его и обновите индекс ещё раз")
+        idx = wb.sheetnames.index(SHEET_PROPOSALS) if SHEET_PROPOSALS in wb.sheetnames else \
+            (wb.sheetnames.index(SHEET_HELP) if SHEET_HELP in wb.sheetnames else None)
+        if SHEET_PROPOSALS in wb.sheetnames:
+            del wb[SHEET_PROPOSALS]
+        ws = _proposals_sheet(wb, idx)
+        for r in rows:
+            ws.append(r)
+        tmp = path.with_name(path.stem + ".tmp.xlsx")
+        wb.save(tmp)
+        os.replace(tmp, path)
+    except OSError as e:
+        return f"словарь поиска: лист «{SHEET_PROPOSALS}» не обновлён ({e})"
+    finally:
+        wb.close()
+    marked = sum(1 for r in rows if r[5].lower() == YES)
+    return (f"словарь поиска: на листе «{SHEET_PROPOSALS}» — {len(rows)} сокращений из норм"
+            + (f", из них добавлено вами — {marked}" if marked else " (чтобы искать пару, впишите «да» в «Добавить»)"))
+
+
+# ---------------------------------------------------------------------------
+# Предложения программы: сокращения, которые нормы объявляют сами — «Взрывчатые материалы (далее – ВМ)»
+# ---------------------------------------------------------------------------
+DEF_RE = re.compile(r"\(\s*(?:далее(?:\s+по\s+тексту)?|бұдан\s+әрі)\s*[-–—:]?\s*[«\"“]?([^()«»\"“”\n]{1,40}?)"
+                    r"[»\"”]?\s*\)", re.I)
+_BOUNDARY_RE = re.compile(r"[.;:!?()\n]")
+_SMALL = {"и", "в", "во", "на", "по", "для", "с", "со", "от", "к", "о", "об", "из", "при", "или", "до", "of", "and"}
+_EDGE = ",;-–—«»\"“”'"
+_DASHES = " ,;-–—"
+_QUOTES = (("«", "»"), ("“", "”"), ('"', '"'))
+MAX_FULL_WORDS = 12
+
+
+def _initials(words) -> str:
+    """
+    Первые буквы слов и частей слов через дефис, без служебных («и», «для»…): «горюче-смазочных материалов» → «гсм».
+    Сокращение внутри полной формы даёт все свои буквы: «однофазное АПВ» → «оапв».
+    """
+    out = ""
+    for w in words:
+        for part in w.split("-"):
+            p = part.strip(_EDGE)
+            if not p or p.lower() in _SMALL or not p[0].isalpha():
+                continue
+            out += p.lower() if _is_acronym(p) else p[0].lower()
+    return out
+
+
+def _is_acronym(abbr: str) -> bool:
+    letters = [c for c in abbr if c.isalpha()]
+    return 2 <= len(letters) <= 10 and all(c.isupper() for c in letters) and " " not in abbr.strip()
+
+
+def _has_in_order(ini: str, want: str) -> bool:
+    """Буквы сокращения идут в первых буквах слов по порядку, первая — с первого слова: «арвнрм» для «АРВ»."""
+    it = iter(ini)
+    return bool(ini) and ini[0] == want[0] and all(c in it for c in want)
+
+
+def _clean(text: str) -> str:
+    """Без тире и запятых по краям и без кавычки, пара которой осталась за пределами фразы: «Правил …»» → «Правил …»."""
+    text = text.strip(_DASHES)
+    for o, c in _QUOTES:
+        if o == c:
+            if text.count(o) % 2:
+                text = text[1:] if text.startswith(o) else text[:-1] if text.endswith(o) else text
+        elif text.endswith(c) and text.count(c) > text.count(o):
+            text = text[:-1]
+        elif text.startswith(o) and text.count(o) > text.count(c):
+            text = text[1:]
+    return text.strip(_DASHES)
+
+
+def _trim(words) -> str:
+    """Слова через пробел, без служебного слова в начале и лишних знаков по краям."""
+    while len(words) > 1 and (words[0].strip(_EDGE).lower() in _SMALL or not words[0].strip(_EDGE)):
+        words = words[1:]
+    return _clean(" ".join(words))
+
+
+def full_form(before: str, abbr: str) -> str:
+    """
+    Полная форма для сокращения по тексту перед «(далее – …)». Для заглавных букв (ВМ, ЛВЖ) — самые короткие
+    слова перед скобкой, первые буквы которых дают сокращение; иначе — слова, в первых буквах которых буквы
+    сокращения идут по порядку («автоматического регулирования возбуждения, напряжения и реактивной мощности» — АРВ;
+    слов не больше чем вдвое против букв); иначе — одно длинное слово на ту же букву («мегавольтампер» — МВА);
+    иначе — столько слов, сколько букв. Для остального («Правила») — слова от начала предложения или части
+    (не больше MAX_FULL_WORDS). Это догадка: в словарь пара попадает, только если человек напишет «да».
+    """
+    tail = _BOUNDARY_RE.split(before)[-1]
+    words = tail.split()[-MAX_FULL_WORDS:]
+    if not words:
+        return ""
+    if not _is_acronym(abbr):
+        return _clean(" ".join(words))
+    want = "".join(c for c in abbr if c.isalpha()).lower()
+    cands = [words[-k:] for k in range(1, len(words) + 1)]
+    for ok in (lambda ini: ini == want,
+               lambda ini: _has_in_order(ini, want) and ini[-1] == want[-1],
+               lambda ini: _has_in_order(ini, want),
+               lambda ini: len(ini) >= 2 and ini[0] == want[0] and ini[-1] == want[-1]):
+        for c in cands:
+            ini = _initials(c)
+            if len(ini) <= 2 * len(want) and ok(ini):
+                return _trim(c)
+    last = words[-1].strip(_EDGE)
+    if last[:1].lower() == want[0] and len(last) >= 3 * len(want):
+        return last
+    return _trim(words[-min(len(words), len(want)):])
+
+
+def find_definitions(text: str) -> list:
+    """[(сокращение, полная форма)] из текста: «Взрывчатые материалы (далее – ВМ)» → («ВМ», «Взрывчатые материалы»)."""
+    out = []
+    for m in DEF_RE.finditer(text or ""):
+        abbr = " ".join(m.group(1).split()).strip(" .,;")
+        if len(abbr) < 2:
+            continue
+        full = full_form(text[:m.start()], abbr)
+        if full and full.lower() != abbr.lower():
+            out.append((abbr, full))
+    return out
 
 
 # ---------------------------------------------------------------------------
