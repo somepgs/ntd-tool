@@ -9,7 +9,8 @@ from pathlib import Path
 
 from ntd_common import (TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet, ocr_plan,
                         parse_query, path_key, spans_list, status_info, token_matcher, version_label)
-from ntd_search import SearchRequest, esc_hl, render_region, search
+from ntd_search import (BEST, LIST, LIST_LIMIT, SearchRequest, esc_hl, grade_name, grade_note, render_region,
+                        search)
 
 try:
     import pymupdf
@@ -65,6 +66,7 @@ def api_search(req, b):
     regex_mode = b.get("mode") == "re"
     ids = b.get("doc_ids")
     wanted = b.get("sections")
+    answer = BEST if b.get("answer") == BEST else LIST       # «Все места по документам» — по умолчанию (11.5)
     r = SearchRequest(
         text="" if regex_mode else text, regex=(text or None) if regex_mode else None,
         clause=str(b.get("clause") or "").strip() or None,
@@ -74,7 +76,8 @@ def api_search(req, b):
         limit=max(5, min(int(b.get("limit") or req.app.st.max_results), 500)),
         all_words=b.get("all_words") is True, synonyms=b.get("synonyms") is not False,
         smart=b.get("smart") is not False,
-        keep=[str(x) for x in b.get("keep") if str(x).strip()][:50] if isinstance(b.get("keep"), list) else [])
+        keep=[str(x) for x in b.get("keep") if str(x).strip()][:50] if isinstance(b.get("keep"), list) else [],
+        answer=answer)
     con = req.app.db()
     try:
         res = search(con, req.app.st, r, reg=req.app.registry(), indexing=req.app.job.running)
@@ -89,8 +92,8 @@ def api_search(req, b):
     for h in res.hits:
         t, rng = h["text"], h["ranges"]
         a, z = make_snippet(t, rng, 420)
-        snip = ("…" if a else "") + esc_hl(t[a:z], [(x - a, y - a) for x, y in rng if x >= a and y <= z]) + \
-               ("…" if z < len(t) else "")
+        snip = _cut_hl(t, rng, a, z)
+        sa, sz = h["sentence"]
         entry = h["entry"]
         spans = spans_list(h["spans"]) if h["ext"] == ".pdf" else []
         out.append({"id": h["id"], "doc_id": h["doc_id"], "label": h["label"], "sub": h["sub"],
@@ -101,9 +104,20 @@ def api_search(req, b):
                     "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": h["cite"],
                     "images": [s[0] for s in spans[:2]], "section": h["section"],
                     "tier": h["tier"], "missing": h["missing"], "in_head": h["in_head"], "related": h["related"],
-                    "place": h["place"] or "", "heads": h["heads"]})
+                    "place": h["place"] or "", "heads": h["heads"],
+                    "grade": h["grade"], "grade_name": grade_name(h), "grade_note": grade_note(h), "apart": h["apart"],
+                    "how": h["how"], "quote": _cut_hl(t, rng, sa, sz)})
     return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note, "soft": res.soft,
-                      "absent": res.absent, "expansions": res.expansions, "phrase": res.phrase})
+                      "absent": res.absent, "expansions": res.expansions, "phrase": res.phrase,
+                      "answer": answer, "graded": res.graded, "limit": LIST_LIMIT if answer == LIST else r.limit,
+                      "groups": [{k: g[k] for k in ("doc_id", "label", "sub", "relpath", "level", "status", "counts",
+                                                    "whole_doc", "hits")} for g in res.groups]})
+
+
+def _cut_hl(t: str, rng, a: int, z: int) -> str:
+    """Кусок текста [a, z) с подсветкой найденного (HTML) и «…», если он не с начала или не до конца."""
+    return ("…" if a else "") + esc_hl(t[a:z], [(x - a, y - a) for x, y in rng if x >= a and y <= z]) + \
+        ("…" if z < len(t) else "")
 
 
 def api_snapshot(req, qs):

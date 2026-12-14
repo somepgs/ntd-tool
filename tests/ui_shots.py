@@ -38,6 +38,9 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_phrase_filters", "#/search?q=" + quote("какие требования к ограждению резервуаров п. 4"), 1440),
     ("search_phrase_edit", "#/search?q=" + quote("какие требования к ограждению резервуаров п. 4"), 1440),  # «Изменить»
     ("search_help", "#/search", 1440),                                         # «Как искать»
+    # «Все места по документам» — вид по умолчанию; «Лучшие совпадения» и «Только упоминания» (11.5)
+    ("search_best", "#/search?ans=best&q=" + quote("склад резервуар зюзябра"), 1440),
+    ("search_places_top", "#/search?q=" + quote("Найди все пункты, где упоминается склад нефтепродуктов"), 1440),
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -89,6 +92,8 @@ def main() -> int:
                     page.wait_for_timeout(1500)
                 if name == "search_help":
                     page.click("#helpBtn")
+                if name == "search_places_top":
+                    page.click("button[data-act=levels][data-v=top]")
                     page.wait_for_timeout(300)
                 if name == "index_eval":
                     page.click("button[data-act=eval]")

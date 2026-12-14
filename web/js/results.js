@@ -15,6 +15,8 @@ const TIER_LINES = {
   4: "Ниже — пункты, где есть не все слова запроса",
 };
 const TIER_NAMES = ["со всеми словами", "часть слов в заголовке", "по связанному слову", "с частью слов"];
+// Уровни мест «Все места по документам» (спецификация 11, 11.5) — как GRADE_NAMES в ntd_search.py
+const LEVELS = ["упоминается", "в заголовке", "по связанному слову", "не все слова или не рядом", "по смыслу"];
 
 // «Также искал по словарю поиска: «ГСМ» — то же: горюче-смазочные материалы. …»
 function expansionsText(items) {
@@ -65,7 +67,22 @@ function planHTML() {
 // Кнопки строки «Понял так»: вернуть убранные слова; перенести разбор в поля и искать без разбора.
 export function onSummaryAction(e) {
   const b = e.target.closest("button[data-act]");
-  if (!b || !S.phrase) return;
+  if (!b) return;
+  if (b.dataset.act === "answer") {          // «Все места по документам» / «Лучшие совпадения»
+    if (S.answer === b.dataset.v) return;
+    S.answer = b.dataset.v === "best" ? "best" : "list";
+    doSearch(null, { q: S.lastQ.q, mode: S.lastQ.mode, prev: S.hits[S.sel] || null, record: false });
+    return;
+  }
+  if (b.dataset.act === "levels") {          // все уровни / только упоминания
+    S.levels = b.dataset.v === "top" ? "top" : "all";
+    const keep = S.sel;
+    renderHits();
+    const shown = $(`#hits .hit[data-i="${keep}"]`);
+    if (S.hits.length) select(shown ? keep : firstShown(), false);
+    return;
+  }
+  if (!S.phrase) return;
   const p = S.phrase;
   if (b.dataset.act === "keep-words") {
     S.keep = (p.removed || []).map((x) => x.word);
@@ -95,6 +112,7 @@ export function renderHits() {
     return;
   }
   rsum.hidden = false;
+  rsum.classList.toggle("flow", S.answer === "list");     // длинный список по документам — шапка уходит вверх
   if (S.errors.length) {
     rsum.innerHTML = planHTML() + `<span class="err">${esc(S.errors.join(" "))}</span>`;
     ul.innerHTML = "";
@@ -114,6 +132,10 @@ export function renderHits() {
       `</li>`;
     return;
   }
+  if (S.answer === "list") {
+    renderGroups(ul, rsum, scoped, absent);
+    return;
+  }
   const tiers = [1, 2, 3, 4].map((t) => S.hits.filter((h) => h.tier === t).length);
   const counts = TIER_NAMES.map((name, i) => (i === 0 || tiers[i] ? `${name} — ${tiers[i]}` : ""))
     .filter(Boolean).join(", ");
@@ -125,7 +147,7 @@ export function renderHits() {
   const more = [S.note, absent].filter(Boolean).join(" ");
   const exp = expansionsText(S.expansions || []);
   rsum.innerHTML = planHTML() + esc(found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "")) +
-    (exp ? `<span class="rexp">${esc(exp)}</span>` : "");
+    (exp ? `<span class="rexp">${esc(exp)}</span>` : "") + viewHTML();
   const manySections = allSections().length > 1;
   ul.innerHTML = S.hits.map((h, i) => {
     const tags = [];
@@ -151,12 +173,96 @@ export function renderHits() {
   }).join("");
 }
 
+// Переключатель «Все места по документам / Лучшие совпадения» и фильтр уровней (спецификация 11, 11.5)
+function viewHTML() {
+  const seg = (act, v, cur, text, title) =>
+    `<button type="button" role="radio" data-act="${act}" data-v="${v}" aria-checked="${v === cur}" title="${title}">${text}</button>`;
+  const levels = S.answer === "list" && S.graded
+    ? `<span class="seg small" role="radiogroup" aria-label="Какие места показать">` +
+      seg("levels", "all", S.levels, "Все уровни", "Все найденные места") +
+      seg("levels", "top", S.levels, "Только упоминания", "Уровни 1–2: предмет в тексте пункта или в заголовке над ним") +
+      `</span>` : "";
+  return `<span class="rview"><span class="seg small" role="radiogroup" aria-label="Как показать найденное">` +
+    seg("answer", "list", S.answer, "Все места по документам", "Все места, которые могут касаться вопроса, по документам") +
+    seg("answer", "best", S.answer, "Лучшие совпадения", "Список по убыванию оценки — когда нужен один пункт") +
+    `</span>${levels}</span>`;
+}
+
+function levelCounts(counts) {
+  return LEVELS.map((name, k) => (counts[k] ? `${name} — ${counts[k]}` : "")).filter(Boolean).join(" · ");
+}
+
+// «Все места по документам»: группы документов, внутри — места по уровням (спецификация 11, 11.5)
+function renderGroups(ul, rsum, scoped, absent) {
+  const n = S.hits.length;
+  const total = [0, 0, 0, 0, 0];
+  S.hits.forEach((h) => { total[(h.grade || 1) - 1] += 1; });
+  const found = `Найдено ${n} ${plural(n, "место", "места", "мест")} в ${S.ndocs} ` +
+    `${plural(S.ndocs, "документе", "документах", "документах")}` +
+    (scoped ? ` — в разделах: ${scoped}` : "") +
+    (S.limited ? `. Показаны первые ${S.limit || n} — уточните запрос, чтобы увидеть остальные` : "") + ".";
+  const more = [S.note, absent].filter(Boolean).join(" ");
+  const exp = expansionsText(S.expansions || []);
+  rsum.innerHTML = planHTML() + esc(found + (more ? " " + more : "")) +
+    (S.graded ? `<span class="rlevels">Уровни: ${esc(levelCounts(total))}</span>` : "") +
+    (exp ? `<span class="rexp">${esc(exp)}</span>` : "") + viewHTML();
+  const top = S.graded && S.levels === "top";
+  const manySections = allSections().length > 1;
+  const html = S.groups.map((g) => {
+    const idx = g.hits.filter((i) => !top || S.hits[i].grade <= 2);
+    if (!idx.length) return "";
+    const open = !S.graded || g.counts[0] + g.counts[1] > 0;
+    const st = { level: g.level, text: g.level === "unknown" ? "статус не проверен" : g.status };
+    const counts = S.graded ? levelCounts(g.counts) : `${g.hits.length} ${plural(g.hits.length, "место", "места", "мест")}`;
+    const sec = S.hits[g.hits[0]].section;
+    const head = `<summary class="dg-head"><span class="dg-doc" title="${esc(g.relpath)}">${esc(g.label)}</span>` +
+      `<span class="tag st-${g.level}">${esc(st.text)}</span>` +
+      (manySections && sec && sec.name ? `<span class="tag sec" title="Раздел библиотеки">раздел ${esc(sec.name)}</span>` : "") +
+      (g.sub ? `<span class="dg-sub">${esc(g.sub)}</span>` : "") +
+      `<span class="dg-counts">${esc(counts)}</span>` +
+      (g.whole_doc ? `<span class="dg-whole">Весь документ о теме вопроса — тема в названии документа (авто, проверить)</span>` : "") +
+      `</summary>`;
+    return `<li class="dgroup"><details${open ? " open" : ""}>${head}<ul class="dhits">` +
+      idx.map((i) => placeHTML(i)).join("") + `</ul></details></li>`;
+  }).join("");
+  ul.innerHTML = html || `<li class="nohits">Упоминаний нет — нажмите «Все уровни», чтобы увидеть остальные места.</li>`;
+}
+
+function placeHTML(i) {
+  const h = S.hits[i];
+  const tags = [];
+  if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
+  if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
+  const lvl = S.graded ? `<span class="lvl lvl-${h.grade}">${esc(h.grade_name)}</span>` : "";
+  const note = S.graded && h.grade_note ? `<span class="hit-miss">${esc(h.grade_note)}</span>` : "";
+  const open = h.ext === ".pdf" && h.page
+    ? `<a class="hit-open" target="_blank" rel="noopener" href="${esc(withToken(`/file/${h.doc_id}#page=${h.page}`))}" ` +
+      `title="Открыть PDF на этой странице">Открыть на стр. ${h.page}</a>` : "";
+  return `<li class="place"><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
+    `<span class="hit-top"><span class="hit-loc">${esc(h.loc)} <span class="auto">(авто, проверить)</span></span>${lvl}</span>` +
+    note + `<span class="hit-snip">«${h.quote}»</span>` +
+    (tags.length || open ? `<span class="hit-tags">${tags.join("")}</span>` : "") + `</button>${open}</li>`;
+}
+
+// Номер первого показанного фрагмента (в «Все места по документам» — не обязательно S.hits[0]).
+export function firstShown() {
+  const b = shownHits()[0];
+  return b ? Number(b.dataset.i) : 0;
+}
+
+// Кнопки найденного в порядке на экране, без мест свёрнутых документов.
+export function shownHits() {
+  return $$("#hits .hit").filter((b) => { const d = b.closest("details"); return !d || d.open; });
+}
+
 export function select(i, focus = false, setHash = true) {
   if (i < 0 || i >= S.hits.length) return;
   S.sel = i;
   $$("#hits .hit").forEach((b) => b.setAttribute("aria-selected", String(Number(b.dataset.i) === i)));
   const btn = $(`#hits .hit[data-i="${i}"]`);
   if (btn) {
+    const d = btn.closest("details");
+    if (d && !d.open) d.open = true;
     if (focus) btn.focus();
     btn.scrollIntoView({ block: "nearest" });
   }

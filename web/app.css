@@ -140,6 +140,30 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
   padding: 10px 16px 6px; font-size: 13px; color: var(--ink-2);
   border-top: 2px dashed var(--rule); border-bottom: 1px solid var(--rule-2); background: var(--paper);
 }
+/* «Все места по документам» (спецификация 11, 11.5) */
+.rsum.flow { position: static; }
+.rsum .rlevels { display: block; margin-top: 3px; color: var(--ink-2); }
+.rsum .rview { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.dgroup > details > summary {
+  cursor: pointer; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;
+  padding: 10px 16px 8px 14px; background: var(--paper); border-bottom: 1px solid var(--rule);
+  border-top: 2px solid var(--rule);
+}
+.dg-doc { font-weight: 600; font-size: 14.5px; }
+.dg-sub, .dg-counts { font-size: 13px; color: var(--ink-2); }
+.dg-counts { flex-basis: 100%; }
+.dg-whole { flex-basis: 100%; font-size: 13px; color: var(--green); }
+.dhits { list-style: none; margin: 0; padding: 0; }
+.place { position: relative; }
+.place .hit-snip { -webkit-line-clamp: 4; }
+.place .hit-tags { min-height: 19px; padding-right: 130px; }
+.hit-open { position: absolute; right: 16px; bottom: 12px; font-size: 13px; line-height: 19px; }
+.hit-loc .auto { color: var(--ink-3); font-size: 12.5px; }
+.place .hit-loc { white-space: normal; }
+.lvl { font-size: 12px; line-height: 1.35; padding: 1px 7px; border-radius: 3px; border: 1px solid currentColor; white-space: nowrap; align-self: flex-start; }
+.lvl-1 { color: var(--green); background: var(--green-wash); }
+.lvl-2 { color: var(--blue); background: var(--blue-wash); }
+.lvl-3, .lvl-4, .lvl-5 { color: var(--amber); background: var(--amber-wash); }
 .nohits { padding: 18px; color: var(--ink-2); font-size: 14px; }
 .nohits-all { display: block; margin-top: 10px; }
 .nohits-all button { margin-left: 6px; }

@@ -1,7 +1,7 @@
 /* Поиск по НТД — окно программы.
    Вкладка «Поиск»: форма поиска, примеры, «Недавние», список «Документ», строка «Где искать». */
 import { $, $$, esc, S } from "./core.js";
-import { onPreviewAction, onSummaryAction, select } from "./results.js";
+import { onPreviewAction, onSummaryAction, select, shownHits } from "./results.js";
 import { clearResults, doSearch, searchEverywhere, updateHash } from "./search.js";
 import { activeSections, allSections, onSectionClick, paintSections, sectionsRowHTML } from "./sections.js";
 import { loadDocs } from "./state.js";
@@ -58,6 +58,7 @@ export function searchHTML() {
     <table>
       <tr><td><code>склад резервуар</code></td><td>сначала пункты со всеми словами, ниже — где есть не все слова (галочка «Все слова обязательно» оставит только первые); окончания не важны</td></tr>
       <tr><td><code>найди нормы, где упоминается склад ГСМ в ПУЭ</code></td><td>фраза (галочка «Понимать фразу»): «найди», «нормы», «где упоминается» не ищутся; «в ПУЭ», «п. 7.4», «в разделе …» — фильтры; «требования», «правила» — желательно, но не обязательно. Как поняла программа — в строке «Понял так»</td></tr>
+      <tr><td>Все места по документам</td><td>найденное по документам; у места — уровень: «упоминается» (предмет в тексте пункта, слова понятия рядом), «в заголовке» (часть слов — в заголовке над пунктом), «по связанному слову» (из словаря поиска), «не все слова или не рядом»; уровни 3–4 — проверить, касается ли вашего вопроса. «Только упоминания» — уровни 1–2. «Лучшие совпадения» — список по убыванию оценки</td></tr>
       <tr><td><code>"категория помещения"</code></td><td>точная фраза</td></tr>
       <tr><td><code>склад ИЛИ хранилище</code></td><td>любое из слов</td></tr>
       <tr><td><code>молниезащита -здание</code></td><td>без пунктов со словом «здание»</td></tr>
@@ -160,14 +161,17 @@ export function bindSearch() {
     if (b) select(Number(b.dataset.i));
   });
   hits.addEventListener("keydown", (e) => {
-    const n = S.hits.length;
-    if (!n) return;
-    let i = null;
-    if (e.key === "ArrowDown") i = Math.min(S.sel + 1, n - 1);
-    else if (e.key === "ArrowUp") i = Math.max(S.sel - 1, 0);
-    else if (e.key === "Home") i = 0;
-    else if (e.key === "End") i = n - 1;
-    if (i !== null) { e.preventDefault(); select(i, true); }
+    // по найденному в порядке на экране (в «Все места по документам» — по документам), без свёрнутых документов
+    const order = shownHits().map((b) => Number(b.dataset.i));
+    const n = order.length;
+    if (!n || !e.target.closest(".hit")) return;
+    const at = order.indexOf(S.sel);
+    let k = null;
+    if (e.key === "ArrowDown") k = Math.min(at + 1, n - 1);
+    else if (e.key === "ArrowUp") k = Math.max(at - 1, 0);
+    else if (e.key === "Home") k = 0;
+    else if (e.key === "End") k = n - 1;
+    if (k !== null) { e.preventDefault(); select(order[k], true); }
   });
   $("#preview").addEventListener("click", onPreviewAction);
 }

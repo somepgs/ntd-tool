@@ -34,7 +34,8 @@ LIMIT = 10
 
 
 def window(app, body):  # noqa: F811
-    code, r = jcall(app, "POST", "/api/search", dict(body, limit=LIMIT))
+    """«Лучшие совпадения» окна — плоский список, как в терминале и эталоне."""
+    code, r = jcall(app, "POST", "/api/search", dict(body, limit=LIMIT, answer="best"))
     assert code == 200 and not r.get("errors"), r
     return r["hits"]
 
@@ -108,3 +109,18 @@ def test_every_caller_goes_through_search(app, ws, st, db, monkeypatch):  # noqa
     ntd_eval.run_question(db, st, q, LIMIT, reg={})
     ntd_search.do_search(db, st, "резервуары", ntd_search.cli_args(["--no-html"]), {})
     assert [c.text for c in calls] == ["резервуары"] * 3
+
+
+@pytest.mark.parametrize("body", [c[0] for c in CASES], ids=[c[0]["q"] for c in CASES])
+def test_all_places_view_is_the_same_set_grouped(app, body):  # noqa: F811
+    """«Все места по документам» (11.5) — тот же найденный набор в том же порядке, без обрезки и по документам."""
+    best = window(app, body)
+    code, r = jcall(app, "POST", "/api/search", dict(body, limit=LIMIT))      # вид по умолчанию — все места
+    assert code == 200 and r["answer"] == "list" and r["limit"] == ntd_search.LIST_LIMIT
+    hits = r["hits"]
+    assert [h["id"] for h in hits[:len(best)]] == [h["id"] for h in best]
+    assert sorted(i for g in r["groups"] for i in g["hits"]) == list(range(len(hits)))
+    for g in r["groups"]:
+        assert {hits[i]["doc_id"] for i in g["hits"]} == {g["doc_id"]}
+        grades = [hits[i]["grade"] for i in g["hits"]]
+        assert grades == sorted(grades) and sum(g["counts"]) == len(g["hits"])
