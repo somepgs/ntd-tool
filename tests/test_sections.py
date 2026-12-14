@@ -16,6 +16,7 @@ from test_web import jcall, start_server, stop_server
 
 from ntd_common import (SCHEMA_SQL, connect_db, list_sections, load_settings, match_sections, read_registry,
                         section_doc_ids, section_folder)
+import ntd_registry
 from ntd_web import add_library_folder, remove_library_folder
 
 FIRE = "Пожарная безопасность"
@@ -484,7 +485,7 @@ def test_registry_open_in_excel_postpones_the_move(tmp_path, monkeypatch, capsys
     assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
     (norm / "oil" / "kz" / "b.txt").write_text("Изменённый текст про резервуары", encoding="utf-8")
     add_library_folder(load_settings(cfg), str(norm))
-    monkeypatch.setattr(ntd_index, "rename_registry_rows",
+    monkeypatch.setattr(ntd_registry, "rename_registry_rows",
                         lambda st, renames: {"moved": 0, "conflicts": [], "error": "реестр нельзя сохранить"})
     ntd_index.main(["--config", str(cfg)])
     assert "Закройте реестр" in capsys.readouterr().out
@@ -604,7 +605,7 @@ def test_registry_that_cannot_be_saved_does_not_block_rebuild(tmp_path, monkeypa
     cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt"], norm / "oil")
     assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
     add_library_folder(load_settings(cfg), str(norm))
-    monkeypatch.setattr(ntd_index, "rename_registry_rows",
+    monkeypatch.setattr(ntd_registry, "rename_registry_rows",
                         lambda st, renames: {"moved": 0, "conflicts": [], "error": "реестр нельзя сохранить"})
     assert ntd_index.main(["--config", str(cfg), "--force"]) in (0, None)
     assert "остаются в прежних разделах" in capsys.readouterr().out
@@ -656,8 +657,7 @@ def set_status(st, rows):
 
 
 def registry_cannot_be_saved(monkeypatch):
-    import ntd_index
-    monkeypatch.setattr(ntd_index, "rename_registry_rows",
+    monkeypatch.setattr(ntd_registry, "rename_registry_rows",
                         lambda st, renames: {"moved": 0, "conflicts": [], "error": "реестр нельзя сохранить"})
 
 
@@ -720,7 +720,7 @@ def test_registry_conflict_message_asks_only_where_a_decision_is_needed(tmp_path
     # Цепочка: x.txt → general/x.txt, general/x.txt → oil/general/x.txt, а на oil/general/x.txt — старая
     # строка со статусом. Решать человеку нужно только о ней; x.txt ждёт и переедет сам.
     from ntd_common import rename_registry_rows
-    from ntd_index import move_registry_rows
+    from ntd_registry import move_documents
     st = load_settings(make_cfg(tmp_path, "library = X"))
     make_registry(st, [("x.txt", "отменён"), ("general/x.txt", "действует"), ("oil/general/x.txt", "заменён")])
     res = rename_registry_rows(st, {"x.txt": "general/x.txt", "general/x.txt": "oil/general/x.txt"})
@@ -728,10 +728,10 @@ def test_registry_conflict_message_asks_only_where_a_decision_is_needed(tmp_path
     assert sorted(res["conflicts"]) == [("general/x.txt", "oil/general/x.txt", "строка"),
                                         ("x.txt", "general/x.txt", "очередь")]
     make_registry(st, [("x.txt", "отменён"), ("general/x.txt", "действует"), ("oil/general/x.txt", "заменён")])
-    stay, note = move_registry_rows(st, {"k1": ("R", "x.txt", "general/x.txt"),
-                                         "k2": ("R", "general/x.txt", "oil/general/x.txt")})
-    assert stay == {"k1", "k2"}
-    decide, wait = note.split("\n")
+    plan = move_documents(st, {"k1": ("R", "x.txt", "general/x.txt"),
+                               "k2": ("R", "general/x.txt", "oil/general/x.txt")}, {})
+    assert plan.stay == {"k1", "k2"} and not plan.wait
+    decide, wait = plan.note.split("\n")
     assert "«general/x.txt» → «oil/general/x.txt»" in decide and "x.txt» → «general" not in decide
     assert "«x.txt» → «general/x.txt»" in wait and "сам" in wait
 
