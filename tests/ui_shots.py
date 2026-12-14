@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 
 from conftest import run_tool, write_config  # noqa: E402
+from etalon_synthetic import write_etalon  # noqa: E402
 from make_test_docs import build_library  # noqa: E402
 from test_web import start_server, stop_server  # noqa: E402
 
@@ -30,6 +31,7 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_sections", "#/search?q=" + quote("резервуаров") + "&sec=" + quote("Пожарная безопасность", safe=""), 1440),
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
+    ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
     ("tools", "#/tools", 1440),
     ("settings", "#/settings", 1440),
 ]
@@ -57,6 +59,7 @@ def main() -> int:
         print(log)
         return 1
     app = start_server(cfg)
+    app.st.etalon = write_etalon(tmp / "эталон_поиска.xlsx")
     errors = []
     try:
         with sync_playwright() as p:
@@ -70,6 +73,10 @@ def main() -> int:
                 page.on("console", lambda m, n=name: m.type == "error" and errors.append(f"{n}: {m.text}"))
                 page.goto(f"http://127.0.0.1:{app.port}/{frag}", wait_until="load")
                 page.wait_for_timeout(1500)      # «тишины» в сети не бывает: окно постоянно шлёт сигнал «я открыто»
+                if name == "index_eval":
+                    page.click("button[data-act=eval]")
+                    page.wait_for_selector("#evalOut pre", timeout=60000)
+                    page.wait_for_timeout(300)
                 path = out / f"{name}.png"
                 page.screenshot(path=str(path), full_page=True)
                 print(f"  {path}")

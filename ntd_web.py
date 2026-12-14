@@ -46,6 +46,7 @@ from ntd_common import (CONFIG_EXAMPLE, TOOL_DIR, NtdError, connect_db, doc_labe
                         latest_indexed, list_sections, load_settings, make_snippet, ocr_plan, parse_query,
                         read_registry, resolve_path, section_doc_ids, section_label, spans_list, status_info,
                         token_matcher)
+import ntd_eval
 from ntd_search import KIND_LABEL, doc_report, esc_hl, location, render_region, run_search
 
 try:
@@ -714,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
             self.app.touch()
             routes = {"/api/search": self.api_search, "/api/index/start": self.api_index_start,
                       "/api/report": self.api_report, "/api/refs": self.api_refs, "/api/diff": self.api_diff,
-                      "/api/check": self.api_check, "/api/settings": self.api_settings,
+                      "/api/check": self.api_check, "/api/eval": self.api_eval, "/api/settings": self.api_settings,
                       "/api/pick": self.api_pick, "/api/open": self.api_open,
                       "/api/shortcut": self.api_shortcut, "/api/quit": self.api_quit}
             if path in routes:
@@ -961,6 +962,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"url": f"/results/{urllib.parse.quote(Path(m.group(1).strip()).name)}",
                            "summary": summary})
 
+    def api_eval(self, b):
+        """Проверка качества поиска по эталону (спецификация 00): итог для окна и отчёт Excel."""
+        st = self.app.st
+        if not st.index_db.exists():
+            raise NtdError("Индекс ещё не создан — сначала нажмите «Обновить индекс».")
+        con = self.app.db()
+        try:
+            res = ntd_eval.evaluate(st, con=con)
+        finally:
+            con.close()
+        if res["created"]:
+            return self._json({"created": True, "etalon": str(res["etalon"])})
+        name = res["report"].name
+        return self._json({"created": False, "etalon": str(res["etalon"]), "lines": ntd_eval.summary_lines(res),
+                           "warnings": res["warnings"], "name": name,
+                           "url": f"/results/{urllib.parse.quote(name)}"})
+
     def api_check(self, b):
         code, out = self.app.run_tool("ntd_check.py", timeout=600)
         return self._json({"ok": code == 0, "output": out.strip()})
@@ -994,6 +1012,9 @@ class Handler(BaseHTTPRequestHandler):
             open_with_system(st.tables_dir)
         elif what == "folder":
             open_with_system(TOOL_DIR)
+        elif what == "etalon":                    # нет эталона — создаётся шаблон
+            ntd_eval.create_template(st.etalon)
+            open_with_system(st.etalon)
         elif what == "result":
             name = Path(str(b.get("name") or "")).name
             open_with_system(st.results_dir / name)
