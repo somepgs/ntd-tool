@@ -53,6 +53,7 @@ export function renderSettings() {
       <h2>Файлы программы</h2>
       <div class="row-actions">
         <button type="button" data-act="registry">Открыть реестр в Excel</button>
+        <button type="button" data-act="dictionary" title="Сокращения, равнозначные и связанные слова, которые поиск ищет вместе со словами запроса">Словарь поиска</button>
         <button type="button" data-act="tables">Папка с таблицами</button>
         <button type="button" data-act="folder">Папка программы</button>
       </div>
@@ -114,7 +115,7 @@ async function onSettingsAction(e) {
     busy(b, false);
     $("#scOut").innerHTML = r.error ? `<p class="note">${esc(r.error)}</p>`
       : `<p>Ярлыки созданы:</p><ul>${r.created.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
-  } else if (["registry", "tables", "folder"].includes(act)) {
+  } else if (["registry", "dictionary", "tables", "folder"].includes(act)) {
     const r = await api("/api/open", { what: act });
     if (r.error) toast(r.error, true);
   } else if (act === "quit") {

@@ -7,11 +7,27 @@ import { allSections, searchedSectionNames } from "./sections.js";
 
 function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }
 
-// Черта перед ярусом (спецификация 11: 11.2 — слово в заголовке над пунктом, 11.4 — не все слова)
+// Черта перед ярусом (спецификация 11: 11.2 — слово в заголовке над пунктом, 11.3 — по связанному слову
+// из словаря поиска, 11.4 — не все слова)
 const TIER_LINES = {
   2: "Ниже — пункты, где часть слов запроса — в заголовке над пунктом",
-  3: "Ниже — пункты, где есть не все слова запроса",
+  3: "Ниже — пункты, найденные по связанному слову из словаря — проверить применимость",
+  4: "Ниже — пункты, где есть не все слова запроса",
 };
+const TIER_NAMES = ["со всеми словами", "часть слов в заголовке", "по связанному слову", "с частью слов"];
+
+// «Также искал по словарю поиска: «ГСМ» — то же: горюче-смазочные материалы. …»
+function expansionsText(items) {
+  const by = new Map();
+  for (const x of items) {
+    if (!by.has(x.word)) by.set(x.word, new Map());
+    const k = by.get(x.word);
+    if (!k.has(x.kind)) k.set(x.kind, []);
+    k.get(x.kind).push(x.text);
+  }
+  const parts = [...by].map(([w, k]) => `«${w}» — ` + [...k].map(([kind, v]) => `${kind}: ${v.join(", ")}`).join("; "));
+  return parts.length ? "Также искал по словарю поиска: " + parts.join(". ") + "." : "";
+}
 
 export function renderHits() {
   const ul = $("#hits"), rsum = $("#rsum");
@@ -41,17 +57,18 @@ export function renderHits() {
       `</li>`;
     return;
   }
-  const tiers = [1, 2, 3].map((t) => S.hits.filter((h) => h.tier === t).length);
-  const counts = [`со всеми словами — ${tiers[0]}`]
-    .concat(tiers[1] ? [`часть слов в заголовке — ${tiers[1]}`] : [])
-    .concat(tiers[2] ? [`с частью слов — ${tiers[2]}`] : []).join(", ");
+  const tiers = [1, 2, 3, 4].map((t) => S.hits.filter((h) => h.tier === t).length);
+  const counts = TIER_NAMES.map((name, i) => (i === 0 || tiers[i] ? `${name} — ${tiers[i]}` : ""))
+    .filter(Boolean).join(", ");
   const found = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
     `${plural(S.ndocs, "документе", "документах", "документах")}` +
     (S.soft ? `: ${counts}` : "") +
     (scoped ? ` — в разделах: ${scoped}` : "") +
     (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
   const more = [S.note, absent].filter(Boolean).join(" ");
-  rsum.textContent = found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "");
+  const exp = expansionsText(S.expansions || []);
+  rsum.innerHTML = esc(found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "")) +
+    (exp ? `<span class="rexp">${esc(exp)}</span>` : "");
   const manySections = allSections().length > 1;
   ul.innerHTML = S.hits.map((h, i) => {
     const tags = [];
@@ -64,7 +81,10 @@ export function renderHits() {
     const line = h.tier > 1 && (i === 0 || S.hits[i - 1].tier !== h.tier)
       ? `<li class="tier-line" role="presentation">${TIER_LINES[h.tier]}</li>` : "";
     const head = (h.in_head || []).map((x) => `«${esc(x.word)}» — в заголовке: ${esc(x.head)}`).join("; ");
-    const miss = (head ? `<span class="hit-miss">${head}</span>` : "") + (h.missing && h.missing.length
+    const rel = (h.related || []).map((x) => `«${esc(x.word)}» найдено как «${esc(x.text)}» (${esc(x.kind)}: ` +
+      `${esc(x.of || x.word)}) — проверить применимость`).join("; ");
+    const miss = (head ? `<span class="hit-miss">${head}</span>` : "") +
+      (rel ? `<span class="hit-miss">${rel}</span>` : "") + (h.missing && h.missing.length
       ? `<span class="hit-miss">Нет в пункте: ${esc(h.missing.join(", "))}</span>` : "");
     return line + `<li><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
       `<span class="hit-top"><span class="hit-doc" title="${esc(h.relpath)}">${esc(h.label)}</span>` +

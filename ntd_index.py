@@ -41,6 +41,7 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text)
 from ntd_places import assign_places
+from ntd_query import ensure_dictionary
 from ntd_registry import path_key, update_fingerprints, update_registry
 
 try:
@@ -978,6 +979,9 @@ def main(argv=None) -> int:
     print(f"В индексе документов: {len(docs)}, фрагментов: {total}.")
     print(f"Таблицы в Excel: {st.tables_dir}")
     print(reg_msg[0].upper() + reg_msg[1:])
+    dict_msg = ensure_dictionary(st)          # словарь поиска — рядом с реестром, один раз из шаблона (11.3)
+    if dict_msg:
+        print(dict_msg[0].upper() + dict_msg[1:])
     if errors:
         print("Ошибки:")
         for e in errors:

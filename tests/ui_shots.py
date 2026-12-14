@@ -32,6 +32,8 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_soft", "#/search?q=" + quote("склад резервуар зюзябра"), 1440),    # ярусы и «Нет в пункте» (11.4)
     ("search_all_words", "#/search?all=1&q=" + quote("склад резервуар зюзябра"), 1440),
     ("search_heads", "#/search?q=" + quote("вентиляции сеткой"), 1440),       # слово в заголовке, полное место (11.2)
+    ("search_dictionary", "#/search?q=" + quote("склад нефтепродуктов"), 1440),  # словарь поиска (11.3)
+    ("search_dictionary_related", "#/search?q=" + quote("склад нефтепродуктов") + "&sel=8", 1440),  # ярус 3
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -55,6 +57,8 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="ntd_ui_"))
     lib = build_library(tmp)
+    from test_dictionary import DOC                     # нефтебаза, резервуарные парки — ярус 3 (11.3)
+    (lib["library"] / "ТЕСТ склады.txt").write_text(DOC, encoding="utf-8")
     cfg = write_config(tmp / "config.ini", lib["library"], tmp)
     print("Индексация тестовой библиотеки…", flush=True)
     rc, log = run_tool("ntd_index.py", "--config", cfg)
