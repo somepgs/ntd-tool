@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ntd_common import (TOOL_DIR, NtdError, doc_labels, highlight_ranges, latest_indexed, list_sections,
                         make_snippet, ocr_plan, parse_query, path_key, section_doc_ids, section_label, spans_list,
-                        status_info, token_matcher)
+                        status_info, token_matcher, version_label)
 from ntd_search import KIND_LABEL, esc_hl, location, render_region, run_search
 
 try:
@@ -26,7 +26,7 @@ def api_state(req, qs):
          "windows": os.name == "nt", "job": req.app.job.brief(), "ocr": {"on": on, "note": note},
          "config": str(st.config_path), "tool_dir": str(TOOL_DIR), "python": sys.version.split()[0],
          "port": req.app.port, "pdf_ok": pymupdf is not None, "registry": str(st.registry),
-         "registry_exists": st.registry.exists(), "sections": []}
+         "registry_exists": st.registry.exists(), "sections": [], "version": version_label()}
     if d["index_exists"]:
         try:
             con = req.app.db()

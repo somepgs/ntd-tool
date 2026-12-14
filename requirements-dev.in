@@ -1,0 +1,4 @@
+# Для разработки и автотестов (пользователю программы не нужно). Исходный список для requirements-dev.txt —
+# тот составляется автоматически: python tests/update_requirements.py
+-r requirements.in
+pytest>=8

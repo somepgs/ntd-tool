@@ -61,7 +61,7 @@ export function renderSettings() {
       <h2>Работа программы</h2>
       <p class="lead">Программа работает только на этом компьютере, по сети её не видно, интернет ей не нужен. Когда окно закрыто, она завершается сама.</p>
       <button type="button" data-act="quit">Завершить работу</button>
-      <p class="meta">Адрес 127.0.0.1:${esc(s.port || "")}. Python ${esc(s.python || "")}. Папка программы: ${esc(s.tool_dir || "")}.</p>
+      <p class="meta">Версия программы ${esc(s.version || "")}. Адрес 127.0.0.1:${esc(s.port || "")}. Python ${esc(s.python || "")}. Папка программы: ${esc(s.tool_dir || "")}.</p>
     </div>
   </section>`;
   view.querySelector(".page").addEventListener("click", onSettingsAction);

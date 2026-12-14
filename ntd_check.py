@@ -16,22 +16,72 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import urllib.request
 from pathlib import Path
 
-from ntd_common import (TOOL_DIR, NtdError, connect_db, fts5_available, find_tessdata, latest_indexed,
-                        load_settings, ocr_plan, setup_console)
+from ntd_common import (TOOL_DIR, NtdError, connect_db, find_tessdata, fts5_available, latest_indexed,
+                        load_settings, ocr_plan, setup_console, version_label)
 
 OK, BAD, WARN = "  [ OK ]", "  [НЕТ ]", "  [ !! ]"
 TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_{variant}/main/{lang}.traineddata"
-PIP_HINT = "    → в терминале VS Code: python -m pip install -r requirements.txt"
+PIP_HINT = "    → в терминале VS Code: .venv\\Scripts\\python -m pip install --require-hashes -r requirements.txt"
+REQ_LINE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)\s*(?:;\s*([^\\]+?))?\s*\\?\s*$")
+
+
+def pinned_versions(path: Path) -> list:
+    """[(имя, версия, условие)] из requirements.txt — строки «имя==версия ; условие»."""
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = REQ_LINE.match(line)
+        if m:
+            out.append((m.group(1), m.group(2), (m.group(3) or "").strip()))
+    return out
+
+
+def _applies(marker: str):
+    """Строка требования относится к этому компьютеру? (условие вида python_full_version < '3.12').
+    None — проверить не удалось (нет библиотеки packaging), строку пропускаем."""
+    if not marker:
+        return True
+    try:
+        from packaging.markers import Marker
+        return Marker(marker).evaluate()
+    except Exception:
+        return None
+
+
+def _same(have: str, need: str) -> bool:
+    try:
+        from packaging.version import Version
+        return Version(have) == Version(need)
+    except Exception:
+        return have == need
+
+
+def version_mismatches(path: Path, installed=None) -> list:
+    """Расхождения установленных версий с requirements.txt (спецификация 09): ['имя: установлена X, нужна Y']."""
+    from importlib import metadata
+    installed = installed or metadata.version
+    out = []
+    for name, need, marker in pinned_versions(path):
+        if _applies(marker) is not True:
+            continue
+        try:
+            have = installed(name)
+        except metadata.PackageNotFoundError:
+            out.append(f"{name}: не установлена, нужна {need}")
+            continue
+        if not _same(have, need):
+            out.append(f"{name}: установлена {have}, нужна {need}")
+    return out
 
 
 VENV_HINT = ("    → создайте окружение на Python 3.14 (в терминале VS Code, в папке программы):\n"
              "        pymanager install 3.14\n"
              "        pymanager exec \"-V:3.14\" -m venv --clear .venv\n"
-             "        .venv\\Scripts\\python -m pip install -r requirements.txt")
+             "        .venv\\Scripts\\python -m pip install --require-hashes -r requirements.txt")
 
 
 def python_version_status(v):
@@ -99,6 +149,7 @@ def main(argv=None) -> int:
     st = load_settings(args.config)
     problems = 0
 
+    print(f"Проверка установки: «Поиск по НТД», версия {version_label()}")
     print("\n1. Python")
     v = sys.version_info
     level, hint = python_version_status(tuple(v[:2]))
@@ -127,6 +178,16 @@ def main(argv=None) -> int:
             print(f"{BAD} {name} не установлена")
             print(PIP_HINT)
             problems += 1
+    req = TOOL_DIR / "requirements.txt"
+    if req.exists():
+        diff = version_mismatches(req)
+        if diff:
+            print(f"{WARN} версии библиотек отличаются от requirements.txt (с ними программа не проверялась):")
+            for d in diff:
+                print(f"      {d}")
+            print(PIP_HINT)
+        else:
+            print(f"{OK} версии библиотек — как в requirements.txt")
 
     print("\n3. Полнотекстовый поиск SQLite (FTS5)")
     if fts5_available():
