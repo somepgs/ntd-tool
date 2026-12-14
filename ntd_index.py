@@ -40,6 +40,7 @@ from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text)
+from ntd_places import assign_places
 from ntd_registry import path_key, update_fingerprints, update_registry
 
 try:
@@ -61,7 +62,7 @@ CLAUSE_RES = [
     re.compile(rf"^(?P<num>[А-ЯЁA-Z]\.\d{{1,3}}(?:\.\d{{1,3}}){{0,4}})\.?\s+(?=[{_UP}])"),  # А.1 / Б.2.3
     re.compile(rf"^(?P<num>\d{{1,4}})\.\s+(?=[{_UP}])"),                             # 12. / 1260. Текст (правила, ПУЭ)
     re.compile(r"^(?P<num>(?:Статья|Глава|Параграф|Раздел)\s+\d{1,3}(?:-\d{1,2})?)(?:\.|\s|$)"),
-    re.compile(r"^(?P<num>\d{1,3}-(?:бап|тарау|параграф))(?:\.|\s|$)"),               # каз.: 5-бап
+    re.compile(r"^(?P<num>\d{1,3}-(?:бап|тарау|параграф|бөлім))(?:\.|\s|$)"),         # каз.: 5-бап
     re.compile(r"^(?P<num>(?:Приложение|ПРИЛОЖЕНИЕ)\s+[А-ЯЁA-Z\d]{1,3})(?:\s|$|\()"),
 ]
 HEADING_RE = re.compile(r"^(?P<num>\d{1,2})\s+(?=[А-ЯЁA-ZӘҒҚҢӨҰҮҺІ])")   # «4 Общие положения» (жирным)
@@ -682,12 +683,16 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
          size, mtime, res["pages"], len(res["chunks"]), len(res["tables"]), ocr_pages, no_text,
          now_human(), "\n".join(res["warnings"])))
     doc_id = cur.lastrowid
+    assign_places(res["chunks"])            # заголовки над пунктом и полное место (спецификация 11, 11.2)
     for ch in res["chunks"]:
-        c = con.execute("INSERT INTO chunks(doc_id, seq, page, page_end, clause, kind, text, spans) "
-                        "VALUES(?,?,?,?,?,?,?,?)",
+        c = con.execute("INSERT INTO chunks(doc_id, seq, page, page_end, clause, kind, text, spans, place, heads) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (doc_id, ch["seq"], ch["page"], ch["page_end"], ch["clause"], ch["kind"],
-                         ch["text"], ch["spans"]))
+                         ch["text"], ch["spans"], ch["place"], json.dumps(ch["heads"], ensure_ascii=False)))
         con.execute("INSERT INTO chunks_fts(rowid, stems) VALUES(?, ?)", (c.lastrowid, stem_text(ch["text"])))
+        if ch["heads"]:
+            con.execute("INSERT INTO chunks_ctx(rowid, context) VALUES(?, ?)",
+                        (c.lastrowid, stem_text(" ".join(ch["heads"]))))
     con.executemany("INSERT OR REPLACE INTO pages(doc_id, page, chars, ocr, images, images_no_text, tables) "
                     "VALUES(?,?,?,?,?,?,?)",
                     [(doc_id, p["page"], p["chars"], p["ocr"], p["images"], p["images_no_text"], p["tables"])
@@ -952,6 +957,7 @@ def main(argv=None) -> int:
 
     if done:
         con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
+        con.execute("INSERT INTO chunks_ctx(chunks_ctx) VALUES('optimize')")
         con.commit()
     docs = [dict(r) for r in con.execute("SELECT d.path, d.relpath, d.title, IFNULL(f.sha256, '') AS sha256 "
                                          "FROM docs d LEFT JOIN fingerprints f ON f.path = d.path")]

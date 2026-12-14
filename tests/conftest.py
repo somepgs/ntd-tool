@@ -27,7 +27,7 @@ import make_test_docs  # noqa: E402
 MAIN_PDF = str(Path("Пожарная безопасность/ТЕСТ 9.99-999-2026.pdf"))
 EMPTY_PDF = str(Path("Ошибки/ТЕСТ пустой.pdf"))
 INDEXED = {MAIN_PDF, "ТЕСТ 35 страниц.pdf", "ТЕСТ docx-версия.docx", "ТЕСТ кодировка 1251.txt",
-           "ТЕСТ переносы.pdf", "ТЕСТ скан 3 стр.pdf", EMPTY_PDF}
+           "ТЕСТ переносы.pdf", "ТЕСТ скан 3 стр.pdf", EMPTY_PDF, make_test_docs.RULES_NAME}
 FAILED = {"ТЕСТ битый.pdf", "ТЕСТ с паролем.pdf"}
 
 

@@ -38,6 +38,7 @@ from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, load_settings, now_human, now_stamp, open_file, read_registry,
                         setup_console)
+from ntd_places import split_place
 from ntd_search import SearchRequest, location, search
 
 HEADERS = ["№", "Раздел", "Вопрос — как вы бы искали", "Режим", "Файл 1", "Пункт 1", "Файл 2", "Пункт 2",
@@ -366,12 +367,22 @@ def norm_clause(s: str) -> str:
 
 
 def answer_matches(hit: dict, file_part: str, clause: str) -> bool:
-    """Фрагмент hit — правильный, если его файл содержит file_part и пункт совпадает или вложен в clause."""
+    """
+    Фрагмент hit — правильный, если его файл содержит file_part и пункт совпадает или вложен в clause.
+    Место можно указать полностью (спецификация 11, 11.2): «Приложение 1, п. 47», «Статья 70, п. 2»,
+    «Статья 70» — тогда приложение, раздел, глава, параграф и статья должны быть в полном месте фрагмента.
+    """
     path = _fold(hit.get("relpath") or "").replace("\\", "/")
     name = _fold(hit.get("name") or "")
     fp = _fold(file_part).replace("\\", "/")
     if not fp or (fp not in path and fp not in name):
         return False
+    labels, clause = split_place(clause)
+    if labels:
+        own = (hit.get("clause") or "").split(" / ")[0]          # метка самого фрагмента: «Статья 5»
+        have = {norm_clause(x) for x in split_place(hit.get("place") or "")[0] + split_place(own)[0]}
+        if not {norm_clause(x) for x in labels} <= have:
+            return False
     want = norm_clause(clause)
     if not want:
         return True

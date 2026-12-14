@@ -165,6 +165,8 @@ mark { background: var(--marker); color: inherit; padding: 0 1px; border-radius:
 .stamp .v-small { font-size: 13.5px; font-weight: 400; }
 .stamp .s { display: block; font-size: 12.5px; color: var(--ink-2); margin-top: 2px; overflow-wrap: anywhere; }
 .stamp .c-pg { border-right: 0; }
+.stamp .c-place { grid-column: 1 / -1; border-right: 0; }
+.stamp .v-mid { font-size: 15px; }
 .stamp .c-st { grid-column: span 2; border-right: 0; }
 .stamp .c-src { grid-column: 1 / -1; border-right: 0; border-bottom: 0; }
 .stamp .st-ok .v { color: var(--green); }

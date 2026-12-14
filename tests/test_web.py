@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pytest
-from conftest import MAIN_PDF
+from conftest import INDEXED, MAIN_PDF
 
 import ntd_web
 from ntd_common import load_settings
@@ -129,7 +129,7 @@ def test_ping_without_token(app):
 # --- данные -----------------------------------------------------------------
 def test_state_and_documents(app):
     code, s = jcall(app, "GET", "/api/state")
-    assert code == 200 and s["docs"] == 7 and s["index_exists"]
+    assert code == 200 and s["docs"] == len(INDEXED) and s["index_exists"]
     _, d = jcall(app, "GET", "/api/docs")
     main = next(x for x in d["docs"] if x["relpath"] == MAIN_PDF)
     assert main["label"] == "ТЕСТ 9.99-999-2026"                     # главное имя — имя файла

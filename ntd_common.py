@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "2"   # 2 — таблица fingerprints (отпечатки файлов, спецификация 07)
+SCHEMA_VERSION = "3"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.3.0.dev0"
@@ -278,7 +278,9 @@ CREATE TABLE IF NOT EXISTS chunks(
     clause TEXT,
     kind TEXT,
     text TEXT,
-    spans TEXT);
+    spans TEXT,
+    place TEXT,                 -- полное место: «Приложение 1, п. 47» (авто, спецификация 11, 11.2)
+    heads TEXT);                -- заголовки над фрагментом, JSON-список (снаружи внутрь)
 CREATE INDEX IF NOT EXISTS ix_chunks_doc ON chunks(doc_id, seq);
 CREATE TABLE IF NOT EXISTS pages(
     doc_id INTEGER, page INTEGER, chars INTEGER, ocr TEXT,
@@ -294,6 +296,10 @@ CREATE TABLE IF NOT EXISTS fingerprints(
 """
 FTS_SQL = ("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
            "stems, tokenize = 'unicode61 remove_diacritics 0')")
+# Основы слов заголовков над фрагментом (спецификация 11, 11.2) — отдельной таблицей, а не второй колонкой
+# chunks_fts: bm25 в FTS5 считает длину документа по всем колонкам, и заголовки меняли бы порядок строгого поиска.
+CTX_SQL = ("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_ctx USING fts5("
+           "context, tokenize = 'unicode61 remove_diacritics 0')")
 
 
 class NtdError(Exception):
@@ -350,6 +356,7 @@ def connect_db(st: Settings, create: bool = False, db: Path | None = None) -> sq
         if create and ver is None and not con.execute("SELECT 1 FROM sqlite_master WHERE name='docs'").fetchone():
             con.executescript(SCHEMA_SQL)                 # новый (пустой) индекс
             con.execute(FTS_SQL)
+            con.execute(CTX_SQL)
             con.execute("INSERT INTO meta(key, value) VALUES('schema', ?)", (SCHEMA_VERSION,))
             con.commit()
             ver = SCHEMA_VERSION
@@ -363,7 +370,8 @@ def connect_db(st: Settings, create: bool = False, db: Path | None = None) -> sq
 
 
 def delete_doc(con: sqlite3.Connection, doc_id: int) -> None:
-    con.execute("DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
+    for t in ("chunks_fts", "chunks_ctx"):
+        con.execute(f"DELETE FROM {t} WHERE rowid IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
     for t in ("chunks", "pages", "images"):
         con.execute(f"DELETE FROM {t} WHERE doc_id=?", (doc_id,))
     con.execute("DELETE FROM docs WHERE id=?", (doc_id,))

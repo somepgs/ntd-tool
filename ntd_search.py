@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import json
 import math
 import re
 import sqlite3
@@ -33,11 +34,11 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, NtdError, Query,
+from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, WORD_RE, NtdError, Query,
                         connect_db, doc_labels, highlight_ranges, list_sections, load_settings, make_snippet,
-                        match_sections, now_human, now_stamp, open_file, parse_query, path_key, pdf_link, read_registry,
-                        safe_filename, section_doc_ids, section_label, section_names, setup_console, spans_list,
-                        status_info, token_matcher)
+                        match_sections, norm_token, now_human, now_stamp, open_file, parse_query, path_key, pdf_link,
+                        read_registry, safe_filename, section_doc_ids, section_label, section_names, setup_console,
+                        spans_list, status_info, stem_text, token_matcher)
 
 try:
     import pymupdf
@@ -72,7 +73,7 @@ def doc_ids_for(con, filt: str):
             if f in f"{r['relpath']} {r['title'] or ''}".casefold()]
 
 
-COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.text, c.spans, "
+COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.text, c.spans, c.place, c.heads, "
         "d.path, d.relpath, d.name, d.title, d.ext")
 
 
@@ -97,7 +98,10 @@ def _filters(con, q, kind: str | None, ids):
 
 
 def run_search(con, q, limit: int, kind: str | None = None, ids=None):
-    """ids — список id документов (None — все); фильтр «док:» из запроса сужает его."""
+    """
+    Строгий поиск — только по тексту фрагмента (chunks_fts), без заголовков над ним (chunks_ctx): ярус 1.
+    ids — список id документов (None — все); фильтр «док:» из запроса сужает его.
+    """
     f = _filters(con, q, kind, ids)
     if f is None:
         return []
@@ -135,8 +139,9 @@ def _fts_phrase(stems) -> str:
 
 def term_weights(con, terms) -> tuple:
     """
-    Вес понятия — его редкость в индексе (idf, как в BM25): чем реже слово, тем важнее. Понятия, которых нет
-    ни в одном фрагменте, веса не получают — они возвращаются отдельно (absent).
+    Вес понятия — его редкость в тексте фрагментов (idf, как в BM25): чем реже слово, тем важнее. Понятия,
+    которых нет ни в одном фрагменте, веса не получают — они возвращаются отдельно (absent). Заголовки над
+    пунктом (chunks_ctx) в счёт не идут: слово главы повторено у каждого её пункта и иначе казалось бы частым.
     """
     n = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] or 1
     weights, absent = {}, []
@@ -154,16 +159,81 @@ def _has(stems_text: str, stems: tuple) -> bool:
     return f" {' '.join(stems)} " in stems_text
 
 
-def soft_hits(con, q, kind, ids, exclude: set, need: int, share: float) -> tuple:
+def _found(stems: str, context: str, terms) -> tuple:
+    """Какие понятия есть в тексте фрагмента и какие — только в заголовках над ним (по основам слов)."""
+    text, ctx = f" {stems} ", f" {context} "
+    in_text = {st_ for _w, st_ in terms if _has(text, st_)}
+    in_head = {st_ for _w, st_ in terms if st_ not in in_text and _has(ctx, st_)}
+    return in_text, in_head
+
+
+def _tier_rows(con, picked: list, tier: int) -> list:
+    """Строки фрагментов по списку (оценка, id, missing, в заголовке) в том же порядке."""
+    if not picked:
+        return []
+    byid = {r["id"]: dict(r) for r in con.execute(
+        f"SELECT {COLS} FROM chunks c JOIN docs d ON d.id = c.doc_id "
+        f"WHERE c.id IN ({','.join('?' * len(picked))})", [p[1] for p in picked])}
+    out = []
+    for score, cid, missing, heads in picked:
+        h = byid[cid]
+        h.update(score=score, tier=tier, missing=missing, head_words=heads)
+        out.append(h)
+    return out
+
+
+def _candidates(con, q, kind, ids, phrases: list) -> dict:
+    """
+    Фрагменты, где хотя бы одно из понятий есть в тексте (chunks_fts) или в заголовках над ним (chunks_ctx):
+    {id: (оценка BM25 по тексту, основы текста, основы заголовков)}. У найденных только по заголовку оценки
+    нет (0 — ниже всех). Не больше SOFT_CAP с каждой стороны.
+    """
+    f = _filters(con, q, kind, ids)
+    if f is None or not phrases:
+        return {}
+    where, params = f
+    w = "".join(" AND " + x for x in where)
+    match = " OR ".join(_fts_phrase(x) for x in phrases)
+    out = {}
+    for r in con.execute("SELECT c.id, bm25(chunks_fts) AS score, chunks_fts.stems AS stems, x.context AS context "
+                         "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
+                         "LEFT JOIN chunks_ctx x ON x.rowid = c.id "
+                         f"WHERE chunks_fts MATCH ?{w} ORDER BY score LIMIT ?", [match] + params + [SOFT_CAP]):
+        out[r["id"]] = (r["score"], r["stems"] or "", r["context"] or "")
+    for r in con.execute("SELECT c.id, t.stems AS stems, chunks_ctx.context AS context FROM chunks_ctx "
+                         "JOIN chunks c ON c.id = chunks_ctx.rowid JOIN chunks_fts t ON t.rowid = c.id "
+                         f"WHERE chunks_ctx MATCH ?{w} LIMIT ?", [match] + params + [SOFT_CAP]):
+        out.setdefault(r["id"], (0.0, r["stems"] or "", r["context"] or ""))
+    return out
+
+
+def head_hits(con, q, kind, ids, exclude: set, need: int) -> list:
+    """
+    Ярус 2 (спецификация 11, 11.2): все понятия запроса есть в пункте или в заголовках над ним (глава,
+    раздел, 4.2 над 4.2.3), но часть — только в заголовке. Порядок — по оценке BM25 текста пункта.
+    """
+    if need <= 0 or not q.terms:
+        return []
+    picked = []
+    for cid, (score, stems, context) in _candidates(con, q, kind, ids, [x for _w, x in q.terms]).items():
+        if cid in exclude:
+            continue
+        in_text, in_head = _found(stems, context, q.terms)
+        if in_head and len(in_text) + len(in_head) == len(q.terms):
+            picked.append((score, cid, [], [w for w, x in q.terms if x in in_head]))
+    picked.sort(key=lambda t: (t[0], t[1]))
+    return _tier_rows(con, picked[:need], 2)
+
+
+def soft_hits(con, q, kind, ids, exclude: set, need: int, share: float, weights: dict) -> list:
     """
     Ярус 3: фрагменты, где нашлась не меньше доли share общего веса понятий запроса (но не все понятия).
-    Выше — где нашлись более редкие и потому более важные слова; при равенстве — по оценке BM25.
-    Возвращает (фрагменты с ключами tier, missing; слова, которых нет в индексе).
+    Понятие из заголовка над пунктом тоже засчитывается. Выше — где нашлись более редкие и потому более
+    важные слова; при равенстве — по оценке BM25. weights — веса понятий (term_weights).
     """
-    weights, absent = term_weights(con, q.terms)
     total = sum(weights.values())
     if not weights or need <= 0:
-        return [], absent
+        return []
     bar = share * total - 1e-9
     # Кандидат обязан содержать хотя бы одно «тяжёлое» понятие: без них веса не хватит до порога.
     heavy, rest = [], total
@@ -172,36 +242,17 @@ def soft_hits(con, q, kind, ids, exclude: set, need: int, share: float) -> tuple
         rest -= weights[st_]
         if rest < bar:
             break
-    f = _filters(con, q, kind, ids)
-    if f is None:
-        return [], absent
-    where, params = f
-    sql = ("SELECT c.id, bm25(chunks_fts) AS score, chunks_fts.stems AS stems FROM chunks_fts "
-           "JOIN chunks c ON c.id = chunks_fts.rowid WHERE chunks_fts MATCH ?" +
-           "".join(" AND " + w for w in where) + " ORDER BY score LIMIT ?")
-    rows = con.execute(sql, [" OR ".join(_fts_phrase(x) for x in heavy)] + params + [SOFT_CAP])
     picked = []
-    for r in rows:
-        if r["id"] in exclude:
+    for cid, (score, stems, context) in _candidates(con, q, kind, ids, heavy).items():
+        if cid in exclude:
             continue
-        text = f" {r['stems']} "
-        cover = sum(w for x, w in weights.items() if _has(text, x))
-        if cover >= bar:
-            missing = [word for word, x in q.terms if x not in weights or not _has(text, x)]
-            picked.append((-cover, r["score"], r["id"], missing))
-    picked.sort(key=lambda t: (round(t[0], 9), t[1]))
-    picked = picked[:need]
-    if not picked:
-        return [], absent
-    byid = {r["id"]: dict(r) for r in con.execute(
-        f"SELECT {COLS} FROM chunks c JOIN docs d ON d.id = c.doc_id "
-        f"WHERE c.id IN ({','.join('?' * len(picked))})", [p[2] for p in picked])}
-    out = []
-    for _c, score, cid, missing in picked:
-        h = byid[cid]
-        h.update(score=score, tier=3, missing=missing)
-        out.append(h)
-    return out, absent
+        in_text, in_head = _found(stems, context, q.terms)
+        cover = sum(w for x, w in weights.items() if x in in_text or x in in_head)
+        if cover >= bar and len(in_text) + len(in_head) < len(q.terms):
+            missing = [word for word, x in q.terms if x not in in_text and x not in in_head]
+            picked.append((-cover, score, cid, missing, [w for w, x in q.terms if x in in_head]))
+    picked.sort(key=lambda t: (round(t[0], 9), t[1], t[2]))
+    return _tier_rows(con, [p[1:] for p in picked[:need]], 3)
 
 
 def pick_sections(con, st, values) -> tuple:
@@ -224,14 +275,37 @@ def pick_sections(con, st, values) -> tuple:
 
 
 def location(h) -> str:
+    """Страница и полное место пункта: «стр. 99, Глава 24, параграф 1, п. 590» (место — авто, спецификация 11.2)."""
     parts = []
     if h["page"]:
         parts.append(f"стр. {h['page']}" + (f"–{h['page_end']}" if h["page_end"] and h["page_end"] != h["page"] else ""))
-    if h["clause"]:
+    if h.get("place"):
+        parts.append(h["place"])
+    elif h["clause"]:
         c = h["clause"]
         parts.append(c if c.startswith(("Статья", "Глава", "Параграф", "Раздел", "Приложение", "Таблица"))
                      or "бап" in c else f"п. {c}")
     return ", ".join(parts) or "место не определено"
+
+
+def _heads_list(v) -> list:
+    """Заголовки над фрагментом из индекса (JSON-список); пусто или не читается — []."""
+    if isinstance(v, list):
+        return v
+    try:
+        out = json.loads(v or "[]")
+    except ValueError:
+        return []
+    return [x for x in out if isinstance(x, str)] if isinstance(out, list) else []
+
+
+def head_of(heads: list, word: str) -> str:
+    """Ближайший к пункту заголовок, в котором есть слово запроса (по основам)."""
+    stems = tuple(norm_token(w) for w in WORD_RE.findall(word))
+    for h in reversed(heads):
+        if stems and _has(f" {stem_text(h)} ", stems):
+            return h
+    return heads[-1] if heads else ""
 
 
 # ---------------------------------------------------------------------------
@@ -263,8 +337,10 @@ class SearchResult:
     page_end, clause, kind, text, spans, path, relpath, name, title, ext, score) и то, что из неё следует:
     ranges — позиции подсветки в text; label, sub — подписи документа; entry — строка реестра; level,
     status — статус в РК; loc — место (страница, пункт); source — откуда текст и пометка «сверить»;
-    cite — текст цитаты; section — {key, name}; tier — ярус (1 — все слова в пункте, 3 — не все слова,
-    спецификация 11, 11.4); missing — каких слов запроса нет в пункте.
+    cite — текст цитаты; section — {key, name}; place — полное место (авто, спецификация 11, 11.2); heads —
+    заголовки над пунктом; tier — ярус (1 — все слова в тексте пункта, 2 — часть слов только в заголовке над
+    ним, 3 — не все слова; спецификация 11, 11.4); missing — каких слов запроса нет ни в пункте, ни в заголовке;
+    in_head — слова, которые есть только в заголовке: [{word, head}].
     """
     query: Query | None = None
     hits: list = field(default_factory=list)
@@ -273,7 +349,7 @@ class SearchResult:
     missing: list = field(default_factory=list)  # выбранные разделы, которых нет в индексе
     empty: bool = False                         # пустой запрос
     limited: bool = False                       # найдено не меньше limit — показаны лучшие
-    soft: bool = False                          # был мягкий поиск (ярусы): запрос из простых слов
+    soft: bool = False                          # были ярусы: запрос из простых слов без «Все слова обязательно»
     absent: list = field(default_factory=list)  # слова запроса, которых нет ни в одном документе
 
     @property
@@ -336,17 +412,18 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
     try:
         rows = run_search(con, q, req.limit, req.kind, ids=ids)
         for h in rows:
-            h.update(tier=1, missing=[])
-        # Мягкое совпадение (11.4): ярус 1 — ровно то, что дал строгий поиск; ниже — пункты, где есть
-        # не все слова. Только для запроса из простых слов: старый синтаксис работает как раньше.
-        if q.plain and len(q.terms) >= 2 and q.regex is None and not req.all_words:
+            h.update(tier=1, missing=[], head_words=[])
+        # Ярусы (спецификация 11, 11.4 и 11.2): ярус 1 — ровно то, что дал строгий поиск по тексту пункта;
+        # ярус 2 — часть слов только в заголовке над пунктом; ярус 3 — есть не все слова. Только для
+        # запроса из простых слов: старый синтаксис работает как раньше.
+        if q.plain and q.terms and q.regex is None and not req.all_words:
             res.soft = True
-            if len(rows) < req.limit:
-                more, res.absent = soft_hits(con, q, req.kind, ids, {h["id"] for h in rows},
-                                             req.limit - len(rows), st.soft_share)
-                rows += more
-            else:
-                res.absent = term_weights(con, q.terms)[1]
+            weights, res.absent = term_weights(con, q.terms)
+            seen = {h["id"] for h in rows}
+            rows += head_hits(con, q, req.kind, ids, seen, req.limit - len(rows))
+            if len(q.terms) >= 2 and len(rows) < req.limit:
+                rows += soft_hits(con, q, req.kind, ids, seen | {h["id"] for h in rows},
+                                  req.limit - len(rows), st.soft_share, weights)
         elif q.plain and q.terms and q.regex is None and not rows:
             res.absent = term_weights(con, q.terms)[1]       # ничего не нашлось — каких слов нет совсем
     except sqlite3.OperationalError as e:
@@ -355,6 +432,8 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
     reg = read_registry(st) if reg is None else reg
     sec_of = {i: {"key": s["key"], "name": s["name"]} for s in sections for i in s["ids"]}
     for h in rows:
+        h["heads"] = _heads_list(h.get("heads"))
+        h["in_head"] = [{"word": w, "head": head_of(h["heads"], w)} for w in h.pop("head_words", [])]
         entry = reg.get(path_key(h["path"])) or {}
         level, status = status_info(entry)
         label, sub = doc_labels(h["name"], h["title"], entry)
@@ -384,11 +463,39 @@ def colorize(text: str, ranges, a: int, b: int) -> str:
 
 
 TIER_LINE = "Ниже — пункты, где есть не все слова запроса"
+TIER_LINES = {2: "Ниже — пункты, где часть слов запроса — в заголовке над пунктом", 3: TIER_LINE}
+
+
+def tier_line(hits: list, i: int) -> str:
+    """Подпись черты перед i-м фрагментом (с 0), если с него начинается новый ярус; иначе ""."""
+    t = hits[i].get("tier", 1)
+    return TIER_LINES.get(t, "") if t > 1 and (i == 0 or hits[i - 1].get("tier", 1) != t) else ""
 
 
 def missing_text(h) -> str:
     """Подпись пункта яруса «не все слова» (спецификация 11, 11.4)."""
     return "Нет в пункте: " + ", ".join(h["missing"]) if h.get("missing") else ""
+
+
+def in_head_text(h) -> str:
+    """Подпись слов, которые есть только в заголовке над пунктом (спецификация 11, 11.2)."""
+    return "; ".join(f"«{x['word']}» — в заголовке: {x['head']}" for x in h.get("in_head") or [])
+
+
+def heads_path(h) -> str:
+    """Путь пункта: заголовки над ним через «›» (спецификация 02.4)."""
+    return " › ".join(h.get("heads") or [])
+
+
+def tier_counts(hits: list) -> str:
+    """«со всеми словами — 3, слова в заголовке — 2, с частью слов — 5» (пустые ярусы 2 и 3 не называются)."""
+    n = [sum(1 for h in hits if h.get("tier", 1) == t) for t in (1, 2, 3)]
+    out = [f"со всеми словами — {n[0]}"]
+    if n[1]:
+        out.append(f"часть слов в заголовке — {n[1]}")
+    if n[2]:
+        out.append(f"с частью слов — {n[2]}")
+    return ", ".join(out)
 
 
 def absent_text(words) -> str:
@@ -399,8 +506,8 @@ def absent_text(words) -> str:
 def print_hits(res: SearchResult, show: int = 10) -> None:
     hits = res.hits
     for i, h in enumerate(hits[:show], 1):
-        if h.get("tier", 1) > 1 and (i == 1 or hits[i - 2].get("tier", 1) == 1):
-            print(f"\n{ANSI_DIM}——— {TIER_LINE} ———{ANSI_RESET}")
+        if tier_line(hits, i - 1):
+            print(f"\n{ANSI_DIM}——— {tier_line(hits, i - 1)} ———{ANSI_RESET}")
         text, rng = h["text"], h["ranges"]
         a, b = make_snippet(text, rng, 360)
         snip = ("…" if a > 0 else "") + colorize(text, rng, a, b) + ("…" if b < len(text) else "")
@@ -409,8 +516,9 @@ def print_hits(res: SearchResult, show: int = 10) -> None:
         print(f"\n{ANSI_BOLD}[{i}] {h['label']}{ANSI_RESET} — {h['loc']}{kind}  "
               f"{col}({h['status']}){ANSI_RESET}")
         print(f"{ANSI_DIM}    {h['relpath']}" + (f" · {h['sub']}" if h["sub"] else "") + ANSI_RESET)
-        if missing_text(h):
-            print(f"    {ANSI_DIM}{missing_text(h)}{ANSI_RESET}")
+        for note in (in_head_text(h), missing_text(h)):
+            if note:
+                print(f"    {ANSI_DIM}{note}{ANSI_RESET}")
         print("    " + snip.replace("\n", "\n    "))
     if len(hits) > show:
         print(f"\n… и ещё {len(hits) - show}. Все результаты — в HTML-отчёте.")
@@ -527,9 +635,10 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     hits, q = res.hits, res.query
     cache, parts = {}, []
     parts.append("<div class='note'><b>Это автоматический поиск.</b> Цитату для работы сверяйте по "
-                 "оригиналу (картинка страницы ниже и ссылка открывают PDF). Номер пункта определён "
-                 "программой — проверьте. Фрагменты с пометкой <b>OCR</b> распознаны с картинки и могут "
-                 "содержать ошибки. Статус документа берётся из вашего реестра: <b>«статус не проверен»</b> "
+                 "оригиналу (картинка страницы ниже и ссылка открывают PDF). Номер пункта и место (глава, "
+                 "статья, приложение) определены программой — проверьте. Фрагменты с пометкой <b>OCR</b> "
+                 "распознаны с картинки и могут содержать ошибки. Статус документа берётся из вашего реестра: "
+                 "<b>«статус не проверен»</b> "
                  "означает, что действие документа в РК ещё не подтверждено.</div>")
     by_doc = OrderedDict()
     for i, h in enumerate(hits, 1):
@@ -546,8 +655,8 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     if res.absent:
         parts.append(f"<div class='box'>{html.escape(absent_text(res.absent))}</div>")
     for i, h in enumerate(hits, 1):
-        if h.get("tier", 1) > 1 and (i == 1 or hits[i - 2].get("tier", 1) == 1):
-            parts.append(f"<div class='tier'>{TIER_LINE}</div>")
+        if tier_line(hits, i - 1):
+            parts.append(f"<div class='tier'>{html.escape(tier_line(hits, i - 1))}</div>")
         text, rng = h["text"], h["ranges"]
         a, b = make_snippet(text, rng, 700)
         snip = ("…" if a else "") + esc_hl(text[a:b], [(x - a, y - a) for x, y in rng if x >= a and y <= b]) + \
@@ -560,7 +669,9 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
                      f"<a href='{html.escape(link)}' title='Открыть файл'><b>{html.escape(title)}</b></a>"
                      f" — {html.escape(loc)}{kind}<span class='badge st-{lvl}'>{html.escape(label)}</span></div>"
                      f"<div class='file'>{html.escape(h['relpath'])}" + (f" · {html.escape(sub)}" if sub else "") +
-                     "</div>" + (f"<div class='miss'>{html.escape(missing_text(h))}</div>" if missing_text(h) else "")
+                     "</div>" + (f"<div class='file'>Над пунктом: {html.escape(heads_path(h))}</div>"
+                                 if h.get("heads") else "") + "".join(f"<div class='miss'>{html.escape(t)}</div>"
+                                        for t in (in_head_text(h), missing_text(h)) if t)
                      + f"<div class='snip'>{snip}</div>")
         if b - a < len(text):
             parts.append(f"<details><summary>Полный текст фрагмента ({len(text)} симв.)</summary>"
@@ -702,9 +813,8 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
         print("! " + res.note)
     if res.absent:
         print("! " + absent_text(res.absent))
-    full = sum(1 for h in res.hits if h.get("tier", 1) == 1)
     print(f"\nНайдено: {len(res.hits)}" + (" (показаны лучшие)" if res.limited else "")
-          + (f" — со всеми словами: {full}, с частью слов: {len(res.hits) - full}" if res.soft else ""))
+          + (f" — {tier_counts(res.hits)}" if res.soft and res.hits else ""))
     print_hits(res)
     if not args.no_html:
         path = build_html(res, shown.strip(), st, with_images=not args.no_images)

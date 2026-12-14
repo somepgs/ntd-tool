@@ -7,6 +7,12 @@ import { allSections, searchedSectionNames } from "./sections.js";
 
 function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }
 
+// Черта перед ярусом (спецификация 11: 11.2 — слово в заголовке над пунктом, 11.4 — не все слова)
+const TIER_LINES = {
+  2: "Ниже — пункты, где часть слов запроса — в заголовке над пунктом",
+  3: "Ниже — пункты, где есть не все слова запроса",
+};
+
 export function renderHits() {
   const ul = $("#hits"), rsum = $("#rsum");
   if (!ul) return;
@@ -35,10 +41,13 @@ export function renderHits() {
       `</li>`;
     return;
   }
-  const full = S.hits.filter((h) => h.tier === 1).length;
+  const tiers = [1, 2, 3].map((t) => S.hits.filter((h) => h.tier === t).length);
+  const counts = [`со всеми словами — ${tiers[0]}`]
+    .concat(tiers[1] ? [`часть слов в заголовке — ${tiers[1]}`] : [])
+    .concat(tiers[2] ? [`с частью слов — ${tiers[2]}`] : []).join(", ");
   const found = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
     `${plural(S.ndocs, "документе", "документах", "документах")}` +
-    (S.soft ? `: со всеми словами — ${full}, с частью слов — ${n - full}` : "") +
+    (S.soft ? `: ${counts}` : "") +
     (scoped ? ` — в разделах: ${scoped}` : "") +
     (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
   const more = [S.note, absent].filter(Boolean).join(" ");
@@ -52,10 +61,11 @@ export function renderHits() {
     if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
     if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
     tags.push(`<span class="tag st-${h.status.level}">${esc(statusShort(h.status))}</span>`);
-    const line = h.tier > 1 && (i === 0 || S.hits[i - 1].tier === 1)
-      ? `<li class="tier-line" role="presentation">Ниже — пункты, где есть не все слова запроса</li>` : "";
-    const miss = h.missing && h.missing.length
-      ? `<span class="hit-miss">Нет в пункте: ${esc(h.missing.join(", "))}</span>` : "";
+    const line = h.tier > 1 && (i === 0 || S.hits[i - 1].tier !== h.tier)
+      ? `<li class="tier-line" role="presentation">${TIER_LINES[h.tier]}</li>` : "";
+    const head = (h.in_head || []).map((x) => `«${esc(x.word)}» — в заголовке: ${esc(x.head)}`).join("; ");
+    const miss = (head ? `<span class="hit-miss">${head}</span>` : "") + (h.missing && h.missing.length
+      ? `<span class="hit-miss">Нет в пункте: ${esc(h.missing.join(", "))}</span>` : "");
     return line + `<li><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
       `<span class="hit-top"><span class="hit-doc" title="${esc(h.relpath)}">${esc(h.label)}</span>` +
       `<span class="hit-loc">${esc(h.loc)}</span></span>` + miss +
@@ -131,6 +141,8 @@ function renderPreview(h) {
     : `<button type="button" class="primary" data-act="open-doc">Открыть файл</button>`;
   const secLine = allSections().length > 1 && h.section && h.section.name
     ? `<span class="s">раздел ${esc(h.section.name)}</span>` : "";
+  const heads = h.heads && h.heads.length
+    ? `<span class="s">Над пунктом: ${h.heads.map(esc).join(" › ")}</span>` : "";
   const noImg = h.ext === ".pdf" ? "" :
     `<p class="note">Для файлов ${esc(h.ext.slice(1).toUpperCase())} картинки страницы нет — сверяйте цитату с самим файлом.</p>`;
   p.innerHTML = `
@@ -138,6 +150,7 @@ function renderPreview(h) {
       <div class="c c-doc"><span class="k">Документ</span><span class="v">${esc(h.label)}</span>${h.sub ? `<span class="s">${esc(h.sub)}</span>` : ""}</div>
       <div class="c c-cl"><span class="k">Пункт</span><span class="v">${esc(h.clause || "—")}</span></div>
       <div class="c c-pg"><span class="k">Стр.</span><span class="v">${esc(pages)}</span></div>
+      <div class="c c-place"><span class="k">Место — определено автоматически, проверить</span><span class="v v-mid">${esc(h.place || "—")}</span>${heads}</div>
       <div class="c c-file"><span class="k">Файл</span><span class="v v-small">${esc(h.relpath)}</span>${secLine}</div>
       <div class="c c-st st-${st.level}"><span class="k">Статус в РК</span><span class="v">${esc(st.text)}</span>${stSub ? `<span class="s">${esc(stSub)}</span>` : ""}</div>
       <div class="c c-src"><span class="k">Источник текста</span><span class="v v-small">${esc(h.source)}</span></div>

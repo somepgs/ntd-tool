@@ -71,10 +71,16 @@ def test_share_threshold_cuts_weak_matches(st, db):
 
 
 @pytest.mark.parametrize("q", ['"склад" резервуар', "склад ИЛИ резервуар", "склад -резервуар",
-                               "склад* резервуар", "склад"])
-def test_old_syntax_and_single_word_stay_strict(st, db, q):
+                               "склад* резервуар"])
+def test_old_syntax_stays_strict(st, db, q):
     res = find(st, db, q)
     assert not res.soft and all(h["tier"] == 1 for h in res.hits)
+
+
+def test_single_word_has_no_tier_of_missing_words(st, db):
+    """Одно слово: «не все слова» не бывает; слово только в заголовке над пунктом — ярус 2 (11.2)."""
+    res = find(st, db, "склад")
+    assert res.hits and all(h["tier"] in (1, 2) for h in res.hits)
 
 
 def test_hyphenated_word_is_one_concept():
