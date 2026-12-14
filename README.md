@@ -248,4 +248,5 @@ python -m pip install -r requirements-dev.txt
 python -m pytest
 ```
 Тесты сами создают вымышленные документы во временной папке и ничего не пишут в папку программы.
-Подробнее — в `CLAUDE.md`.
+Цели, устройство, принятые решения и план — в папке [`docs`](docs/README.md); что изменилось в каждой
+версии — в [`CHANGELOG.md`](CHANGELOG.md).
