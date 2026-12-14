@@ -23,7 +23,7 @@ export async function renderIndex() {
     <h1>Индекс</h1>
     <dl class="facts">
       <dt>${s.library.length > 1 ? "Папки библиотеки" : "Папка с нормативами"}</dt><dd>${libs}</dd>
-      <dt>В индексе</dt><dd>${s.index_exists ? `${s.docs} ${plural(s.docs, "документ", "документа", "документов")}, ${s.chunks} ${plural(s.chunks, "фрагмент", "фрагмента", "фрагментов")}` : "индекс ещё не создан"}</dd>
+      <dt>В индексе</dt><dd>${!s.index_exists ? "индекс ещё не создан" : s.index_error ? `<span class="bad">${esc(s.index_error)}</span>` : `${s.docs} ${plural(s.docs, "документ", "документа", "документов")}, ${s.chunks} ${plural(s.chunks, "фрагмент", "фрагмента", "фрагментов")}`}</dd>
       ${secFact}
       <dt>Последнее обновление</dt><dd>${esc(s.last_indexed || "—")}</dd>
       <dt>Распознавание сканов</dt><dd>${esc(s.ocr.note)}</dd>
@@ -37,6 +37,7 @@ export async function renderIndex() {
     <p class="note">«Обновить» читает только новые и изменённые файлы. «Пересоздать» читает все документы заново — это дольше. Искать можно и во время обновления. Перед изменением реестра сохраняется его копия.</p>
     <div class="jobbox" id="jobbox" hidden>
       <div class="job-head"><span id="jobTitle"></span><span id="jobCount"></span></div>
+      <p class="note" id="jobNote" hidden></p>
       <div class="progress"><i id="jobBar"></i></div>
       <div class="job-prog" id="jobProg"></div>
       <pre class="log" id="jobLog"></pre>
@@ -71,6 +72,8 @@ function drawJob(job, full = false) {
   $("#jobCount").textContent = job.doc_n ? `документ ${job.doc_i} из ${job.doc_n}` : "";
   $("#jobBar").style.width = job.doc_n ? `${Math.round((100 * job.doc_i) / job.doc_n)}%` : (job.running ? "3%" : "100%");
   $("#jobProg").textContent = job.progress || "";
+  $("#jobNote").textContent = job.note || "";
+  $("#jobNote").hidden = !job.note;
   const log = $("#jobLog");
   if (full) log.innerHTML = S.logLines.map(logLineHTML).join("\n");
   log.scrollTop = log.scrollHeight;
@@ -150,7 +153,7 @@ async function onIndexAction(e) {
     return;
   }
   if (act === "index" || act === "reindex") {
-    if (act === "reindex" && !confirm("Пересоздать индекс? Все документы будут прочитаны заново — это может занять несколько минут.")) return;
+    if (act === "reindex" && !confirm("Пересоздать индекс? Все документы будут прочитаны заново — это может занять несколько минут. Искать можно и во время пересоздания: по прежнему индексу.")) return;
     S.logLines = [];
     S.logSeq = 0;
     const r = await api("/api/index/start", { force: act === "reindex" });

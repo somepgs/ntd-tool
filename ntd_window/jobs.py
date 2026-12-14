@@ -15,6 +15,10 @@ from ntd_common import TOOL_DIR, NtdError
 from .base import ANSI_RE, NO_WINDOW, NOISE_RE, console_python, log
 
 
+REBUILD = "Пересоздание индекса"
+REBUILD_NOTE = "Идёт пересоздание индекса. Поиск работает по прежнему индексу до окончания."   # спецификация 08
+
+
 class Job:
     def __init__(self, app):          # app — App из ntd_web.py
         self.app = app
@@ -31,13 +35,14 @@ class Job:
 
     def brief(self) -> dict:
         return {"running": self.running, "kind": self.kind, "doc_i": self.doc_i, "doc_n": self.doc_n,
-                "progress": self.progress, "exit_code": self.exit_code}
+                "progress": self.progress, "exit_code": self.exit_code,
+                "note": REBUILD_NOTE if self.running and self.kind == REBUILD else ""}
 
     def start(self, force: bool) -> None:
         with self.lock:
             if self.running:
                 raise NtdError("Индексация уже идёт.")
-            self.running, self.kind = True, ("Пересоздание индекса" if force else "Обновление индекса")
+            self.running, self.kind = True, (REBUILD if force else "Обновление индекса")
             self.lines.clear()
             self.progress, self.doc_i, self.doc_n, self.exit_code = "", 0, 0, None
             self.started, self.finished, self._buf = time.time(), None, ""

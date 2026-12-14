@@ -294,31 +294,55 @@ def fts5_available() -> bool:
         return False
 
 
-def connect_db(st: Settings, create: bool = False, rebuild: bool = False) -> sqlite3.Connection:
-    if not create and not st.index_db.exists():
+OTHER_VERSION = ("Индекс создан другой версией программы. Нажмите «Индекс» → «Пересоздать индекс» "
+                 "(в терминале: python ntd_index.py --force).")
+OTHER_VERSION_REBUILDING = ("Идёт пересоздание индекса под новую версию программы. Поиск станет доступен после него "
+                            "(если пересоздание остановили — нажмите «Индекс» → «Пересоздать индекс» ещё раз).")
+
+
+def _schema_of(con: sqlite3.Connection):
+    """Номер схемы индекса (None — таблицы meta или записи о схеме нет)."""
+    try:
+        row = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    return row[0] if row else None
+
+
+def new_index_path(st: Settings) -> Path:
+    """Файл, в котором строится новый индекс при «Пересоздать индекс» (спецификация 08)."""
+    return st.index_db.with_name(st.index_db.name + "-new")
+
+
+def connect_db(st: Settings, create: bool = False, db: Path | None = None) -> sqlite3.Connection:
+    """
+    Открыть индекс (db — другой файл индекса, например новый при пересоздании). create — создать, если нет.
+    Номер схемы проверяется при любом открытии: индекс другой версии — понятное сообщение (NtdError).
+    """
+    db = db or st.index_db
+    if not create and not db.exists():
         raise NtdError("Индекс ещё не создан. Сначала запустите индексацию: python ntd_index.py")
     if not fts5_available():
         raise NtdError("В этой сборке Python нет SQLite FTS5 (полнотекстовый поиск). "
                        "Установите Python с python.org или из Microsoft Store.")
-    st.index_db.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(st.index_db, timeout=30)
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db, timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    if rebuild:
-        for t in ("chunks_fts", "chunks", "pages", "images", "docs", "failed", "fingerprints", "meta"):
-            con.execute(f"DROP TABLE IF EXISTS {t}")
-        con.commit()
-    if create:
-        con.executescript(SCHEMA_SQL)
-        con.execute(FTS_SQL)
-        row = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
-        if row is None:
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        ver = _schema_of(con)
+        if create and ver is None and not con.execute("SELECT 1 FROM sqlite_master WHERE name='docs'").fetchone():
+            con.executescript(SCHEMA_SQL)                 # новый (пустой) индекс
+            con.execute(FTS_SQL)
             con.execute("INSERT INTO meta(key, value) VALUES('schema', ?)", (SCHEMA_VERSION,))
-        elif row[0] != SCHEMA_VERSION:
-            con.close()
-            raise NtdError("Индекс создан другой версией скриптов. "
-                           "Запустите полную переиндексацию: python ntd_index.py --force")
-        con.commit()
+            con.commit()
+            ver = SCHEMA_VERSION
+        if ver != SCHEMA_VERSION:                         # индекс другой версии не трогаем
+            raise NtdError(OTHER_VERSION_REBUILDING if db == st.index_db and new_index_path(st).exists()
+                           else OTHER_VERSION)
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
