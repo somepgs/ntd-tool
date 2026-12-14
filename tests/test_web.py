@@ -202,6 +202,19 @@ def test_search_quality_check_creates_template_then_reports(app, tmp_path):
     assert call(app, "GET", r["url"])[0] == 200
 
 
+def test_registry_backups_folder_opens_from_the_window(app, tmp_path, monkeypatch):
+    import ntd_window.api_settings as api_settings
+    opened = []
+    monkeypatch.setattr(api_settings, "open_with_system", opened.append)
+    app.st.registry = tmp_path / "реестр_НТД.xlsx"
+    assert jcall(app, "POST", "/api/open", {"what": "backups"}, token=False)[0] == 403
+    code, r = jcall(app, "POST", "/api/open", {"what": "backups"})
+    assert code == 409 and "Копий реестра ещё нет" in r["error"] and not opened
+    (tmp_path / "копии_реестра").mkdir()
+    assert jcall(app, "POST", "/api/open", {"what": "backups"})[0] == 200
+    assert opened == [tmp_path / "копии_реестра"]
+
+
 def test_index_update_runs_in_background_with_clean_log(app):
     assert jcall(app, "POST", "/api/index/start", {"force": False})[0] == 200
     assert jcall(app, "POST", "/api/index/start", {"force": False})[0] == 409        # второй раз — нельзя

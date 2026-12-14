@@ -32,8 +32,9 @@ export async function renderIndex() {
       <button type="button" class="primary" data-act="index">Обновить индекс</button>
       <button type="button" data-act="reindex">Пересоздать индекс</button>
       <button type="button" data-act="check">Проверить установку</button>
+      <button type="button" data-act="backups">Открыть папку с копиями реестра</button>
     </div>
-    <p class="note">«Обновить» читает только новые и изменённые файлы. «Пересоздать» читает все документы заново — это дольше. Искать можно и во время обновления.</p>
+    <p class="note">«Обновить» читает только новые и изменённые файлы. «Пересоздать» читает все документы заново — это дольше. Искать можно и во время обновления. Перед изменением реестра сохраняется его копия.</p>
     <div class="jobbox" id="jobbox" hidden>
       <div class="job-head"><span id="jobTitle"></span><span id="jobCount"></span></div>
       <div class="progress"><i id="jobBar"></i></div>
@@ -126,8 +127,8 @@ async function onIndexAction(e) {
   const b = e.target.closest("button[data-act]");
   if (!b) return;
   const act = b.dataset.act;
-  if (act === "etalon") {
-    const r = await api("/api/open", { what: "etalon" });
+  if (act === "etalon" || act === "backups") {
+    const r = await api("/api/open", { what: act });
     if (r.error) toast(r.error, true);
     return;
   }
