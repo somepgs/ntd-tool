@@ -462,12 +462,12 @@
     setSeg("mode", S.mode);
     setSeg("kind", S.kind);
     await fillDocSelect();
-    const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched || S.stale);
+    const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched);
     if (changed && (q || S.clause)) {
       await doSearch(Number(params.get("sel") || 0));
-    } else if (q === null && (sectionsChanged() || (S.searched && S.stale))) {
+    } else if (S.searched && (S.stale || sectionsChanged())) {
       // Разделы поменяли на другой странице или индекс обновился после поиска — старые результаты устарели.
-      await searchAgain();
+      await repeatSearch(q !== null && params.get("sel") ? Number(params.get("sel")) : S.sel);
     } else {
       renderHits();
       if (S.hits.length) select(Math.max(0, S.sel), false, false);
@@ -476,18 +476,23 @@
     if (!S.searched) $("#q").focus();
   }
 
-  async function doSearch(selIndex = 0) {
+  // again — повтор уже сделанного поиска { q, mode, prev: выбранный фрагмент, record: записать в «Недавние» }:
+  // ищется то же, что искали, а не то, что сейчас набрано в форме.
+  async function doSearch(selIndex = 0, again = null) {
     if (!$("#q")) return;              // страницу «Поиск» уже закрыли
-    const q = $("#q").value.trim();
-    S.clause = $("#fclause").value.trim();
-    S.docId = $("#fdoc").value;
+    const q = again ? again.q : $("#q").value.trim();
+    const mode = again ? again.mode : S.mode;
+    if (!again) {
+      S.clause = $("#fclause").value.trim();
+      S.docId = $("#fdoc").value;
+    }
     if (!q && !S.clause) {
       $("#q").focus();
       toast("Введите, что найти");
       return;
     }
-    S.q = q;
-    S.lastQ = { q, mode: S.mode };
+    if (!again) S.q = q;
+    S.lastQ = { q, mode };
     const my = ++S.searchSeq;
     S.duringJob = jobRunning();
     S.stale = false;
@@ -506,12 +511,14 @@
     }
     rsum.textContent = "Ищу…";
     const res = await api("/api/search", {
-      q, mode: S.mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
+      q, mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
       sections: sections || [],
     });
     if (my !== S.searchSeq) return;   // пока ждали ответ, начат новый поиск — этот ответ уже не нужен
     const shown = !!$("#hits");       // пока ждали, могли открыть другую страницу
-    if (shown && JSON.stringify(activeSections()) !== S.lastSec) return searchAgain(selIndex);   // сменили разделы
+    if (shown && JSON.stringify(activeSections()) !== S.lastSec) {      // сменили разделы — тот же поиск заново
+      return doSearch(selIndex, { q, mode, prev: again && again.prev, record: !again || again.record });
+    }
     S.searched = true;
     if (res.error) {
       S.errors = [res.error];
@@ -525,19 +532,27 @@
       S.limited = !!res.limited;
     }
     S.sel = -1;
-    if (q && !S.errors.length) remember(q, S.mode);
+    if (q && !S.errors.length && (!again || again.record)) remember(q, mode);
     if (!shown) return;               // покажем, когда вернутся на «Поиск» (адрес страницы не трогаем)
     renderHits();
-    if (S.hits.length) select(Math.min(selIndex, S.hits.length - 1));
+    if (S.hits.length) select(again && again.prev ? sameHit(again.prev) : Math.min(selIndex, S.hits.length - 1));
     else renderPreviewEmpty();
     updateHash();
   }
 
-  // Искать заново с тем, что в форме; форма пуста — убрать устаревшие результаты.
-  async function searchAgain(selIndex = 0) {
+  // Повторить последний поиск (индекс обновился, разделы поменяли на другой странице): то же, что искали,
+  // не трогая набранное в форме; выбранный фрагмент остаётся выбранным; в «Недавние запросы» не пишется.
+  async function repeatSearch(selIndex = S.sel) {
     if (!$("#q")) return;
-    if ($("#q").value.trim() || $("#fclause").value.trim()) await doSearch(selIndex);
-    else clearResults();
+    if (!S.lastQ.q && !S.clause) return clearResults();
+    await doSearch(0, { q: S.lastQ.q, mode: S.lastQ.mode, prev: S.hits[selIndex] || null, record: false });
+  }
+
+  // Тот же фрагмент в новых результатах: по номеру, а если индекс пересоздан — по документу, странице и пункту.
+  function sameHit(prev) {
+    let i = S.hits.findIndex((h) => h.id === prev.id);
+    if (i < 0) i = S.hits.findIndex((h) => h.relpath === prev.relpath && h.page === prev.page && h.clause === prev.clause);
+    return Math.max(0, i);
   }
 
   // Убрать результаты, которые больше не соответствуют условиям поиска.
@@ -601,11 +616,11 @@
         `</li>`;
       return;
     }
-    rsum.textContent = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
+    const found = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
       `${plural(S.ndocs, "документе", "документах", "документах")}` +
       (scoped ? ` — в разделах: ${scoped}` : "") +
-      (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "") +
-      (S.note ? ". " + S.note : "");
+      (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
+    rsum.textContent = found + (S.note ? (/[.!?]$/.test(found) ? " " : ". ") + S.note : "");
     const manySections = allSections().length > 1;
     ul.innerHTML = S.hits.map((h, i) => {
       const tags = [];
@@ -956,7 +971,7 @@
         drawWhere();
         await fillDocSelect();
         // Пока ждали список документов, могли уйти на другую страницу — тогда повторим поиск при возврате.
-        if ((S.stale || sectionsChanged()) && parseHash().name === "search") searchAgain();
+        if (S.searched && (S.stale || sectionsChanged()) && parseHash().name === "search") repeatSearch();
       }
       else if (page === "docs") renderDocs($("#dfilter") ? $("#dfilter").value : "");
     }

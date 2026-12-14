@@ -175,6 +175,9 @@ def test_search_says_which_selected_sections_were_not_searched(app, secs):
     r = search(app, q="резервуаров", sections=[secs[FIRE]["key"], "C:\\ai\\norm::oil"])
     assert r["hits"] and all(h["section"]["name"] == FIRE for h in r["hits"])
     assert "oil" in r["note"] and "не искали" in r["note"] and "::" not in r["note"]
+    assert r["note"] == "Раздела «oil» нет в индексе, в нём не искали."      # законченное предложение
+    r = search(app, q="резервуаров", sections=[secs[FIRE]["key"], "C:\\ai\\norm::oil", "C:\\ai\\norm::gas"])
+    assert r["note"] == "Разделов нет в индексе, в них не искали: oil, gas."
     assert search(app, q="резервуаров", sections=[secs[FIRE]["key"]])["note"] == ""
 
 
@@ -508,7 +511,7 @@ def make_registry(st, rows):
 def registry_rows(st):
     import openpyxl
     ws = openpyxl.load_workbook(st.registry).worksheets[0]
-    return [(r[0].value, r[2].value or "") for r in ws.iter_rows(min_row=2)]
+    return [(r[0].value, r[2].value or "") for r in ws.iter_rows(min_row=2) if r[0].value]
 
 
 def test_registry_rows_move_all_at_once(tmp_path):
@@ -524,11 +527,11 @@ def test_registry_rows_move_all_at_once(tmp_path):
 def test_registry_conflict_keeps_both_rows_and_is_reported(tmp_path):
     from ntd_common import rename_registry_rows
     st = load_settings(make_cfg(tmp_path, "library = X"))
-    # на новом пути — строка со статусом (конфликт) и пустая строка от прошлых запусков (удаляется);
+    # на новом пути — строка со статусом (конфликт) и пустая строка от прошлых запусков (очищается);
     # две строки одного документа (разный регистр) переносятся вместе
     make_registry(st, [("a", "отменён"), ("new-a", "действует"), ("b", ""), ("B", "отменён"), ("new-b", None)])
     res = rename_registry_rows(st, {"a": "new-a", "b": "new-b"})
-    assert res["moved"] == 1 and res["conflicts"] == [("a", "new-a")]
+    assert res["moved"] == 1 and res["conflicts"] == [("a", "new-a", "строка")]
     assert sorted(registry_rows(st)) == [("a", "отменён"), ("new-a", "действует"), ("new-b", ""), ("new-b", "отменён")]
 
 
@@ -639,3 +642,142 @@ def test_library_line_is_added_to_an_unusual_paths_section(tmp_path):
         st = load_settings(cfg)
         assert st.library_raw == [str(a)] and st.index_db == tmp_path / "my.sqlite"
         assert cfg.read_text(encoding="utf-8").count("[paths]") == 1
+
+
+# --- четвёртая проверка: пересоздание, конфликты, ссылки в реестре, совпадение путей ----------------------
+def set_status(st, rows):
+    """Вписать статусы в существующий реестр: {путь: статус}."""
+    import openpyxl
+    wb = openpyxl.load_workbook(st.registry)
+    for r in wb.worksheets[0].iter_rows(min_row=2):
+        if r[0].value in rows:
+            r[2].value = rows[r[0].value]
+    wb.save(st.registry)
+
+
+def registry_cannot_be_saved(monkeypatch):
+    import ntd_index
+    monkeypatch.setattr(ntd_index, "rename_registry_rows",
+                        lambda st, renames: {"moved": 0, "conflicts": [], "error": "реестр нельзя сохранить"})
+
+
+@pytest.mark.parametrize("trouble", [KeyboardInterrupt, RuntimeError])
+def test_rebuild_that_stops_early_keeps_documents_with_their_registry_rows(tmp_path, monkeypatch, trouble):
+    # «Пересоздать индекс» при открытом реестре: документы остаются в прежних разделах. Если пересоздание
+    # прервали или документ не прочитался, решение не теряется — в следующий раз документ переедет вместе
+    # со своей строкой реестра.
+    import ntd_index
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt", "norm/oil/rus/b.txt"], norm / "oil")
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    st = load_settings(cfg)
+    set_status(st, {str(Path("rus/a.txt")): "отменён", str(Path("rus/b.txt")): "действует"})
+    add_library_folder(st, str(norm))
+    registry_cannot_be_saved(monkeypatch)
+    real = ntd_index.extract_document
+
+    def extract(path, *a, **kw):
+        if path.name == "b.txt":
+            raise trouble("сбой")
+        return real(path, *a, **kw)
+    monkeypatch.setattr(ntd_index, "extract_document", extract)
+    ntd_index.main(["--config", str(cfg), "--force"])
+    assert sections_of(cfg) == {"rus": 2}                              # оба пока на прежнем месте
+    monkeypatch.undo()
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc in (0, 2), out
+    assert sections_of(cfg) == {"oil": 2}
+    reg = read_registry(load_settings(cfg))
+    assert reg[str(Path("oil/rus/a.txt")).lower()]["status"] == "отменён"
+    assert reg[str(Path("oil/rus/b.txt")).lower()]["status"] == "действует"
+    assert str(Path("rus/b.txt")).lower() not in reg
+
+
+def test_emptied_registry_row_does_not_shift_links_of_other_rows(tmp_path):
+    # Пустая строка, оставшаяся на новом пути от прошлых запусков, очищается, а не удаляется: ссылки
+    # в колонке «Чем подтверждён статус» остаются у своих документов.
+    import openpyxl
+    from ntd_common import REG_HEADERS, rename_registry_rows
+    st = load_settings(make_cfg(tmp_path, "library = X"))
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(REG_HEADERS)
+    ws.append(["new-a", "", "", "", "", "", "файл не найден"])
+    ws.append(["a", "", "действует", "", "источник A", "", "есть"])
+    ws.append(["b", "", "отменён", "", "источник B", "", "есть"])
+    ws["E3"].hyperlink = "https://example.org/A"
+    ws["E4"].hyperlink = "https://example.org/B"
+    wb.save(st.registry)
+    assert rename_registry_rows(st, {"a": "new-a"})["moved"] == 1
+    ws = openpyxl.load_workbook(st.registry).worksheets[0]
+    links = {r[0].value: (r[4].value, r[4].hyperlink.target if r[4].hyperlink else None)
+             for r in ws.iter_rows(min_row=2) if r[0].value}
+    assert links == {"new-a": ("источник A", "https://example.org/A"), "b": ("источник B", "https://example.org/B")}
+    assert read_registry(st)["new-a"]["status"] == "действует"
+
+
+def test_registry_conflict_message_asks_only_where_a_decision_is_needed(tmp_path):
+    # Цепочка: x.txt → general/x.txt, general/x.txt → oil/general/x.txt, а на oil/general/x.txt — старая
+    # строка со статусом. Решать человеку нужно только о ней; x.txt ждёт и переедет сам.
+    from ntd_common import rename_registry_rows
+    from ntd_index import move_registry_rows
+    st = load_settings(make_cfg(tmp_path, "library = X"))
+    make_registry(st, [("x.txt", "отменён"), ("general/x.txt", "действует"), ("oil/general/x.txt", "заменён")])
+    res = rename_registry_rows(st, {"x.txt": "general/x.txt", "general/x.txt": "oil/general/x.txt"})
+    assert res["moved"] == 0
+    assert sorted(res["conflicts"]) == [("general/x.txt", "oil/general/x.txt", "строка"),
+                                        ("x.txt", "general/x.txt", "очередь")]
+    make_registry(st, [("x.txt", "отменён"), ("general/x.txt", "действует"), ("oil/general/x.txt", "заменён")])
+    stay, note = move_registry_rows(st, {"k1": ("R", "x.txt", "general/x.txt"),
+                                         "k2": ("R", "general/x.txt", "oil/general/x.txt")})
+    assert stay == {"k1", "k2"}
+    decide, wait = note.split("\n")
+    assert "«general/x.txt» → «oil/general/x.txt»" in decide and "x.txt» → «general" not in decide
+    assert "«x.txt» → «general/x.txt»" in wait and "сам" in wait
+
+
+def test_two_documents_moving_to_one_registry_row_are_explained(tmp_path):
+    from ntd_common import rename_registry_rows
+    st = load_settings(make_cfg(tmp_path, "library = X"))
+    make_registry(st, [("a", "отменён"), ("b", "действует")])
+    res = rename_registry_rows(st, {"a": "c", "b": "C"})
+    assert sorted(res["conflicts"]) == [("a", "c", "два"), ("b", "C", "два")]
+
+
+@pytest.mark.parametrize("why", ["conflict", "excel"])
+def test_new_document_with_the_path_of_a_staying_document_waits(tmp_path, monkeypatch, capsys, why):
+    # norm/oil/rus/a.txt остаётся в прежнем разделе (путь в библиотеке «rus/a.txt»), а после добавления norm
+    # тот же путь получил бы другой файл — norm/rus/a.txt. Он подождёт: иначе два документа делили бы одну
+    # строку реестра (и статус одного показывался бы у другого).
+    import ntd_index
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt"], norm / "oil")
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    st = load_settings(cfg)
+    if why == "conflict":
+        make_registry(st, [(str(Path("rus/a.txt")), "отменён"), (str(Path("oil/rus/a.txt")), "действует")])
+    else:
+        make_registry(st, [(str(Path("rus/a.txt")), "отменён")])
+        registry_cannot_be_saved(monkeypatch)
+    other = norm / "rus" / "a.txt"
+    other.parent.mkdir(parents=True)
+    other.write_text("Другой документ про резервуары", encoding="utf-8")
+    add_library_folder(st, str(norm))
+    for force in ([], ["--force"]):
+        ntd_index.main(["--config", str(cfg), *force])
+        out = capsys.readouterr().out
+        assert "пока не добавлен" in out and str(Path("rus/a.txt")) in out, out
+        con = connect_db(load_settings(cfg))
+        paths = [r[0] for r in con.execute("SELECT path FROM docs")]
+        con.close()
+        assert paths == [str(norm / "oil" / "rus" / "a.txt")]
+        reg = read_registry(load_settings(cfg))
+        assert reg[str(Path("rus/a.txt")).lower()]["status"] == "отменён"
+    monkeypatch.undo()
+    if why == "excel":                                                 # реестр закрыли — всё на своих местах
+        rc, out = run_tool("ntd_index.py", "--config", cfg)
+        assert rc == 0, out
+        reg = read_registry(load_settings(cfg))
+        assert reg[str(Path("oil/rus/a.txt")).lower()]["status"] == "отменён"
+        assert reg[str(Path("rus/a.txt")).lower()]["status"] == ""
+        assert sections_of(cfg) == {"oil": 1, "rus": 1}

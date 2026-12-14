@@ -767,11 +767,14 @@ def rename_registry_rows(st: Settings, renames: dict) -> dict:
     Путь документа в библиотеке стал другим (изменился список папок библиотеки): перенести его строки реестра
     на новый путь, чтобы не потерять статус, который вписал человек. renames — {старый путь: новый}.
 
-    Все переносы делаются разом (цепочки и обмены путями не зависят от порядка). Строка не переносится, если на
-    новом пути уже есть строка с данными человека или туда же переезжает другой документ — это «конфликт»:
-    документ остаётся на старом пути, пока человек не оставит в реестре одну строку. Пустые строки, оставшиеся
-    на новом пути от прошлых запусков, удаляются. → {"moved": сколько документов, "conflicts": [(старый, новый)],
-    "error": "" или почему реестр не сохранить — тогда не перенесено ничего}.
+    Все переносы делаются разом (цепочки и обмены путями не зависят от порядка). Строка не переносится («конфликт»,
+    документ остаётся на старом пути), если:
+      «строка» — на новом пути уже есть строка с данными человека: решает человек, оставив в реестре одну строку;
+      «два»    — на этот путь переезжают сразу два документа;
+      «очередь» — на новом пути строка документа, который сам пока остаётся на месте: переедет следом за ним.
+    Пустые строки, оставшиеся на новом пути от прошлых запусков, очищаются (не удаляются: иначе ссылки и
+    объединённые ячейки Excel съехали бы на соседние строки). → {"moved": сколько документов,
+    "conflicts": [(старый, новый, причина)], "error": "" или почему реестр не сохранить — тогда не перенесено ничего}.
     """
     out = {"moved": 0, "conflicts": [], "error": ""}
     ren = {str(o): str(n) for o, n in (renames or {}).items() if str(o).lower() != str(n).lower()}
@@ -779,6 +782,7 @@ def rename_registry_rows(st: Settings, renames: dict) -> dict:
         return out
     try:
         import openpyxl
+        from openpyxl.cell.cell import MergedCell
     except ImportError:          # без openpyxl реестр не читается вовсе — статусы и так не показываются
         return out
     try:
@@ -795,32 +799,36 @@ def rename_registry_rows(st: Settings, renames: dict) -> dict:
     olds = {o.lower(): (o, n) for o, n in ren.items() if o.lower() in rows}
     go = set(olds)
 
-    def blocked(o, targets) -> bool:
+    def blocked(o, targets) -> str:
         t = olds[o][1].lower()
         if targets[t] > 1:
-            return True          # на один путь переезжают два документа
+            return "два"         # на один путь переезжают два документа
         if t in go:
-            return False         # строки на новом пути сами уезжают
+            return ""            # строки на новом пути сами уезжают
         if t in olds:
-            return True          # там строка документа, который сам остаётся на месте
-        return any(_registry_human_data(r) for r in rows.get(t, []))
+            return "очередь"     # там строка документа, который сам остаётся на месте
+        return "строка" if any(_registry_human_data(r) for r in rows.get(t, [])) else ""
 
+    why = {}
     while True:                  # убираем конфликты, пока набор переносов не перестанет меняться
         targets = Counter(olds[o][1].lower() for o in go)
-        bad = {o for o in go if blocked(o, targets)}
+        bad = {o: b for o in go if (b := blocked(o, targets))}
         if not bad:
             break
-        go -= bad
-    out["conflicts"] = [olds[o] for o in sorted(set(olds) - go)]
+        why.update(bad)
+        go -= set(bad)
+    out["conflicts"] = [(*olds[o], why[o]) for o in sorted(set(olds) - go)]
     if not go:
         return out
-    stale = sorted({r[0].row for o in go if olds[o][1].lower() not in go
-                    for r in rows.get(olds[o][1].lower(), [])}, reverse=True)
+    stale = [r for o in go if olds[o][1].lower() not in go for r in rows.get(olds[o][1].lower(), [])]
     for o in go:
         for r in rows[o]:
             r[0].value = olds[o][1]
-    for i in stale:              # пустые строки на новом пути (данных человека в них нет — проверено выше)
-        ws.delete_rows(i)
+    for r in stale:              # пустые строки на новом пути (данных человека в них нет — проверено выше)
+        for c in r:
+            if not isinstance(c, MergedCell):
+                c.value = None
+                c.hyperlink = None
     try:
         wb.save(st.registry)
     except PermissionError:

@@ -688,6 +688,11 @@ def previous_docs(st) -> dict:
         return {}
 
 
+def _pairs(pairs) -> str:
+    text = "; ".join(f"«{old}» → «{new}»" for old, new in pairs[:5])
+    return text + (f" и ещё {len(pairs) - 5}" if len(pairs) > 5 else "")
+
+
 def move_registry_rows(st, moving: dict) -> tuple:
     """
     moving — {path_key: (прежняя папка библиотеки, прежний путь в библиотеке, новый путь в библиотеке)}.
@@ -701,19 +706,61 @@ def move_registry_rows(st, moving: dict) -> tuple:
         return stay, (f"Папки библиотеки изменились, но документы пока остаются в прежних разделах ({len(stay)}): "
                       f"{res['error']}. Закройте реестр (или снимите с него «только чтение») и обновите индекс "
                       "ещё раз — статусы перенесутся вместе с документами.") if stay else ""
-    clash = {old.lower() for old, _ in res["conflicts"]}
-    stay = {key for key, (_, old, _new) in moving.items() if old.lower() in clash}
+    held = {old.lower() for old, _new, _why in res["conflicts"]}
+    stay = {key for key, (_, old, _new) in moving.items() if old.lower() in held}
     n = len(moving) - len(stay)
     lines = []
     if n:
         lines.append(f"Папки библиотеки изменились — документы перенесены в новые разделы: {n}"
                      + (f"; строки реестра перенесены вместе с ними: {res['moved']}" if res["moved"] else ""))
-    if res["conflicts"]:
-        pairs = "; ".join(f"«{old}» → «{new}»" for old, new in res["conflicts"][:5])
-        more = f" и ещё {len(res['conflicts']) - 5}" if len(res["conflicts"]) > 5 else ""
-        lines.append(f"Реестр: на новом пути уже есть другая строка — документы остаются в прежних разделах "
-                     f"({len(stay)}), пока в реестре не останется одна строка из двух: {pairs}{more}.")
+    why = {w: [(o, nw) for o, nw, x in res["conflicts"] if x == w] for w in ("строка", "два", "очередь")}
+    if why["строка"]:
+        lines.append(f"Реестр: на новом пути уже есть другая строка со статусом или примечанием — документы "
+                     f"остаются в прежних разделах ({len(why['строка'])}), пока в реестре не останется одна строка "
+                     f"из двух (лишнюю удалите): {_pairs(why['строка'])}.")
+    if why["два"]:
+        lines.append(f"Реестр: на один и тот же путь переходят два документа из разных папок библиотеки — они "
+                     f"остаются в прежних разделах ({len(why['два'])}); переименуйте файл или папку у одного из них: "
+                     f"{_pairs(why['два'])}.")
+    if why["очередь"]:
+        lines.append(f"Ждут своей очереди ({len(why['очередь'])}): новый путь пока занят документом, который сам "
+                     f"остаётся на месте, — эти документы перенесутся сами вслед за ним, удалять ничего не нужно: "
+                     f"{_pairs(why['очередь'])}.")
     return stay, "\n".join(lines)
+
+
+def hold_back(stay: set, moving: dict, fresh: dict) -> tuple:
+    """
+    Документ, который остаётся в прежней папке библиотеки, сохраняет прежний путь в библиотеке. Этот путь не
+    должен достаться другому документу (иначе у двух документов будет одна строка реестра и один статус):
+    переезжающий туда документ тоже остаётся на месте, новый — пока не добавляется в индекс.
+    moving — {ключ: (прежняя папка, прежний путь, новый путь)}, fresh — {ключ: путь} новых документов.
+    → (все остающиеся, сколько из них добавилось здесь, ключи отложенных новых документов).
+    """
+    stay, extra = set(stay), 0
+    while stay:
+        taken = {moving[k][1].lower() for k in stay}
+        more = {k for k, (_, old, new) in moving.items()
+                if k not in stay and old.lower() != new.lower() and new.lower() in taken}
+        if not more:
+            break
+        stay |= more
+        extra += len(more)
+    taken = {moving[k][1].lower() for k in stay}
+    return stay, extra, {k for k, rel in fresh.items() if rel.lower() in taken}
+
+
+def hold_back_note(extra: int, wait: list) -> str:
+    lines = []
+    if extra:
+        lines.append(f"Ещё документы остаются в прежних разделах ({extra}): их новый путь в библиотеке пока занят "
+                     "документом, который сам остаётся на месте, — перенесутся вслед за ним.")
+    if wait:
+        lines.append(f"Новые документы пока не добавлены в индекс ({len(wait)}): путь в библиотеке у них такой же, "
+                     "как у документа, который ещё остаётся в прежнем разделе, — добавятся, когда он переедет: "
+                     + "; ".join(f"«{rel}»" for rel in sorted(wait)[:5])
+                     + (f" и ещё {len(wait) - 5}" if len(wait) > 5 else "") + ".")
+    return "\n".join(lines)
 
 
 def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> int:
@@ -789,22 +836,27 @@ def main(argv=None) -> int:
     files = collect_files(st, args.only)
     # Документ, у которого изменилась папка библиотеки (а с ней — путь в библиотеке и раздел), переносится
     # вместе со своей строкой реестра Excel: статус, вписанный человеком, привязан к этому пути.
-    stay_root, move_note = {}, ""
+    stay_old, wait, move_note = {}, set(), ""
     if rebuild:
         # Перед пересозданием: старый индекс ещё есть — переносим строки реестра заранее. Что перенести нельзя,
         # пишется под прежней папкой библиотеки (путь в библиотеке не меняется) — перенесём в следующий раз.
         prev = previous_docs(st)
-        moving = {}
+        moving, fresh = {}, {}
         for root, p in files:
-            old, rel = prev.get(path_key(p)), str(p.relative_to(root))
-            if old and old[1].lower() != rel.lower():
-                moving[path_key(p)] = (old[0], old[1], rel)
+            key, rel = path_key(p), str(p.relative_to(root))
+            old = prev.get(key)
+            if old is None:
+                fresh[key] = rel
+            elif old[1].lower() != rel.lower():
+                moving[key] = (old[0], old[1], rel)
         stay, move_note = move_registry_rows(st, moving)
-        stay_root = {key: Path(moving[key][0]) for key in stay}
+        stay, extra, wait = hold_back(stay, moving, fresh)
+        move_note = "\n".join(x for x in (move_note, hold_back_note(extra, [fresh[k] for k in wait])) if x)
+        stay_old = {key: (Path(moving[key][0]), moving[key][1]) for key in stay}
     con = connect_db(st, create=True, rebuild=rebuild)
     known = {path_key(r["path"]): r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
     failed = {path_key(r["path"]): r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
-    todo, skipped_failed, moving = [], [], {}
+    todo, skipped_failed, moving, fresh = [], [], {}, {}
     for root, p in files:
         try:
             s = p.stat()
@@ -812,25 +864,41 @@ def main(argv=None) -> int:
             continue
         key = path_key(p)
         k, f = known.get(key), failed.get(key)
+        rel = str(p.relative_to(root))
+        if key in wait:
+            continue                                        # новый документ подождёт (см. hold_back)
         if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (args.force or args.only):
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
         elif (args.force or args.ocr_all or k is None or k["size"] != s.st_size
               or k["mtime"] != int(s.st_mtime)):
-            todo.append((stay_root.get(key, root), p, s.st_size, int(s.st_mtime)))
-        rel = str(p.relative_to(root))
-        if k is not None and (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
+            todo.append((stay_old[key][0] if key in stay_old else root, p, s.st_size, int(s.st_mtime)))
+        if k is None:
+            fresh[key] = rel
+        elif (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
             # Список папок библиотеки изменился (или путь записан в другом регистре): документ теперь в другой
             # папке и, возможно, в другом разделе. Неизменённый файл не перечитываем — только запоминаем это.
             moving[key] = (k["root"], k["relpath"], rel, k["id"], str(p), str(root))
     if moving:
         stay, move_note = move_registry_rows(st, {key: m[:3] for key, m in moving.items()})
+        stay, extra, wait = hold_back(stay, {key: m[:3] for key, m in moving.items()}, fresh)
+        move_note = "\n".join(x for x in (move_note, hold_back_note(extra, [fresh[k] for k in wait])) if x)
         for key, (old_root, _old_rel, rel, doc_id, path_s, root_s) in moving.items():
             if key in stay:      # остаётся в прежней папке библиотеки; обновляется только написание пути
                 con.execute("UPDATE docs SET path=? WHERE id=?", (path_s, doc_id))
             else:                # переносим сразу, до перечитывания: сбой при чтении не разлучит его с реестром
                 con.execute("UPDATE docs SET path=?, root=?, relpath=? WHERE id=?", (path_s, root_s, rel, doc_id))
         todo = [(Path(moving[path_key(p)][0]) if path_key(p) in stay else root, p, size, mtime)
-                for root, p, size, mtime in todo]
+                for root, p, size, mtime in todo if path_key(p) not in wait]
+    file_of = {path_key(p): p for _r, p in files} if stay_old else {}
+    for key, (old_root, old_rel) in stay_old.items():
+        # Пересоздание: документ, оставленный в прежнем разделе, сразу записывается в индекс под прежним путём
+        # (пока без текста). Если пересоздание прервут или файл не прочитается, в следующий раз программа
+        # увидит прежний путь и перенесёт документ вместе с его строкой реестра.
+        p = file_of[key]
+        con.execute("INSERT INTO docs(path, root, relpath, name, title, ext, size, mtime, pages, chunks, tables, "
+                    "ocr_pages, images_no_text, indexed_at, warnings) VALUES(?,?,?,?,?,?,-1,-1,0,0,0,0,0,?,?)",
+                    (str(p), str(old_root), old_rel, p.name, "", p.suffix.lower(), now_human(),
+                     "Документ ещё не прочитан — обновите индекс (если не поможет, см. журнал индексации)."))
     con.commit()
     removed = []
     if not args.only:

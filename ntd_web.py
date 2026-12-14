@@ -806,9 +806,15 @@ class Handler(BaseHTTPRequestHandler):
             note = ""
             if sec_ids is not None and unknown:
                 # Часть выбранных разделов есть, часть — нет: ищем в тех, что есть, и говорим, где не искали.
-                names = ", ".join(dict.fromkeys(section_label(x) for x in unknown))
-                note = (f"Разделы ещё не прочитаны, в них не искали: {names} — поиск повторится после обновления "
-                        "индекса" if self.app.job.running else f"Разделов нет в индексе, в них не искали: {names}")
+                names = list(dict.fromkeys(section_label(x) for x in unknown))
+                one, listed = len(names) == 1, ", ".join(names)
+                if self.app.job.running:
+                    note = (f"Раздел «{listed}» ещё не прочитан, в нём не искали" if one else
+                            f"Разделы ещё не прочитаны, в них не искали: {listed}") + \
+                        " — поиск повторится после обновления индекса."
+                else:
+                    note = (f"Раздела «{listed}» нет в индексе, в нём не искали." if one else
+                            f"Разделов нет в индексе, в них не искали: {listed}.")
             if sec_ids is not None:
                 ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
             hits = run_search(con, q, limit, kind, ids=ids)
