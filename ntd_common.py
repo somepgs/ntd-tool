@@ -27,6 +27,7 @@ import shutil
 import sqlite3
 import sys
 import webbrowser
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -755,42 +756,79 @@ def status_info(entry):
     return "warn", label
 
 
-def rename_registry_rows(st: Settings, renames: dict) -> tuple:
+def _registry_human_data(row) -> bool:
+    """В строке реестра есть то, что вписал человек: статус, дата, источник, примечание, проверенное обозначение."""
+    vals = [("" if c.value is None else str(c.value).strip()) for c in row[1:6]] + [""] * 5
+    return any(vals[1:5]) or (vals[0] != "" and not vals[0].endswith("(авто)"))
+
+
+def rename_registry_rows(st: Settings, renames: dict) -> dict:
     """
-    Путь документа в библиотеке стал другим (изменился список папок библиотеки): перенести его строку
-    реестра на новый путь, чтобы не потерять статус, который вписал человек. renames — {старый путь: новый}.
-    Возвращает (сколько строк перенесено, "" или почему не получилось). Строку не трогаем, если строка
-    с новым путём уже есть (тогда в реестре остаются обе, решает человек).
+    Путь документа в библиотеке стал другим (изменился список папок библиотеки): перенести его строки реестра
+    на новый путь, чтобы не потерять статус, который вписал человек. renames — {старый путь: новый}.
+
+    Все переносы делаются разом (цепочки и обмены путями не зависят от порядка). Строка не переносится, если на
+    новом пути уже есть строка с данными человека или туда же переезжает другой документ — это «конфликт»:
+    документ остаётся на старом пути, пока человек не оставит в реестре одну строку. Пустые строки, оставшиеся
+    на новом пути от прошлых запусков, удаляются. → {"moved": сколько документов, "conflicts": [(старый, новый)],
+    "error": "" или почему реестр не сохранить — тогда не перенесено ничего}.
     """
-    if not renames or not st.registry.exists():
-        return 0, ""
+    out = {"moved": 0, "conflicts": [], "error": ""}
+    ren = {str(o): str(n) for o, n in (renames or {}).items() if str(o).lower() != str(n).lower()}
+    if not ren or not st.registry.exists():
+        return out
     try:
         import openpyxl
+    except ImportError:          # без openpyxl реестр не читается вовсе — статусы и так не показываются
+        return out
+    try:
         wb = openpyxl.load_workbook(st.registry)
-    except Exception:  # нет openpyxl или реестр повреждён — прочитать статусы всё равно нельзя
-        return 0, ""
+    except Exception as e:  # noqa: BLE001 — реестр занят или повреждён: перенос откладываем, а не теряем
+        out["error"] = f"реестр {st.registry.name} не открылся ({e.__class__.__name__})"
+        return out
     ws = wb.worksheets[0]
     rows = {}
     for row in ws.iter_rows(min_row=2):
         key = str(row[0].value or "").strip().lower()
         if key:
-            rows.setdefault(key, row[0])
-    moved = 0
-    for old, new in renames.items():
-        cell = rows.get(str(old).lower())
-        if cell is None or str(new).lower() in rows:
-            continue
-        cell.value = str(new)
-        del rows[str(old).lower()]
-        rows[str(new).lower()] = cell
-        moved += 1
-    if not moved:
-        return 0, ""
+            rows.setdefault(key, []).append(row)
+    olds = {o.lower(): (o, n) for o, n in ren.items() if o.lower() in rows}
+    go = set(olds)
+
+    def blocked(o, targets) -> bool:
+        t = olds[o][1].lower()
+        if targets[t] > 1:
+            return True          # на один путь переезжают два документа
+        if t in go:
+            return False         # строки на новом пути сами уезжают
+        if t in olds:
+            return True          # там строка документа, который сам остаётся на месте
+        return any(_registry_human_data(r) for r in rows.get(t, []))
+
+    while True:                  # убираем конфликты, пока набор переносов не перестанет меняться
+        targets = Counter(olds[o][1].lower() for o in go)
+        bad = {o for o in go if blocked(o, targets)}
+        if not bad:
+            break
+        go -= bad
+    out["conflicts"] = [olds[o] for o in sorted(set(olds) - go)]
+    if not go:
+        return out
+    stale = sorted({r[0].row for o in go if olds[o][1].lower() not in go
+                    for r in rows.get(olds[o][1].lower(), [])}, reverse=True)
+    for o in go:
+        for r in rows[o]:
+            r[0].value = olds[o][1]
+    for i in stale:              # пустые строки на новом пути (данных человека в них нет — проверено выше)
+        ws.delete_rows(i)
     try:
         wb.save(st.registry)
     except PermissionError:
-        return 0, f"реестр {st.registry.name} открыт в Excel"
-    return moved, ""
+        out["error"] = f"реестр {st.registry.name} нельзя сохранить (открыт в Excel или только для чтения)"
+        out["conflicts"] = []
+        return out
+    out["moved"] = len(go)
+    return out
 
 
 def update_registry(st: Settings, docs) -> str:
@@ -843,8 +881,8 @@ def update_registry(st: Settings, docs) -> str:
         st.registry.parent.mkdir(parents=True, exist_ok=True)
         wb.save(st.registry)
     except PermissionError:
-        return (f"реестр НЕ обновлён: файл {st.registry.name} открыт в Excel — "
-                f"закройте его и запустите индексацию ещё раз")
+        return (f"реестр НЕ обновлён: файл {st.registry.name} открыт в Excel или доступен только для чтения — "
+                f"закройте его (или снимите «только чтение») и запустите индексацию ещё раз")
     msg = f"реестр {st.registry.name}: добавлено {added}"
     if missing:
         msg += f", файлов не найдено {missing}"

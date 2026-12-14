@@ -253,16 +253,21 @@ def save_library(st, value, check=None) -> list:
     src = path if path.exists() else path.with_name(CONFIG_EXAMPLE)   # нет config.ini — берём шаблон с пояснениями
     text = src.read_text(encoding="utf-8-sig") if src.exists() else "[paths]\n"
     lines = text.split("\n")
-    span = _library_lines(lines)
-    if span:
-        first, last, indent = span
+    lay = _paths_layout(lines)
+    if lay["library"]:
+        first, last, indent = lay["library"]
         # Строки значения заменяются одной; пустые строки и комментарии между ними остаются как были.
         lines[first:last + 1] = [indent + line] + [x for x in lines[first + 1:last + 1] if _is_blank_or_comment(x)]
         text = "\n".join(lines)
-    elif re.search(r"(?m)^\[paths\][ \t]*$", text):
-        text = re.sub(r"(?m)^\[paths\][ \t]*$", lambda m: m.group(0) + "\n" + line, text, count=1)
+    elif lay["header"] is not None:
+        # Строки library нет — вставляем сразу после [paths] с отступом следующей значимой строки: тогда та
+        # не станет продолжением значения library (продолжение — только строка с бо́льшим отступом).
+        after = next((x for x in lines[lay["header"] + 1:] if not _is_blank_or_comment(x)), "")
+        lines.insert(lay["header"] + 1, after[:len(after) - len(after.lstrip())] + line)
+        text = "\n".join(lines)
     else:
-        text = "[paths]\n" + line + "\n\n" + text
+        # Раздела [paths] нет — дописываем его в конец: строка без отступа не может оказаться продолжением значения.
+        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + "[paths]\n" + line + "\n"
     path.write_text(text, encoding="utf-8")
     return parts
 
@@ -276,30 +281,33 @@ def _is_blank_or_comment(raw: str) -> bool:
     return not s or s[0] in "#;"
 
 
-def _library_lines(lines: list):
+def _paths_layout(lines: list) -> dict:
     """
-    Где в config.ini записано значение library раздела [paths] — так, как его читает configparser:
-    имя в любом регистре, «=» или «:», значение может продолжаться на следующих строках с бо́льшим отступом,
-    пустые строки и комментарии между ними его не прерывают. → (первая строка, последняя строка, отступ) или None.
+    Разбор config.ini так, как его читает configparser: имя параметра в любом регистре, «=» или «:», значение
+    может продолжаться на следующих строках с бо́льшим отступом, пустые строки и комментарии его не прерывают.
+    → {"library": (первая строка, последняя строка, отступ) или None, "header": строка [paths] или None}.
     """
+    out = {"library": None, "header": None}
     section, opt_indent = None, None
     for i, raw in enumerate(lines):
         if _is_blank_or_comment(raw):
             continue
         indent = len(raw) - len(raw.lstrip())
         if opt_indent is not None and indent > opt_indent:
-            continue                           # продолжение значения другого параметра
+            continue                           # продолжение значения предыдущего параметра
         opt_indent = None
         m = _SECTION_RE.match(raw.strip())
         if m:
             section = m.group("name")
+            if section == "paths" and out["header"] is None:
+                out["header"] = i
             continue
         m = _OPTION_RE.match(raw.strip())
         if m:
-            if section == "paths" and m.group("name").strip().lower() == "library":
-                return i, _last_value_line(lines, i), raw[:indent]
             opt_indent = indent
-    return None
+            if section == "paths" and out["library"] is None and m.group("name").strip().lower() == "library":
+                out["library"] = (i, _last_value_line(lines, i), raw[:indent])
+    return out
 
 
 def _last_value_line(lines: list, first: int) -> int:
@@ -795,6 +803,12 @@ class Handler(BaseHTTPRequestHandler):
                        f"Выбранных разделов нет в индексе: {names}. Нажмите «Все» в строке «Где искать» "
                        "или отметьте разделы заново.")
                 return self._json({"errors": [msg], "hits": []})
+            note = ""
+            if sec_ids is not None and unknown:
+                # Часть выбранных разделов есть, часть — нет: ищем в тех, что есть, и говорим, где не искали.
+                names = ", ".join(dict.fromkeys(section_label(x) for x in unknown))
+                note = (f"Разделы ещё не прочитаны, в них не искали: {names} — поиск повторится после обновления "
+                        "индекса" if self.app.job.running else f"Разделов нет в индексе, в них не искали: {names}")
             if sec_ids is not None:
                 ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
             hits = run_search(con, q, limit, kind, ids=ids)
@@ -832,7 +846,7 @@ class Handler(BaseHTTPRequestHandler):
                         "images": [s[0] for s in spans[:2]],
                         "section": sec_of.get(h["doc_id"], {"key": "", "name": ""})})
         return self._json({"hits": out, "limited": len(hits) >= limit,
-                           "docs": len({h["doc_id"] for h in hits})})
+                           "docs": len({h["doc_id"] for h in hits}), "note": note})
 
     def api_snapshot(self, qs):
         if pymupdf is None:
@@ -956,7 +970,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = save_library(self.app.st, b.get("library", ""))
         self.app.reload_settings()
         return self._json({"ok": True, "library": [str(p) for p in self.app.st.library], "saved": parts,
-                           "note": note})
+                           "note": note, "missing": any(not p.is_dir() for p in self.app.st.library)})
 
     def api_pick(self, b):
         kind = "folder" if b.get("kind") == "folder" else "file"

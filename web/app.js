@@ -12,6 +12,9 @@
     sections: null,   // выбранные разделы библиотеки (ключи); null — все
     lastSec: "null",  // в каких разделах искал последний поиск (JSON) — чтобы заметить, что выбор поменяли
     searchSeq: 0,     // номер последнего поиска: ответ на более ранний, пришедший позже, не показываем
+    duringJob: false, // последний поиск шёл, пока обновлялся индекс (часть разделов могла быть ещё не прочитана)
+    stale: false,     // индекс обновился после такого поиска — при возврате на «Поиск» искать заново
+    note: "",         // пояснение сервера к результатам (например, в каких разделах не искали)
     logLines: [], logSeq: 0, jobPoll: null, closed: false,
   };
 
@@ -442,7 +445,12 @@
       S.docId = params.get("doc") || "";
       S.clause = params.get("clause") || "";
       const fromHash = sectionsFromHash(raw);
-      if (JSON.stringify(fromHash) !== JSON.stringify(activeSections())) {
+      // В адресе — только разделы, которые уже есть в индексе. Пока индекс обновляется, ещё не прочитанные
+      // разделы из выбора не выбрасываем: сравниваем с «прочитанной» частью выбора.
+      const cur = activeSections();
+      const curKnown = cur === null ? null : cur.filter((k) => sectionByKey(k));
+      const same = JSON.stringify(fromHash) === JSON.stringify(cur && cur.length && !curKnown.length ? null : curKnown);
+      if (!same) {
         setSections(fromHash);
         saveSectionChoice();
       }
@@ -454,13 +462,12 @@
     setSeg("mode", S.mode);
     setSeg("kind", S.kind);
     await fillDocSelect();
-    const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched);
+    const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched || S.stale);
     if (changed && (q || S.clause)) {
       await doSearch(Number(params.get("sel") || 0));
-    } else if (q === null && sectionsChanged()) {
-      // Разделы поменяли на другой странице — старые результаты им уже не соответствуют.
-      if (S.lastQ.q || S.clause) await doSearch();
-      else clearResults();
+    } else if (q === null && (sectionsChanged() || (S.searched && S.stale))) {
+      // Разделы поменяли на другой странице или индекс обновился после поиска — старые результаты устарели.
+      await searchAgain();
     } else {
       renderHits();
       if (S.hits.length) select(Math.max(0, S.sel), false, false);
@@ -470,6 +477,7 @@
   }
 
   async function doSearch(selIndex = 0) {
+    if (!$("#q")) return;              // страницу «Поиск» уже закрыли
     const q = $("#q").value.trim();
     S.clause = $("#fclause").value.trim();
     S.docId = $("#fdoc").value;
@@ -481,6 +489,8 @@
     S.q = q;
     S.lastQ = { q, mode: S.mode };
     const my = ++S.searchSeq;
+    S.duringJob = jobRunning();
+    S.stale = false;
     const rsum = $("#rsum");
     rsum.hidden = false;
     const sections = activeSections();
@@ -501,13 +511,15 @@
     });
     if (my !== S.searchSeq) return;   // пока ждали ответ, начат новый поиск — этот ответ уже не нужен
     const shown = !!$("#hits");       // пока ждали, могли открыть другую страницу
-    if (shown && JSON.stringify(activeSections()) !== S.lastSec) return doSearch(selIndex);   // сменили разделы
+    if (shown && JSON.stringify(activeSections()) !== S.lastSec) return searchAgain(selIndex);   // сменили разделы
     S.searched = true;
     if (res.error) {
       S.errors = [res.error];
+      S.note = "";
       S.hits = [];
     } else {
       S.errors = res.errors || [];
+      S.note = res.note || "";
       S.hits = res.hits || [];
       S.ndocs = res.docs || 0;
       S.limited = !!res.limited;
@@ -521,10 +533,17 @@
     updateHash();
   }
 
+  // Искать заново с тем, что в форме; форма пуста — убрать устаревшие результаты.
+  async function searchAgain(selIndex = 0) {
+    if (!$("#q")) return;
+    if ($("#q").value.trim() || $("#fclause").value.trim()) await doSearch(selIndex);
+    else clearResults();
+  }
+
   // Убрать результаты, которые больше не соответствуют условиям поиска.
   function clearResults() {
     S.searchSeq++;                     // ответ уже отправленного поиска тоже не нужен
-    S.searched = false; S.hits = []; S.sel = -1; S.errors = [];
+    S.searched = false; S.hits = []; S.sel = -1; S.errors = []; S.note = ""; S.stale = false;
     S.lastQ = { q: "", mode: S.mode };
     renderHits();
     renderPreviewEmpty();
@@ -575,7 +594,8 @@
     const n = S.hits.length;
     const scoped = searchedSectionNames();
     if (!n) {
-      rsum.textContent = scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.";
+      rsum.textContent = (scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
+        (S.note ? " " + S.note : "");
       ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.` +
         (scoped ? `<span class="nohits-all">Искали только в выбранных разделах. <button type="button" data-act="search-all">Искать во всей библиотеке</button></span>` : "") +
         `</li>`;
@@ -584,7 +604,8 @@
     rsum.textContent = `Найдено ${n} ${plural(n, "фрагмент", "фрагмента", "фрагментов")} в ${S.ndocs} ` +
       `${plural(S.ndocs, "документе", "документах", "документах")}` +
       (scoped ? ` — в разделах: ${scoped}` : "") +
-      (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
+      (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "") +
+      (S.note ? ". " + S.note : "");
     const manySections = allSections().length > 1;
     ul.innerHTML = S.hits.map((h, i) => {
       const tags = [];
@@ -926,16 +947,16 @@
         : d.exit_code === 2 ? "Индекс обновлён, но часть файлов не открылась — смотрите журнал"
         : "Индексация завершилась с ошибкой — смотрите журнал";
       toast(msg, d.exit_code !== 0 && d.exit_code !== 2);
+      // Поиск, сделанный во время индексации или закончившийся ошибкой, устарел — повторить на «Поиске».
+      if (S.searched && (S.duringJob || S.errors.length)) S.stale = true;
       // Разделы и документы могли поменяться — обновить открытую страницу.
       const page = parseHash().name;
       if (page === "index") renderIndex();
       else if (page === "search") {
         drawWhere();
         await fillDocSelect();
-        // Выбор разделов уточнился по полному индексу, или на экране осталось «дождитесь окончания» — искать заново.
-        if (S.searched && (sectionsChanged() || S.errors.length)) {
-          if (S.lastQ.q || S.clause) doSearch(); else clearResults();
-        }
+        // Пока ждали список документов, могли уйти на другую страницу — тогда повторим поиск при возврате.
+        if ((S.stale || sectionsChanged()) && parseHash().name === "search") searchAgain();
       }
       else if (page === "docs") renderDocs($("#dfilter") ? $("#dfilter").value : "");
     }
@@ -1106,7 +1127,8 @@
     await loadState();
     const block = $("#libBlock");
     if (block) block.innerHTML = libraryHTML(S.state);
-    toast(doneMsg + (r.note ? " " + r.note + "." : "") + " Обновите индекс, чтобы изменения учлись.");
+    if (r.missing) toast(doneMsg + (r.note ? " " + r.note + "." : ""), true);   // индекс пока не обновится
+    else toast(doneMsg + (r.note ? " " + r.note + "." : "") + " Обновите индекс, чтобы изменения учлись.");
     return true;
   }
 

@@ -171,6 +171,13 @@ def test_sections_by_name_and_unknown_section(app):
     assert r["hits"] == [] and "раздел" in " ".join(r["errors"]).lower()
 
 
+def test_search_says_which_selected_sections_were_not_searched(app, secs):
+    r = search(app, q="резервуаров", sections=[secs[FIRE]["key"], "C:\\ai\\norm::oil"])
+    assert r["hits"] and all(h["section"]["name"] == FIRE for h in r["hits"])
+    assert "oil" in r["note"] and "не искали" in r["note"] and "::" not in r["note"]
+    assert search(app, q="резервуаров", sections=[secs[FIRE]["key"]])["note"] == ""
+
+
 def test_unknown_section_error_shows_a_readable_name(app):
     r = search(app, q="резервуаров", sections=["C:\\ai\\norm::oil"])  # ключ раздела, которого нет в индексе
     err = " ".join(r["errors"])
@@ -474,7 +481,8 @@ def test_registry_open_in_excel_postpones_the_move(tmp_path, monkeypatch, capsys
     assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
     (norm / "oil" / "kz" / "b.txt").write_text("Изменённый текст про резервуары", encoding="utf-8")
     add_library_folder(load_settings(cfg), str(norm))
-    monkeypatch.setattr(ntd_index, "rename_registry_rows", lambda st, renames: (0, "реестр открыт в Excel"))
+    monkeypatch.setattr(ntd_index, "rename_registry_rows",
+                        lambda st, renames: {"moved": 0, "conflicts": [], "error": "реестр нельзя сохранить"})
     ntd_index.main(["--config", str(cfg)])
     assert "Закройте реестр" in capsys.readouterr().out
     assert sections_of(cfg) == {"kz": 1, "rus": 1}                    # в том числе перечитанный b.txt
@@ -482,3 +490,152 @@ def test_registry_open_in_excel_postpones_the_move(tmp_path, monkeypatch, capsys
     rc, out = run_tool("ntd_index.py", "--config", cfg)
     assert rc == 0, out
     assert sections_of(cfg) == {"oil": 2}
+
+
+# --- реестр: перенос строк при смене папок библиотеки (третья проверка) -------------------------------
+def make_registry(st, rows):
+    """Реестр с заданными строками: [(путь, статус)]."""
+    import openpyxl
+    from ntd_common import REG_HEADERS
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(REG_HEADERS)
+    for path, status in rows:
+        ws.append([path, "", status, "", "", "", "есть"])
+    wb.save(st.registry)
+
+
+def registry_rows(st):
+    import openpyxl
+    ws = openpyxl.load_workbook(st.registry).worksheets[0]
+    return [(r[0].value, r[2].value or "") for r in ws.iter_rows(min_row=2)]
+
+
+def test_registry_rows_move_all_at_once(tmp_path):
+    from ntd_common import rename_registry_rows
+    st = load_settings(make_cfg(tmp_path, "library = X"))
+    # цепочка a→b, b→c и обмен d↔e: результат не зависит от порядка
+    make_registry(st, [("a", "отменён"), ("b", "действует"), ("d", "изменён"), ("e", "заменён")])
+    res = rename_registry_rows(st, {"a": "b", "b": "c", "d": "e", "e": "d"})
+    assert res == {"moved": 4, "conflicts": [], "error": ""}
+    assert sorted(registry_rows(st)) == [("b", "отменён"), ("c", "действует"), ("d", "заменён"), ("e", "изменён")]
+
+
+def test_registry_conflict_keeps_both_rows_and_is_reported(tmp_path):
+    from ntd_common import rename_registry_rows
+    st = load_settings(make_cfg(tmp_path, "library = X"))
+    # на новом пути — строка со статусом (конфликт) и пустая строка от прошлых запусков (удаляется);
+    # две строки одного документа (разный регистр) переносятся вместе
+    make_registry(st, [("a", "отменён"), ("new-a", "действует"), ("b", ""), ("B", "отменён"), ("new-b", None)])
+    res = rename_registry_rows(st, {"a": "new-a", "b": "new-b"})
+    assert res["moved"] == 1 and res["conflicts"] == [("a", "new-a")]
+    assert sorted(registry_rows(st)) == [("a", "отменён"), ("new-a", "действует"), ("new-b", ""), ("new-b", "отменён")]
+
+
+def test_registry_that_does_not_open_postpones_the_move(tmp_path):
+    from ntd_common import rename_registry_rows
+    st = load_settings(make_cfg(tmp_path, "library = X"))
+    st.registry.write_bytes(b"not an xlsx")
+    res = rename_registry_rows(st, {"a": "b"})
+    assert res["moved"] == 0 and "не открылся" in res["error"]
+
+
+def test_chained_moves_keep_each_status_on_its_document(tmp_path):
+    # Было: папки НТД/oil и НТД/general; в обеих есть «general/x.txt»-подобные пути. Добавили НТД.
+    ntd = tmp_path / "НТД"
+    cfg = index_txt(tmp_path, ["НТД/general/x.txt", "НТД/oil/general/x.txt"], ntd / "oil")
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace(f"library = {ntd / 'oil'}",
+                   f"library = {ntd / 'oil'} | {ntd / 'general'}"), encoding="utf-8")
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    st = load_settings(cfg)
+    make_registry(st, [("x.txt", "отменён"), (str(Path("general/x.txt")), "действует")])
+    add_library_folder(st, str(ntd))
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    reg = read_registry(load_settings(cfg))
+    assert reg[str(Path("general/x.txt")).lower()]["status"] == "отменён"
+    assert reg[str(Path("oil/general/x.txt")).lower()]["status"] == "действует"
+    assert "x.txt" not in reg
+
+
+def test_registry_conflict_keeps_the_document_in_its_old_section(tmp_path):
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt"], norm / "oil")
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    st = load_settings(cfg)
+    make_registry(st, [("rus/a.txt", "отменён"), (str(Path("oil/rus/a.txt")), "действует")])  # старая строка
+    add_library_folder(st, str(norm))
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    assert "уже есть другая строка" in out and "oil" in out
+    assert sections_of(cfg) == {"rus": 1}                             # пока человек не решит — на старом месте
+    assert read_registry(load_settings(cfg))["rus/a.txt"]["status"] == "отменён"
+
+
+def test_unreadable_new_version_does_not_separate_document_and_registry(tmp_path):
+    import docx
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/general/g.txt"], norm / "oil")
+    f = norm / "oil" / "rus" / "a.docx"
+    f.parent.mkdir(parents=True)
+    d = docx.Document()
+    d.add_paragraph("Резервуары для нефтепродуктов.")
+    d.save(f)
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    st = load_settings(cfg)
+    make_registry(st, [(str(Path("rus/a.docx")), "отменён")])
+    add_library_folder(st, str(norm))
+    f.write_bytes(b"broken docx")                                      # новая версия файла не открывается
+    run_tool("ntd_index.py", "--config", cfg)
+    con = connect_db(load_settings(cfg))
+    rel = con.execute("SELECT relpath FROM docs WHERE name='a.docx'").fetchone()[0]
+    con.close()
+    assert rel == str(Path("oil/rus/a.docx"))
+    assert registry_rows(load_settings(cfg))[0] == (str(Path("oil/rus/a.docx")), "отменён")
+    assert str(Path("rus/a.docx")).lower() not in read_registry(load_settings(cfg))
+
+
+def test_registry_that_cannot_be_saved_does_not_block_rebuild(tmp_path, monkeypatch, capsys):
+    import ntd_index
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt"], norm / "oil")
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    add_library_folder(load_settings(cfg), str(norm))
+    monkeypatch.setattr(ntd_index, "rename_registry_rows",
+                        lambda st, renames: {"moved": 0, "conflicts": [], "error": "реестр нельзя сохранить"})
+    assert ntd_index.main(["--config", str(cfg), "--force"]) in (0, None)
+    assert "остаются в прежних разделах" in capsys.readouterr().out
+    assert sections_of(cfg) == {"rus": 1}
+
+
+def test_folder_spelled_in_another_case_is_the_same_folder(tmp_path, monkeypatch, capsys):
+    # Как в Windows: «c:\нтд» и «C:\НТД» — одна папка. Имитируем: регистр в путях не важен, NORM и norm —
+    # одна папка (ссылка).
+    import os
+    import ntd_index
+    real = tmp_path / "NORM"
+    cfg = index_txt(tmp_path, ["NORM/oil/rus/a.txt"], tmp_path / "norm" / "oil")
+    (tmp_path / "norm").symlink_to(real, target_is_directory=True)
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    st = load_settings(cfg)
+    make_registry(st, [("rus/a.txt", "отменён")])
+    monkeypatch.setattr(os.path, "normcase", lambda p: str(p).lower())
+    add_library_folder(st, str(real))
+    assert load_settings(cfg).library_raw == [str(real)]
+    ntd_index.main(["--config", str(cfg)])
+    out = capsys.readouterr().out
+    assert "к индексации: 0" in out and "удалено из индекса: 0" in out, out
+    assert read_registry(load_settings(cfg))[str(Path("oil/rus/a.txt")).lower()]["status"] == "отменён"
+
+
+def test_library_line_is_added_to_an_unusual_paths_section(tmp_path):
+    a = tmp_path / "A"
+    a.mkdir()
+    cfg = tmp_path / "config.ini"
+    for text in (f"[paths]   ; где лежат файлы\nindex_db = {tmp_path / 'my.sqlite'}\n",
+                 f"[paths]\n    index_db = {tmp_path / 'my.sqlite'}\n    registry = {tmp_path / 'my.xlsx'}\n"):
+        cfg.write_text(text, encoding="utf-8")
+        add_library_folder(load_settings(cfg), str(a))
+        st = load_settings(cfg)
+        assert st.library_raw == [str(a)] and st.index_db == tmp_path / "my.sqlite"
+        assert cfg.read_text(encoding="utf-8").count("[paths]") == 1
