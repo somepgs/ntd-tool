@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import traceback
@@ -38,7 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings,
-                        now_human, ocr_plan, safe_filename, setup_console, stem_text, update_registry)
+                        now_human, ocr_plan, rename_registry_rows, safe_filename, setup_console, stem_text,
+                        update_registry)
 
 try:
     import pymupdf
@@ -645,8 +647,10 @@ def save_tables_xlsx(tables, out_path: Path, src_name: str) -> None:
 # Индексация
 # ---------------------------------------------------------------------------
 def collect_files(st, only: str | None = None):
-    files = []
-    for root in st.library:
+    files, seen = [], set()
+    # Если одна папка библиотеки лежит внутри другой, файл учитывается один раз — от внешней папки
+    # (иначе при каждом обновлении документ «перескакивал» бы из раздела в раздел).
+    for root in sorted(st.library, key=lambda r: len(r.parts)):
         if not root.is_dir():
             continue
         for dirpath, _dirs, names in os.walk(root, onerror=lambda e: None):
@@ -656,9 +660,27 @@ def collect_files(st, only: str | None = None):
                     continue
                 if only and only.lower() not in nm.lower():
                     continue
+                key = os.path.normcase(str(p))
+                if key in seen:
+                    continue
+                seen.add(key)
                 files.append((root, p))
     files.sort(key=lambda x: str(x[1]).lower())
     return files
+
+
+def previous_relpaths(st) -> dict:
+    """{полный путь: путь в библиотеке} из существующего индекса (перед пересозданием); {} — если индекса нет."""
+    if not st.index_db.exists():
+        return {}
+    try:
+        con = sqlite3.connect(st.index_db)
+        try:
+            return {p: r for p, r in con.execute("SELECT path, relpath FROM docs")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
 
 
 def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> int:
@@ -730,28 +752,66 @@ def main(argv=None) -> int:
                           ocr_all=args.ocr_all)
 
     # --force без --only пересоздаёт индекс целиком; с --only — переиндексирует только выбранные файлы
-    con = connect_db(st, create=True, rebuild=args.force and not args.only)
+    rebuild = args.force and not args.only
     files = collect_files(st, args.only)
+    reg_moved = 0
+    if rebuild:
+        # Строки реестра — по пути в библиотеке. Если с прошлого раза изменился список папок библиотеки,
+        # пути станут другими: переносим строки реестра заранее, пока старый индекс ещё есть.
+        prev = previous_relpaths(st)
+        renames = {prev[str(p)]: str(p.relative_to(root)) for root, p in files
+                   if prev.get(str(p)) not in (None, str(p.relative_to(root)))}
+        reg_moved, why = rename_registry_rows(st, renames)
+        if why:
+            raise NtdError(f"Индекс не пересоздан: {why}. Закройте реестр и запустите ещё раз — иначе статусы "
+                           "документов, которые оказались в других разделах, перестанут показываться.")
+    con = connect_db(st, create=True, rebuild=rebuild)
     known = {r["path"]: r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
     failed = {r["path"]: r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
-    todo, skipped_failed, moved = [], [], 0
+    todo, skipped_failed, moves, renames, keep_root = [], [], [], {}, {}
     for root, p in files:
         try:
             s = p.stat()
         except OSError:
             continue
+        k = known.get(str(p))
         f = failed.get(str(p))
         if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (args.force or args.only):
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
-            continue
-        k = known.get(str(p))
-        if args.force or args.ocr_all or k is None or k["size"] != s.st_size or k["mtime"] != int(s.st_mtime):
-            todo.append((root, p, s.st_size, int(s.st_mtime)))
-        elif (k["root"], k["relpath"]) != (str(root), str(p.relative_to(root))):
-            # Список папок библиотеки изменился (например, добавлена папка выше): файл тот же,
-            # перечитывать его не нужно — только запомнить, в какой папке и в каком разделе он теперь.
-            con.execute("UPDATE docs SET root=?, relpath=? WHERE id=?", (str(root), str(p.relative_to(root)), k["id"]))
-            moved += 1
+            reread = False
+        else:
+            reread = (args.force or args.ocr_all or k is None or k["size"] != s.st_size
+                      or k["mtime"] != int(s.st_mtime))
+            if reread:
+                todo.append((root, p, s.st_size, int(s.st_mtime)))
+        rel = str(p.relative_to(root))
+        if k is not None and (k["root"], k["relpath"]) != (str(root), rel):
+            # Список папок библиотеки изменился (например, добавлена папка выше): документ теперь в другой
+            # папке и, возможно, в другом разделе. Неизменённый файл не перечитываем — только запоминаем это.
+            if k["relpath"] != rel:
+                renames[k["relpath"]] = rel
+            if reread:
+                keep_root[str(p)] = Path(k["root"])
+            else:
+                moves.append((k["id"], str(root), rel))
+    moved_note = ""
+    if renames or moves or keep_root:
+        # Строки реестра — по пути в библиотеке: переносим их вместе с документами, чтобы статус не потерялся.
+        renamed, why = rename_registry_rows(st, renames)
+        if why:
+            # Ничего не переносим, в том числе перечитываемые файлы: в следующий раз — вместе с реестром.
+            todo = [(keep_root.get(str(p), root), p, size, mtime) for root, p, size, mtime in todo]
+            moved_note = (f"Папки библиотеки изменились, но разделы документов не уточнены: {why}. "
+                          "Закройте реестр и обновите индекс ещё раз.")
+        else:
+            con.executemany("UPDATE docs SET root=?, relpath=? WHERE id=?",
+                            [(root_s, rel, doc_id) for doc_id, root_s, rel in moves])
+            n = len(moves) + len(keep_root)
+            moved_note = (f"Папки библиотеки изменились: разделы уточнены у {n} "
+                          f"{'документа' if n % 10 == 1 and n % 100 != 11 else 'документов'}"
+                          + (f"; строк реестра перенесено на новые пути: {renamed}" if renamed else ""))
+    elif reg_moved:
+        moved_note = f"Папки библиотеки изменились: строк реестра перенесено на новые пути: {reg_moved}"
     con.commit()
     removed = []
     if not args.only:
@@ -763,9 +823,8 @@ def main(argv=None) -> int:
 
     print(f"Библиотека: {'; '.join(str(p) for p in st.library)}")
     print(f"Файлов: {len(files)} | к индексации: {len(todo)} | удалено из индекса: {len(removed)}")
-    if moved:
-        print(f"Папки библиотеки изменились: разделы уточнены у {moved} "
-              f"{'документа' if moved % 10 == 1 and moved % 100 != 11 else 'документов'} (без перечитывания)")
+    if moved_note:
+        print(moved_note)
     if skipped_failed:
         print(f"Пропущено файлов, которые не открылись в прошлый раз и с тех пор не менялись: "
               f"{len(skipped_failed)} (список — в index_log.txt; повторить: ключ --force)")

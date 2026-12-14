@@ -8,13 +8,14 @@
 """
 import shutil
 import sqlite3
+from pathlib import Path
 
 import pytest
 from conftest import MAIN_PDF, run_tool, write_config
 from test_web import jcall, start_server, stop_server
 
-from ntd_common import (SCHEMA_SQL, connect_db, list_sections, load_settings, match_sections, section_doc_ids,
-                        section_folder)
+from ntd_common import (SCHEMA_SQL, connect_db, list_sections, load_settings, match_sections, read_registry,
+                        section_doc_ids, section_folder)
 from ntd_web import add_library_folder, remove_library_folder
 
 FIRE = "Пожарная безопасность"
@@ -264,13 +265,14 @@ def test_first_folder_replaces_the_template_folder_that_does_not_exist(tmp_path)
     assert parts == [str(real)]
     assert library_line(cfg) == f"library = {real}"
     assert "нет такой" in note and "нет на диске" in note
-    # Если хотя бы одна папка из списка есть, ничего не выбрасывается без спроса.
+    # Если хотя бы одна папка из списка есть, ничего не выбрасывается без спроса — только предупреждение.
     other = tmp_path / "НПА"
     other.mkdir()
     cfg.write_text(cfg.read_text(encoding="utf-8").replace(f"library = {real}",
                    f"library = {real} | {tmp_path / 'сетевой диск'}"), encoding="utf-8")
     parts, note = add_library_folder(load_settings(cfg), str(other))
-    assert parts == [str(real), str(tmp_path / "сетевой диск"), str(other)] and not note
+    assert parts == [str(real), str(tmp_path / "сетевой диск"), str(other)]
+    assert "сетевой диск" in note and "Убрать" in note and "Заменена" not in note
 
 
 @pytest.mark.parametrize("line", ["Library = {a}", "library: {a}", "  LIBRARY={a}"])
@@ -279,8 +281,8 @@ def test_library_line_is_found_in_any_spelling(tmp_path, line):
     a.mkdir(), b.mkdir()
     cfg = make_cfg(tmp_path, line.format(a=a))
     add_library_folder(load_settings(cfg), str(b))
-    lines = [x for x in cfg.read_text(encoding="utf-8").splitlines() if x.strip().lower().startswith("library")]
-    assert lines == [f"library = {a} | {b}"]
+    lines = [x.strip() for x in cfg.read_text(encoding="utf-8").splitlines() if x.strip().lower().startswith("library")]
+    assert lines == [f"library = {a} | {b}"]                          # отступ строки, если был, сохраняется
     assert load_settings(cfg).library_raw == [str(a), str(b)]
 
 
@@ -323,3 +325,160 @@ def test_sections_follow_a_changed_folder_list_without_rebuilding(tmp_path):
     con.close()
     assert sorted(secs) == ["general", "oil"] and secs["oil"]["docs"] == 2
     assert rel == ["general/g.txt", "oil/kz/b.txt", "oil/rus/a.txt"]
+
+
+@pytest.mark.parametrize("ind", ["    ", "\t"])
+def test_indented_keys_keep_their_neighbours(tmp_path, ind):
+    # configparser понимает ключи с отступом; соседние строки с тем же отступом — отдельные настройки.
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir(), b.mkdir()
+    cfg = tmp_path / "config.ini"
+    cfg.write_text(f"[paths]\n{ind}library = {a}\n{ind}index_db = {tmp_path / 'my.sqlite'}\n"
+                   f"{ind}registry = {tmp_path / 'my.xlsx'}\n", encoding="utf-8")
+    add_library_folder(load_settings(cfg), str(b))
+    st = load_settings(cfg)
+    assert st.library_raw == [str(a), str(b)]
+    assert st.index_db == tmp_path / "my.sqlite" and st.registry == tmp_path / "my.xlsx"
+
+
+@pytest.mark.parametrize("gap", ["; вторая папка:", "", "# ещё одна"])
+def test_value_continues_after_blank_and_comment_lines(tmp_path, gap):
+    a, b, c = tmp_path / "A", tmp_path / "B", tmp_path / "C"
+    for x in (a, b, c):
+        x.mkdir()
+    cfg = make_cfg(tmp_path, f"library = {a} |\n{gap}\n    {b}")
+    assert load_settings(cfg).library_raw == [str(a), str(b)]
+    add_library_folder(load_settings(cfg), str(c))
+    assert load_settings(cfg).library_raw == [str(a), str(b), str(c)]
+    assert f"    {b}" not in cfg.read_text(encoding="utf-8")
+
+
+def index_txt(tmp_path, files, library):
+    """Маленькая библиотека из TXT-файлов и config.ini к ней; возвращает путь к config.ini."""
+    for rel in files:
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("Резервуары для нефтепродуктов. Тестовый текст " + rel, encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    return write_config(work / "config.ini", library, work, ocr=False)
+
+
+def sections_of(cfg):
+    st = load_settings(cfg)
+    con = connect_db(st)
+    try:
+        return {s["name"]: s["docs"] for s in list_sections(con, st.library)}
+    finally:
+        con.close()
+
+
+def test_registry_status_follows_the_document_to_its_new_section(tmp_path):
+    # Статус, вписанный человеком в реестр, не теряется, когда документ переезжает в другой раздел.
+    import openpyxl
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt", "norm/general/g.txt"], norm / "oil")
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    st = load_settings(cfg)
+    wb = openpyxl.load_workbook(st.registry)
+    ws = wb.worksheets[0]
+    row = next(r for r in ws.iter_rows(min_row=2) if r[0].value == "rus/a.txt")
+    row[2].value, row[3].value, row[4].value = "отменён", "01.12.2026", "проверено вручную"
+    wb.save(st.registry)
+    add_library_folder(st, str(norm))
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    reg = read_registry(load_settings(cfg))
+    key = str(Path("oil/rus/a.txt")).lower()
+    assert reg[key]["status"] == "отменён" and reg[key]["source"] == "проверено вручную"
+    assert "rus/a.txt" not in reg                                     # строка перенесена, а не скопирована
+    wb = openpyxl.load_workbook(st.registry)
+    rows = [(r[0].value, r[6].value) for r in wb.worksheets[0].iter_rows(min_row=2)]
+    assert rows == [(str(Path("oil/rus/a.txt")), "есть"), (str(Path("general/g.txt")), "есть")]
+
+
+def test_nested_library_folders_do_not_flip_sections(tmp_path):
+    # Папка внутри другой папки библиотеки (config.ini правили вручную): файл учитывается один раз,
+    # раздел не «прыгает» при каждом обновлении.
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt", "norm/oil/kz/b.txt", "norm/general/g.txt"], norm)
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace(f"library = {norm}",
+                   f"library = {norm / 'oil'} | {norm}"), encoding="utf-8")
+    seen = []
+    for _ in range(3):
+        rc, out = run_tool("ntd_index.py", "--config", cfg)
+        assert rc == 0, out
+        assert "Файлов: 3" in out
+        seen.append(sections_of(cfg))
+    assert seen == [{"general": 1, "oil": 2}] * 3
+    assert "Папки библиотеки изменились" not in out
+
+
+def test_unreadable_file_also_moves_to_its_new_section(tmp_path):
+    # Файл прочитан, потом испорчен (в индексе осталась прежняя версия), потом изменён список папок.
+    import docx
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/general/g.txt"], norm / "oil")
+    bad = norm / "oil" / "rus" / "a.docx"
+    bad.parent.mkdir(parents=True)
+    d = docx.Document()
+    d.add_paragraph("Резервуары для нефтепродуктов.")
+    d.save(bad)
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    bad.write_bytes(b"not a docx at all")
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc != 0 or "ошиб" in out.lower()
+    add_library_folder(load_settings(cfg), str(norm))
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert sections_of(cfg) == {"general": 1, "oil": 1}
+
+
+def test_offline_folder_with_indexed_documents_is_kept(tmp_path):
+    # Единственная папка временно недоступна (сетевой диск), но документы из неё уже в индексе:
+    # «Добавить папку…» её не выбрасывает, а подсказывает, как убрать, если она больше не нужна.
+    lib = tmp_path / "net"
+    cfg = index_txt(tmp_path, ["net/a.txt"], lib)
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    lib.rename(tmp_path / "net_offline")
+    other = tmp_path / "Мои"
+    other.mkdir()
+    parts, note = add_library_folder(load_settings(cfg), str(other))
+    assert parts == [str(lib), str(other)]
+    assert str(lib) in note and "Убрать" in note
+
+
+def test_rebuild_after_folder_change_keeps_registry_status(tmp_path):
+    import openpyxl
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt"], norm / "oil")
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    st = load_settings(cfg)
+    wb = openpyxl.load_workbook(st.registry)
+    next(r for r in wb.worksheets[0].iter_rows(min_row=2) if r[0].value == "rus/a.txt")[2].value = "действует"
+    wb.save(st.registry)
+    add_library_folder(st, str(norm))
+    rc, out = run_tool("ntd_index.py", "--config", cfg, "--force")
+    assert rc == 0, out
+    assert read_registry(load_settings(cfg))[str(Path("oil/rus/a.txt")).lower()]["status"] == "действует"
+
+
+def test_registry_open_in_excel_postpones_the_move(tmp_path, monkeypatch, capsys):
+    # Реестр открыт в Excel (сохранить нельзя): документы остаются в прежних разделах, программа просит
+    # закрыть реестр; в следующий раз переносится всё вместе — и документы, и строки реестра.
+    import ntd_index
+    norm = tmp_path / "norm"
+    cfg = index_txt(tmp_path, ["norm/oil/rus/a.txt", "norm/oil/kz/b.txt"], norm / "oil")
+    assert run_tool("ntd_index.py", "--config", cfg)[0] == 0
+    (norm / "oil" / "kz" / "b.txt").write_text("Изменённый текст про резервуары", encoding="utf-8")
+    add_library_folder(load_settings(cfg), str(norm))
+    monkeypatch.setattr(ntd_index, "rename_registry_rows", lambda st, renames: (0, "реестр открыт в Excel"))
+    ntd_index.main(["--config", str(cfg)])
+    assert "Закройте реестр" in capsys.readouterr().out
+    assert sections_of(cfg) == {"kz": 1, "rus": 1}                    # в том числе перечитанный b.txt
+    monkeypatch.undo()
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    assert sections_of(cfg) == {"oil": 2}

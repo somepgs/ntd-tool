@@ -252,17 +252,68 @@ def save_library(st, value, check=None) -> list:
     path = st.config_path
     src = path if path.exists() else path.with_name(CONFIG_EXAMPLE)   # нет config.ini — берём шаблон с пояснениями
     text = src.read_text(encoding="utf-8-sig") if src.exists() else "[paths]\n"
-    # Строка library в любом написании, которое понимает configparser («Library =», «library:»),
-    # вместе со строками-продолжениями (значение, перенесённое на следующие строки с отступом).
-    rx = re.compile(r"(?mi)^[ \t]*library[ \t]*[=:].*(?:\n[ \t]+[^\s;#].*)*$")
-    if rx.search(text):
-        text = rx.sub(lambda m: line, text, count=1)
+    lines = text.split("\n")
+    span = _library_lines(lines)
+    if span:
+        first, last, indent = span
+        # Строки значения заменяются одной; пустые строки и комментарии между ними остаются как были.
+        lines[first:last + 1] = [indent + line] + [x for x in lines[first + 1:last + 1] if _is_blank_or_comment(x)]
+        text = "\n".join(lines)
     elif re.search(r"(?m)^\[paths\][ \t]*$", text):
         text = re.sub(r"(?m)^\[paths\][ \t]*$", lambda m: m.group(0) + "\n" + line, text, count=1)
     else:
         text = "[paths]\n" + line + "\n\n" + text
     path.write_text(text, encoding="utf-8")
     return parts
+
+
+_SECTION_RE = re.compile(r"\[(?P<name>.+)\]")
+_OPTION_RE = re.compile(r"(?P<name>.*?)\s*[=:]")
+
+
+def _is_blank_or_comment(raw: str) -> bool:
+    s = raw.strip()
+    return not s or s[0] in "#;"
+
+
+def _library_lines(lines: list):
+    """
+    Где в config.ini записано значение library раздела [paths] — так, как его читает configparser:
+    имя в любом регистре, «=» или «:», значение может продолжаться на следующих строках с бо́льшим отступом,
+    пустые строки и комментарии между ними его не прерывают. → (первая строка, последняя строка, отступ) или None.
+    """
+    section, opt_indent = None, None
+    for i, raw in enumerate(lines):
+        if _is_blank_or_comment(raw):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if opt_indent is not None and indent > opt_indent:
+            continue                           # продолжение значения другого параметра
+        opt_indent = None
+        m = _SECTION_RE.match(raw.strip())
+        if m:
+            section = m.group("name")
+            continue
+        m = _OPTION_RE.match(raw.strip())
+        if m:
+            if section == "paths" and m.group("name").strip().lower() == "library":
+                return i, _last_value_line(lines, i), raw[:indent]
+            opt_indent = indent
+    return None
+
+
+def _last_value_line(lines: list, first: int) -> int:
+    """Последняя непустая строка значения, начинающегося в строке first (без хвостовых пустых и комментариев)."""
+    indent = len(lines[first]) - len(lines[first].lstrip())
+    last = first
+    for i in range(first + 1, len(lines)):
+        if _is_blank_or_comment(lines[i]):
+            continue
+        if len(lines[i]) - len(lines[i].lstrip()) > indent:
+            last = i
+        else:
+            break
+    return last
 
 
 def _same_folder_key(p) -> str:
@@ -297,19 +348,38 @@ def add_library_folder(st, folder: str) -> tuple:
             raise NtdError(f"Папка {new} уже входит в папку библиотеки {raw}: её документы и так просматриваются, "
                            "а подпапки первого уровня становятся разделами. Добавлять её не нужно.")
         (dropped if _is_inside(cur, path) else keep).append(raw)
-    # Ни одной папки из списка нет на диске — это папка-пример из шаблона (первый запуск) или старый путь:
-    # новая папка её заменяет, иначе индекс не обновится. Если хоть одна папка есть, остальные не трогаем
-    # (сетевой диск мог быть временно отключён) — убрать их можно кнопкой «Убрать».
+    # Ни одной папки из списка нет на диске и из них ничего не прочитано в индекс — это папка-пример
+    # из шаблона (первый запуск) или опечатка: новая папка её заменяет, иначе индекс не обновится.
+    # Папку, из которой документы уже в индексе, не трогаем (сетевой диск мог быть временно отключён).
     absent = [raw for raw in keep if not resolve_path(raw).is_dir()]
-    if keep and len(absent) == len(keep):
-        keep = []
+    replaced = []
+    if keep and len(absent) == len(keep) and not (_indexed_roots(st) & {_same_folder_key(resolve_path(x)) for x in absent}):
+        replaced, keep, absent = keep, [], []
     parts = save_library(st, keep + [new], check=[new])
     notes = []
-    if absent and not keep:
-        notes.append("Заменена папка, которой нет на диске: " + "; ".join(absent))
+    if replaced:
+        notes.append("Заменена папка, которой нет на диске: " + "; ".join(replaced))
     if dropped:
         notes.append("Убрано из списка, потому что входит в добавленную папку: " + "; ".join(dropped))
+    if absent:
+        notes.append("Сейчас нет на диске: " + "; ".join(absent) + ". Пока такая папка в списке, индекс не "
+                     "обновится: подключите её (сетевой диск, флешка) или нажмите у неё «Убрать», если она "
+                     "больше не нужна")
     return parts, ". ".join(notes)
+
+
+def _indexed_roots(st) -> set:
+    """Папки библиотеки, из которых в индексе есть документы (в виде _same_folder_key)."""
+    if not st.index_db.exists():
+        return set()
+    try:
+        con = connect_db(st)
+        try:
+            return {_same_folder_key(r[0]) for r in con.execute("SELECT DISTINCT root FROM docs")}
+        finally:
+            con.close()
+    except (NtdError, sqlite3.Error):
+        return set()
 
 
 def remove_library_folder(st, folder: str) -> list:

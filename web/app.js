@@ -124,11 +124,16 @@
     try { localStorage.setItem("ntd.sections", JSON.stringify(S.sections)); } catch (e) { /* не страшно */ }
   }
 
+  const jobRunning = () => !!(S.state && S.state.job && S.state.job.running);
+
   // Убрать из выбора разделы, которых больше нет; если отмечены все — это «Все».
+  // Пока индекс обновляется, список разделов в нём неполный: ещё не прочитанные разделы остаются в выборе,
+  // и «все прочитанные» не превращаются во «Все».
   function setSections(keys) {
     const all = allSections().map((s) => s.key);
     if (keys === null || !all.length) { S.sections = keys; return; }
     const sel = all.filter((k) => keys.includes(k));
+    if (jobRunning()) { S.sections = sel.concat(keys.filter((k) => !all.includes(k))); return; }
     S.sections = (sel.length === all.length || (keys.length && !sel.length)) ? null : sel;
   }
   function normalizeSections() {
@@ -176,7 +181,9 @@
       const k = b.dataset.key;
       const cur = S.sections === null ? all.slice() : S.sections.slice();
       const next = cur.includes(k) ? cur.filter((x) => x !== k) : cur.concat(k);
-      S.sections = next.length === all.length ? null : all.filter((x) => next.includes(x));
+      // Отмечены все видимые разделы и нет ещё не прочитанных — это «Все».
+      if (all.every((x) => next.includes(x)) && next.every((x) => all.includes(x))) S.sections = null;
+      else setSections(next);
     }
     saveSectionChoice();
     return true;
@@ -493,6 +500,8 @@
       sections: sections || [],
     });
     if (my !== S.searchSeq) return;   // пока ждали ответ, начат новый поиск — этот ответ уже не нужен
+    const shown = !!$("#hits");       // пока ждали, могли открыть другую страницу
+    if (shown && JSON.stringify(activeSections()) !== S.lastSec) return doSearch(selIndex);   // сменили разделы
     S.searched = true;
     if (res.error) {
       S.errors = [res.error];
@@ -504,10 +513,11 @@
       S.limited = !!res.limited;
     }
     S.sel = -1;
+    if (q && !S.errors.length) remember(q, S.mode);
+    if (!shown) return;               // покажем, когда вернутся на «Поиск» (адрес страницы не трогаем)
     renderHits();
     if (S.hits.length) select(Math.min(selIndex, S.hits.length - 1));
     else renderPreviewEmpty();
-    if (q && !S.errors.length) remember(q, S.mode);
     updateHash();
   }
 
@@ -524,6 +534,8 @@
   // «Искать во всей библиотеке» — когда в выбранных разделах ничего не нашлось.
   async function searchEverywhere() {
     S.sections = null;
+    S.docId = "";                      // и не только в одном документе
+    $("#fdoc").value = "";
     saveSectionChoice();
     paintSections($("#where"));
     await fillDocSelect();
@@ -759,6 +771,13 @@
       list.innerHTML = `<p class="note">Не выбран ни один раздел — отметьте нужные или нажмите «Все».</p>`;
       return;
     }
+    if ((S.docs || []).length && act && !inSec.length) {
+      list.className = "";
+      list.innerHTML = `<p class="note">${jobRunning()
+        ? "Выбранные разделы ещё читаются — дождитесь окончания обновления индекса или нажмите «Все»."
+        : "В выбранных разделах нет документов — отметьте другие или нажмите «Все»."}</p>`;
+      return;
+    }
     if (!docs.length && inSec.length) {
       list.className = "";
       list.innerHTML = `<p class="note">Нет документов с «${esc(filter)}» в названии${act ? " в выбранных разделах" : ""}.</p>`;
@@ -910,7 +929,14 @@
       // Разделы и документы могли поменяться — обновить открытую страницу.
       const page = parseHash().name;
       if (page === "index") renderIndex();
-      else if (page === "search") { drawWhere(); fillDocSelect(); }
+      else if (page === "search") {
+        drawWhere();
+        await fillDocSelect();
+        // Выбор разделов уточнился по полному индексу, или на экране осталось «дождитесь окончания» — искать заново.
+        if (S.searched && (sectionsChanged() || S.errors.length)) {
+          if (S.lastQ.q || S.clause) doSearch(); else clearResults();
+        }
+      }
       else if (page === "docs") renderDocs($("#dfilter") ? $("#dfilter").value : "");
     }
   }

@@ -755,6 +755,44 @@ def status_info(entry):
     return "warn", label
 
 
+def rename_registry_rows(st: Settings, renames: dict) -> tuple:
+    """
+    Путь документа в библиотеке стал другим (изменился список папок библиотеки): перенести его строку
+    реестра на новый путь, чтобы не потерять статус, который вписал человек. renames — {старый путь: новый}.
+    Возвращает (сколько строк перенесено, "" или почему не получилось). Строку не трогаем, если строка
+    с новым путём уже есть (тогда в реестре остаются обе, решает человек).
+    """
+    if not renames or not st.registry.exists():
+        return 0, ""
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(st.registry)
+    except Exception:  # нет openpyxl или реестр повреждён — прочитать статусы всё равно нельзя
+        return 0, ""
+    ws = wb.worksheets[0]
+    rows = {}
+    for row in ws.iter_rows(min_row=2):
+        key = str(row[0].value or "").strip().lower()
+        if key:
+            rows.setdefault(key, row[0])
+    moved = 0
+    for old, new in renames.items():
+        cell = rows.get(str(old).lower())
+        if cell is None or str(new).lower() in rows:
+            continue
+        cell.value = str(new)
+        del rows[str(old).lower()]
+        rows[str(new).lower()] = cell
+        moved += 1
+    if not moved:
+        return 0, ""
+    try:
+        wb.save(st.registry)
+    except PermissionError:
+        return 0, f"реестр {st.registry.name} открыт в Excel"
+    return moved, ""
+
+
 def update_registry(st: Settings, docs) -> str:
     """Добавляет в реестр новые документы, отмечает исчезнувшие файлы. Данные пользователя не трогает."""
     try:
