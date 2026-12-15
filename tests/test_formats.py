@@ -256,6 +256,24 @@ def test_etalon_doc_kind_of_question(db):
     assert answer_kind(db, [("Excel с паролем", "")]) == "Excel"            # не прочитан — вид по расширению
     assert answer_kind(db, [("нет такого файла", "1.1"), ("docx-версия", "")]) == "DOCX"
     assert answer_kind(db, [("нет такого файла", "1.1")]) == "вид не определён"
+    # файл есть в папке библиотеки, но его расширение не индексируется (DjVu без DjVuLibre) — вид по расширению
+    names = ["Учебник 1991.djvu", "Нормы копия.doc", "~$Нормы копия.doc"]
+    assert answer_kind(db, [("учебник", "стр. 28")], names) == "DjVu"
+    assert answer_kind(db, [("нормы копия", "8.6")], names) == "DOC"
+    assert answer_kind(db, [("нет такого файла", "1.1")], names) == "вид не определён"
+
+
+def test_etalon_doc_kind_from_library_folder(st, tmp_path):
+    import dataclasses
+    from etalon_synthetic import write_etalon
+    from ntd_eval import evaluate
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "Учебник 1991.djvu").write_bytes(b"AT&TFORM")
+    rows_ = [[1, "", "сопротивление стали", "слова", "Учебник 1991", "стр. 28", "", "", "", "", "DjVu"]]
+    est = dataclasses.replace(st, results_dir=tmp_path / "results", library=list(st.library) + [lib])
+    res = evaluate(est, write_etalon(tmp_path / "e.xlsx", rows=rows_))
+    assert res["by_kind"]["DjVu"]["n"] == 1 and "вид не определён" not in res["by_kind"]
 
 
 def test_etalon_report_by_doc_kind(st, tmp_path):
