@@ -284,10 +284,11 @@ def test_window_opens_a_folder_in_explorer(tmp_path):
     try:
         assert jcall(a, "POST", "/api/open", {"what": "tables"})[0] == 200       # «Открыть папку с таблицами»
         # Windows 11 может открыть папку вкладкой в уже открытом окне Проводника: тогда окно не новое, а заголовок —
-        # имя открытой папки. Чужое окно тест не закрывает.
+        # имя открытой папки. Чужое окно тест не закрывает. Заголовок — «tables», «tables - File Explorer»
+        # (Windows Server), «tables — проводник» (русская Windows 11).
         win = wait_for(lambda: next((w for w in windows() if w[2] == "CabinetWClass"
-                                     and w[1].split(" - ")[0] == "tables"), None), 60, "Проводник не открыл папку",
-                   lambda: new_windows(theirs))
+                                     and (w[1] == "tables" or w[1].startswith("tables "))), None), 60,
+                       "Проводник не открыл папку", lambda: new_windows(theirs))
         if win[0] not in theirs:
             u32.PostMessageW(win[0], WM_CLOSE, 0, 0)
     finally:
