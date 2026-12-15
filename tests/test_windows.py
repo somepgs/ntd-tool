@@ -282,6 +282,23 @@ FAKE_WORD_PS = r"""& {
   $w
 }"""
 
+# Подмена, которая ведёт себя как настоящий Word в Windows PowerShell 5.1 (рабочий ПК, 15.12.2026): Close и Quit
+# принимают аргумент только по ссылке ([ref]) — иначе та же ошибка, что у Word; сохранённую копию Word держит
+# открытой без общего доступа, пока документ не закрыт, и отпускает её не сразу.
+FAKE_WORD_PS_STRICT = FAKE_WORD_PS.replace(
+    "Copy-Item -LiteralPath $this.Src -Destination $p }",
+    "Copy-Item -LiteralPath $this.Src -Destination $p; "
+    "$this | Add-Member NoteProperty Held ([IO.File]::Open($p, 'Open', 'Read', 'None')) -Force }").replace(
+    "$d | Add-Member ScriptMethod Close { param($x) Log ('CLOSE|' + $x) }",
+    "$d | Add-Member ScriptMethod Close { param($x) if ($x -isnot [ref]) { throw $global:NoRef }; "
+    "Start-Sleep -Milliseconds 1500; if ($this.Held) { $this.Held.Dispose() }; Log ('CLOSE|' + $x.Value) }").replace(
+    "$w | Add-Member ScriptMethod Quit { param($x) Log ('QUIT|' + $x + '|'",
+    "$w | Add-Member ScriptMethod Quit { param($x) if ($x -isnot [ref]) { throw $global:NoRef }; "
+    "Log ('QUIT|' + $x.Value + '|'").replace(
+    "  $docs = New-Object",
+    "  $global:NoRef = \"Argument: '1' should be a System.Management.Automation.PSReference. Use [ref].\"\n"
+    "  $docs = New-Object", 1)
+
 
 @windows_only
 def test_word_script_converts_with_stand_in_for_word(tmp_path, monkeypatch):
@@ -311,6 +328,33 @@ def test_word_script_converts_with_stand_in_for_word(tmp_path, monkeypatch):
     lines = log.read_text(encoding="utf-8-sig").splitlines()
     assert lines[:4] == [f"OPEN|{src}|False|True|False|ntd-tool: no password", "NUMBERS", f"SAVE|{out}|12", "CLOSE|0"]
     assert lines[-1] == "QUIT|0|False|0|3"
+
+
+@windows_only
+def test_word_script_gives_the_copy_back_only_after_closing_and_quits_like_real_word(tmp_path, monkeypatch):
+    """Рабочий ПК, 15.12.2026: копия .docx не вставала на место ([WinError 32]) — сценарий отвечал «готово» до
+    закрытия документа, а Word ещё держал копию; свой Word оставался в памяти — Quit(0) в Windows PowerShell 5.1
+    требует [ref]. Теперь: «готово» — когда документ закрыт и копия свободна; Word закрывается."""
+    import make_test_docs as mtd
+
+    from ntd_formats import WordSession
+    log = tmp_path / "word.log"
+    monkeypatch.setenv("FAKE_WORD_LOG", str(log))
+    src, out = tmp_path / "Нормы — Қазақ тілі" / "СН РК старый.doc", tmp_path / "копия.docx"
+    src.parent.mkdir()
+    mtd.build_docx(src)
+    s = WordSession(60, factory=FAKE_WORD_PS_STRICT)
+    s.start()
+    try:
+        s.convert(src, out)
+        assert "CLOSE|0" in log.read_text(encoding="utf-8-sig").splitlines()     # документ закрыт до ответа
+        with open(out, "r+b"):                                                    # копия свободна сразу
+            pass
+        os.replace(out, tmp_path / "на месте.docx")
+    finally:
+        s.close()
+    lines = log.read_text(encoding="utf-8-sig").splitlines()
+    assert lines[-1] == "QUIT|0|False|0|3"                                        # свой Word закрыт
 
 
 @windows_only
