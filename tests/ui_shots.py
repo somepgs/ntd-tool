@@ -59,7 +59,9 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_number", "#/search?ans=best&q=" + quote("резервуар") + "&nf=45&nt=60&nu=" + quote("м"), 1440),
     ("search_number_only", "#/search?ans=best&q=&nf=1&nt=2&nu=" + quote("м"), 1440),
     ("search_number_typed", "#/search", 1440),
-    ("docs", "#/docs", 1440),
+    # Excel (спецификация 12): строка листа, место «лист …, строка N», пометка «ячейки Excel — сверить»
+    ("search_excel", "#/search?ans=best&q=" + quote("резервный пост охраны") + "&sel=0", 1440),
+    ("docs", "#/docs", 1440),                 # вверху — «Не прочитаны» (спецификация 12)
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
     ("tools", "#/tools", 1440),

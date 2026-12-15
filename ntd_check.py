@@ -10,7 +10,7 @@ ntd_check.py — проверка установки
         быстрые модели, которые идут в комплекте. Нужен доступ к raw.githubusercontent.com.
 
 Проверяется: версия Python, библиотеки, полнотекстовый поиск SQLite (FTS5), config.ini,
-папка с нормативами, файлы языков OCR (и пробное распознавание), индекс и реестр.
+папка с нормативами, какие форматы файлов читаются, файлы языков OCR (и пробное распознавание), индекс и реестр.
 """
 from __future__ import annotations
 
@@ -166,7 +166,8 @@ def main(argv=None) -> int:
     print("\n2. Библиотеки")
     from importlib import metadata
     for mod, name in (("pymupdf", "PyMuPDF"), ("snowballstemmer", "snowballstemmer"), ("pymorphy3", "pymorphy3"),
-                      ("rapidfuzz", "rapidfuzz"), ("openpyxl", "openpyxl"), ("docx", "python-docx")):
+                      ("rapidfuzz", "rapidfuzz"), ("openpyxl", "openpyxl"), ("docx", "python-docx"),
+                      ("xlrd", "xlrd")):
         try:
             __import__(mod)
             try:
@@ -216,7 +217,12 @@ def main(argv=None) -> int:
             print("    → исправьте путь в config.ini (строка library = …)")
             problems += 1
 
-    print("\n5. OCR (распознавание сканов)")
+    print("\n5. Форматы файлов")
+    from ntd_formats import format_lines
+    for level, text in format_lines(st):
+        print(f"{OK if level == 'ok' else WARN} {text}")
+
+    print("\n6. OCR (распознавание сканов)")
     if args.download_tessdata:
         download_tessdata(st, args.download_tessdata)
     td, langs = find_tessdata(st)
@@ -234,7 +240,7 @@ def main(argv=None) -> int:
         print("    → без OCR сканы и картинки-вставки не попадут в поиск. Как включить — README, раздел «OCR».")
         print("      Файлы языков идут в комплекте в папке tessdata; скачать заново: python ntd_check.py --download-tessdata fast")
 
-    print("\n6. Индекс и реестр")
+    print("\n7. Индекс и реестр")
     if st.index_db.exists():
         import sqlite3
         try:
@@ -255,7 +261,7 @@ def main(argv=None) -> int:
     print(f"{OK if st.registry.exists() else WARN} реестр статусов: "
           f"{st.registry if st.registry.exists() else 'появится после первой индексации'}")
 
-    print("\n7. Окно программы")
+    print("\n8. Окно программы")
     web = TOOL_DIR / "web" / "index.html"
     print(f"{OK if web.exists() else BAD} файлы окна: {web.parent}")
     if not web.exists():

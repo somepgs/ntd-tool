@@ -24,6 +24,9 @@ ALLOWED = {"MIT", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Apache-2.0", "PSF-2.0
            "MPL-2.0", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later", "GPL-3.0", "GPL-3.0-only",
            "GPL-3.0-or-later", "AGPL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later"}
 EMPTY = "нет (пустой пакет)"
+# Лицензии не из списка подходящих, которые владелец принял для одной библиотеки (docs/licenses.md, примечание 4):
+# лицензия → библиотека. Другой библиотеке с такой лицензией тест не пропустит.
+OWNER_ACCEPTED = {"LicenseRef-BSD-4-Clause-Giffin": "xlrd", "LicenseRef-BSD-4-Clause-Kiseliov": "xlwt"}
 RED_FLAGS = re.compile(r"non-?commercial|polyform|proprietary|business source|\bbusl\b|\bsspl\b|"
                        r"server side public|commons clause|elastic license", re.I)
 
@@ -56,9 +59,12 @@ def pinned() -> set:
             for n, v, _m in pinned_versions(ROOT / f)}
 
 
-def allowed(expr: str) -> bool:
-    """Подходит ли лицензия: хотя бы один вариант «ИЛИ», в котором все части «И» — из списка подходящих."""
-    return any(all(part.strip() in ALLOWED for part in alt.split(" AND ")) for alt in expr.split(" OR "))
+def allowed(expr: str, name: str = "") -> bool:
+    """Подходит ли лицензия: хотя бы один вариант «ИЛИ», в котором все части «И» — из списка подходящих
+    (или приняты владельцем именно для этой библиотеки name — OWNER_ACCEPTED)."""
+    def ok(part: str) -> bool:
+        return part in ALLOWED or (bool(name) and OWNER_ACCEPTED.get(part) == name)
+    return any(all(ok(part.strip()) for part in alt.split(" AND ")) for alt in expr.split(" OR "))
 
 
 def installed(name: str, version: str):
@@ -82,7 +88,7 @@ def test_every_pinned_library_has_a_checked_license():
 
 
 def test_documented_licenses_are_allowed():
-    bad = {f"{n} {v}: {lic}" for (n, v), lic in documented().items() if lic != EMPTY and not allowed(lic)}
+    bad = {f"{n} {v}: {lic}" for (n, v), lic in documented().items() if lic != EMPTY and not allowed(lic, n)}
     assert not bad, "лицензия не из списка подходящих (docs/licenses.md, пункт 2): " + "; ".join(sorted(bad))
 
 
@@ -93,6 +99,10 @@ def test_allowed_rule():
     assert not allowed("LicenseRef-Artifex-Commercial")
     assert not allowed("PolyForm-Noncommercial-1.0.0 OR LicenseRef-Artifex-Commercial")
     assert not allowed("MIT AND CC-BY-NC-4.0")
+    # принятое владельцем — только для своей библиотеки
+    assert allowed("BSD-3-Clause AND LicenseRef-BSD-4-Clause-Giffin", "xlrd")
+    assert not allowed("BSD-3-Clause AND LicenseRef-BSD-4-Clause-Giffin", "openpyxl")
+    assert not allowed("BSD-3-Clause AND LicenseRef-BSD-4-Clause-Giffin")
     # слова-приметы в данных пакета: так PyPI описывал pymupdf-layout 1.28.0 и pymupdf 2.2
     assert RED_FLAGS.search("Dual Licensed - Polyform Noncommercial or Artifex Commercial License")
     assert RED_FLAGS.search("License :: Other/Proprietary License")

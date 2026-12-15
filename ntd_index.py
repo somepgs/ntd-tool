@@ -23,6 +23,10 @@ ntd_index.py — индексация библиотеки НТД
      значит, здесь надо смотреть оригинал.
   6. Страницы-сканы и страницы с «битым» текстовым слоем — OCR всей страницы.
   7. Всё складывается в базу ntd_index.sqlite (поиск с учётом окончаний слов).
+
+Excel (.xlsx, .xlsm, .xls) читает ntd_formats.py: строка листа — фрагмент (спецификация 12). Файлы похожих
+форматов, которые программа не читает (.rtf, .odt, .ods, .xlsb), и файлы, которые не открылись, видны
+во вкладке «Документы» в списке «Не прочитаны».
 """
 from __future__ import annotations
 
@@ -42,6 +46,8 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
+from ntd_formats import (EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM, NeedProgram, extract_excel,
+                         similar_reason)
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -584,6 +590,8 @@ def extract_document(path: Path, opts: ExtractOptions, progress=None) -> dict:
         res = extract_docx(path, opts, progress)
     elif ext in (".txt", ".md"):
         res = extract_txt(path, opts, progress)
+    elif ext in EXCEL_EXTS:
+        res = extract_excel(path, opts, progress, detect=detect_clause)
     else:
         raise NtdError(f"формат {ext} не поддерживается")
     res["title"] = guess_title(path, res.get("first_text", ""))
@@ -651,7 +659,9 @@ def save_tables_xlsx(tables, out_path: Path, src_name: str) -> None:
 # ---------------------------------------------------------------------------
 # Индексация
 # ---------------------------------------------------------------------------
-def collect_files(st, only: str | None = None):
+def collect_files(st, only: str | None = None, unsupported: list | None = None):
+    """Файлы библиотеки [(папка библиотеки, путь)]. unsupported — сюда добавляются файлы похожих форматов,
+    которые программа не читает (ntd_formats.SIMILAR): (папка библиотеки, путь) — для списка «Не прочитаны»."""
     files, seen = [], set()
     # Если одна папка библиотеки лежит внутри другой, файл учитывается один раз — от внешней папки
     # (иначе при каждом обновлении документ «перескакивал» бы из раздела в раздел).
@@ -661,7 +671,7 @@ def collect_files(st, only: str | None = None):
         for dirpath, _dirs, names in os.walk(root, onerror=lambda e: None):
             for nm in names:
                 p = Path(dirpath) / nm
-                if p.suffix.lower() not in st.extensions or nm.startswith(("~$", ".")):
+                if nm.startswith(("~$", ".")):
                     continue
                 if only and only.lower() not in nm.lower():
                     continue
@@ -669,6 +679,10 @@ def collect_files(st, only: str | None = None):
                 if key in seen:
                     continue
                 seen.add(key)
+                if p.suffix.lower() not in st.extensions:
+                    if unsupported is not None and p.suffix.lower() in SIMILAR:
+                        unsupported.append((root, p))
+                    continue
                 files.append((root, p))
     files.sort(key=lambda x: str(x[1]).lower())
     return files
@@ -687,14 +701,16 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
          size, mtime, res["pages"], len(res["chunks"]), len(res["tables"]), ocr_pages, no_text,
          now_human(), "\n".join(res["warnings"])))
     doc_id = cur.lastrowid
-    assign_places(res["chunks"])            # заголовки над пунктом и полное место (спецификация 11, 11.2)
+    if not res.get("placed"):               # у Excel место и заголовки уже есть (спецификация 12)
+        assign_places(res["chunks"])        # заголовки над пунктом и полное место (спецификация 11, 11.2)
     words = Counter()                       # слова текста — для подсказок при опечатках (02.6)
     for ch in res["chunks"]:
         words.update(vocab_words(ch["text"]))
         c = con.execute("INSERT INTO chunks(doc_id, seq, page, page_end, clause, kind, text, spans, place, heads, "
-                        "lang) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        "lang, note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                         (doc_id, ch["seq"], ch["page"], ch["page_end"], ch["clause"], ch["kind"], ch["text"],
-                         ch["spans"], ch["place"], json.dumps(ch["heads"], ensure_ascii=False), text_lang(ch["text"])))
+                         ch["spans"], ch["place"], json.dumps(ch["heads"], ensure_ascii=False), text_lang(ch["text"]),
+                         ch.get("note") or ""))
         con.execute("INSERT INTO chunks_fts(rowid, stems) VALUES(?, ?)", (c.lastrowid, stem_text(ch["text"])))
         if ch["heads"]:
             con.execute("INSERT INTO chunks_ctx(rowid, context) VALUES(?, ?)",
@@ -720,6 +736,20 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
     con.executemany("INSERT INTO images(doc_id, page, x0, y0, x1, y1, status) VALUES(?,?,?,?,?,?,?)",
                     [(doc_id, *im) for im in res["images"]])
     return doc_id
+
+
+def record_similar(con, similar: list) -> int:
+    """Файлы похожих форматов, которые программа не читает, — в список «Не прочитаны» (спецификация 12)."""
+    rows = []
+    for _root, p in similar:
+        try:
+            s = p.stat()
+        except OSError:
+            continue
+        rows.append((str(p), s.st_size, int(s.st_mtime), similar_reason(p.suffix.lower()), UNREAD_FORMAT, now_human()))
+    con.executemany("INSERT OR REPLACE INTO unread(path, size, mtime, reason, kind, at) VALUES(?,?,?,?,?,?)", rows)
+    con.commit()
+    return len(rows)
 
 
 def tables_xlsx_path(st, root: Path, path: Path) -> Path:
@@ -832,7 +862,7 @@ def replace_index(st, new: Path, tries: int = 20, pause: float = 0.5) -> None:
 
 def main(argv=None) -> int:
     setup_console()
-    ap = argparse.ArgumentParser(description="Индексация библиотеки НТД (PDF, DOCX, TXT).")
+    ap = argparse.ArgumentParser(description="Индексация библиотеки НТД (PDF, DOCX, TXT, Excel).")
     ap.add_argument("--force", action="store_true",
                     help="пересоздать индекс полностью (вместе с --only — переиндексировать только эти файлы)")
     ap.add_argument("--only", help="индексировать только файлы, в имени которых есть этот текст")
@@ -868,7 +898,8 @@ def main(argv=None) -> int:
     # (спецификация 08); --force с --only — переиндексирует только выбранные файлы
     rebuild = args.force and not args.only
     force = args.force and not rebuild
-    files = collect_files(st, args.only)
+    similar = []
+    files = collect_files(st, args.only, similar)
     con = open_new_index(st) if rebuild else connect_db(st, create=True)
     if rebuild:
         n_ready = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
@@ -909,7 +940,14 @@ def main(argv=None) -> int:
         removed = [k for k in known if k not in present]
         for k in removed:
             delete_doc(con, known[k]["id"])
+        # файла больше нет в библиотеке — и в списке «Не прочитаны» его нет (спецификация 12)
+        con.executemany("DELETE FROM failed WHERE path=?", [(f["path"],) for k, f in failed.items() if k not in present])
+        con.execute("DELETE FROM unread WHERE kind=?", (UNREAD_FORMAT,))
+        con.executemany("DELETE FROM unread WHERE path=?",
+                        [(r[0],) for r in con.execute("SELECT path FROM unread WHERE kind=?", (UNREAD_PROGRAM,))
+                         if path_key(r[0]) not in present])
         con.commit()
+    n_similar = record_similar(con, similar)
 
     print(f"Библиотека: {'; '.join(str(p) for p in st.library)}")
     print(f"Файлов: {len(files)} | к индексации: {len(todo)} | удалено из индекса: {len(removed)}")
@@ -922,10 +960,14 @@ def main(argv=None) -> int:
     if skipped_failed:
         print(f"Пропущено файлов, которые не открылись в прошлый раз и с тех пор не менялись: "
               f"{len(skipped_failed)} (список — в index_log.txt; повторить: ключ --force)")
+    if n_similar:
+        print(f"Файлов в форматах, которые программа не читает (.rtf, .odt, .ods, .xlsb): {n_similar} — список "
+              "«Не прочитаны» во вкладке «Документы»")
     print(ocr_note)
     print("Таблицы: " + ("ищутся" if opts.tables else "не ищутся"))
     log = [f"Индексация {now_human()}", ocr_note, ""]
     t_all, errors, done, stopped = time.time(), [], 0, False
+    waiting = []          # нет нужной программы или библиотеки — файл в «Не прочитаны», прочитается, когда появится
 
     for i, (root, path, size, mtime) in enumerate(todo, 1):
         t0 = time.time()
@@ -942,6 +984,7 @@ def main(argv=None) -> int:
             old_failed = failed.get(path_key(path))
             for fp in {str(path), old_failed["path"] if old_failed else str(path)}:
                 con.execute("DELETE FROM failed WHERE path=?", (fp,))
+            con.execute("DELETE FROM unread WHERE path=?", (str(path),))
             clear_mark(con)
             con.commit()
             xlsx = tables_xlsx_path(st, root, path)
@@ -976,6 +1019,15 @@ def main(argv=None) -> int:
                   "индексация продолжится с места остановки.")
             stopped = True
             break
+        except NeedProgram as e:
+            con.rollback()
+            waiting.append(f"{path}: {e}")
+            print(f"    ! {e}")
+            con.execute("DELETE FROM failed WHERE path=?", (str(path),))
+            con.execute("INSERT OR REPLACE INTO unread(path, size, mtime, reason, kind, at) VALUES(?,?,?,?,?,?)",
+                        (str(path), size, mtime, str(e), UNREAD_PROGRAM, now_human()))
+            clear_mark(con)
+            con.commit()
         except Exception as e:
             con.rollback()
             errors.append(f"{path}: {e}")
@@ -1023,11 +1075,15 @@ def main(argv=None) -> int:
             con.close()
         if prop_msg:
             print(prop_msg[0].upper() + prop_msg[1:])
+    if waiting:
+        print(f"Не прочитаны — нужна программа или библиотека: {len(waiting)} (список «Не прочитаны» во вкладке "
+              "«Документы»; файлы прочитаются при следующем обновлении индекса, когда она появится)")
     if errors:
         print("Ошибки:")
         for e in errors:
             print("  - " + e)
     log += ["", f"Обработано: {done}, ошибок: {len(errors)}"] + [f"ОШИБКА: {e}" for e in errors]
+    log += [f"НУЖНА ПРОГРАММА: {w}" for w in waiting]
     if skipped_failed:
         log += ["", "Пропущены (не открылись раньше и не менялись):"] + [f"  {x}" for x in skipped_failed]
     log_path = st.index_db.parent / "index_log.txt"        # рядом с индексом (по умолчанию — папка программы)
