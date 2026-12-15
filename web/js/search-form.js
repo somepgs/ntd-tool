@@ -119,6 +119,11 @@ export function searchHTML() {
       <button type="button" role="radio" data-v="table" aria-checked="false">Таблицы</button>
       <button type="button" role="radio" data-v="ocr" aria-checked="false">Распознанное со сканов</button>
     </div>
+    <div class="seg small" role="radiogroup" aria-label="Язык фрагмента" id="lang" title="Язык фрагмента программа определяет сама, по казахским буквам">
+      <button type="button" role="radio" data-v="" aria-checked="true">Все языки</button>
+      <button type="button" role="radio" data-v="ru" aria-checked="false" title="Только фрагменты на русском">рус</button>
+      <button type="button" role="radio" data-v="kk" aria-checked="false" title="Только фрагменты на казахском">каз</button>
+    </div>
     <label>Пункт <input id="fclause" size="9" placeholder="4.2.3"></label>
     <label title="Не искать служебные слова («найди», «нормы», «точные ссылки»); «в ПУЭ», «п. 7.4», «в разделе …» — фильтры"><input type="checkbox" id="fsmart" checked> Понимать фразу</label>
     <label title="Не искать сокращения, равнозначные и связанные слова из словаря поиска"><input type="checkbox" id="fsyn"> Без синонимов</label>
@@ -221,6 +226,13 @@ export function bindSearch() {
     setSeg("kind", S.kind);
     if (S.searched) doSearch();
   });
+  $("#lang").addEventListener("click", (e) => {       // язык фрагмента (спецификация 02, 02.7)
+    const b = e.target.closest("button[data-v]");
+    if (!b) return;
+    S.lang = b.dataset.v;
+    setSeg("lang", S.lang);
+    if (S.searched) doSearch();
+  });
   $("#fdoc").addEventListener("change", (e) => { S.docId = e.target.value; if (S.searched) doSearch(); });
   $("#fall").addEventListener("change", (e) => {
     S.allWords = e.target.checked;
@@ -230,11 +242,12 @@ export function bindSearch() {
   $("#fsyn").addEventListener("change", (e) => { S.noSyn = e.target.checked; if (S.searched) doSearch(); });
   $("#fsmart").addEventListener("change", (e) => { S.smart = e.target.checked; S.keep = []; if (S.searched) doSearch(); });
   $("#fclear").addEventListener("click", () => {
-    S.docId = ""; S.kind = ""; S.clause = ""; S.allWords = false; S.noSyn = false; S.smart = true; S.keep = [];
+    S.docId = ""; S.kind = ""; S.lang = ""; S.clause = ""; S.allWords = false; S.noSyn = false; S.smart = true; S.keep = [];
     S.more = moreOf();
     $("#fdoc").value = ""; $("#fclause").value = ""; $("#fsyn").checked = false;
     $("#fsmart").checked = true;
     setSeg("kind", "");
+    setSeg("lang", "");
     paintMore();
     if (S.searched && $("#q").value.trim()) doSearch();
     else if (S.searched) clearResults();

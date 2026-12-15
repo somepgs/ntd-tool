@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
-                        now_human, ocr_plan, safe_filename, setup_console, stem_text, vocab_words)
+                        now_human, ocr_plan, safe_filename, setup_console, stem_text, text_lang, vocab_words)
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
 from ntd_registry import path_key, update_fingerprints, update_registry
@@ -688,10 +688,10 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
     words = Counter()                       # слова текста — для подсказок при опечатках (02.6)
     for ch in res["chunks"]:
         words.update(vocab_words(ch["text"]))
-        c = con.execute("INSERT INTO chunks(doc_id, seq, page, page_end, clause, kind, text, spans, place, heads) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (doc_id, ch["seq"], ch["page"], ch["page_end"], ch["clause"], ch["kind"],
-                         ch["text"], ch["spans"], ch["place"], json.dumps(ch["heads"], ensure_ascii=False)))
+        c = con.execute("INSERT INTO chunks(doc_id, seq, page, page_end, clause, kind, text, spans, place, heads, "
+                        "lang) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (doc_id, ch["seq"], ch["page"], ch["page_end"], ch["clause"], ch["kind"], ch["text"],
+                         ch["spans"], ch["place"], json.dumps(ch["heads"], ensure_ascii=False), text_lang(ch["text"])))
         con.execute("INSERT INTO chunks_fts(rowid, stems) VALUES(?, ?)", (c.lastrowid, stem_text(ch["text"])))
         if ch["heads"]:
             con.execute("INSERT INTO chunks_ctx(rowid, context) VALUES(?, ?)",

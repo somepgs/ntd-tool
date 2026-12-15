@@ -37,12 +37,12 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, ANY, PHRASE, WORD_RE,
-                        NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges, list_sections,
-                        load_settings, make_snippet, match_sections, norm_token, normalize_text, now_human,
-                        now_stamp, open_file, parse_query, path_key, pdf_link, read_registry, safe_filename,
-                        searched_text, section_doc_ids, section_label, section_names, sentence_bounds,
-                        setup_console, spans_list, status_info, stem_text, token_matcher)
+from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, ANY, KK, LANG_NAMES,
+                        PHRASE, WORD_RE, NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges,
+                        list_sections, load_settings, make_snippet, match_sections, norm_token, normalize_text,
+                        now_human, now_stamp, open_file, parse_query, path_key, pdf_link, read_registry,
+                        safe_filename, searched_text, section_doc_ids, section_label, section_names,
+                        sentence_bounds, setup_console, spans_list, status_info, stem_text, token_matcher)
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
 from ntd_refs import IN_LIB, OTHER_EDITION, library_docs, match_designation, referring_docs
@@ -75,6 +75,7 @@ HELP_TEXT = """
 """
 MARKER_RE = re.compile(r"\[(?:КАРТИНКА|ВСТАВКА-КАРТИНКА|ТАБЛИЦА|Таблица)[^\]]*\]")
 KIND_LABEL = {"ocr": "OCR — сверить с оригиналом", "table": "таблица"}
+LANG_BADGE = f"<span class='badge'>{LANG_NAMES[KK]}</span>"    # фрагмент на казахском (авто, 02.7)
 
 
 # ---------------------------------------------------------------------------
@@ -88,12 +89,15 @@ def doc_ids_for(con, filt: str):
             if f in f"{r['relpath']} {r['title'] or ''}".casefold()]
 
 
-COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.text, c.spans, c.place, c.heads, "
+COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.lang, c.text, c.spans, c.place, c.heads, "
         "d.path, d.relpath, d.name, d.title, d.ext")
 
 
-def _filters(con, q, kind: str | None, ids):
-    """Условия WHERE для документов, вида фрагмента и пункта. None — искать негде (пустой список документов)."""
+def _filters(con, q, kind: str | None, ids, lang: str | None = None):
+    """
+    Условия WHERE для документов, вида фрагмента, языка (02.7) и пункта. None — искать негде (пустой список
+    документов).
+    """
     fids = doc_ids_for(con, q.doc_filter)
     if fids is not None:
         ids = fids if ids is None else [i for i in ids if i in set(fids)]
@@ -106,18 +110,22 @@ def _filters(con, q, kind: str | None, ids):
     if kind:
         where.append("c.kind = ?")
         params.append(kind)
+    if lang:
+        where.append("c.lang = ?")
+        params.append(lang)
     if q.clause:
         where.append("(c.clause = ? OR c.clause LIKE ? OR c.clause LIKE ?)")
         params += [q.clause, q.clause + ".%", q.clause + " /%"]
     return where, params
 
 
-def run_search(con, q, limit: int, kind: str | None = None, ids=None):
+def run_search(con, q, limit: int, kind: str | None = None, ids=None, lang: str | None = None):
     """
     Строгий поиск — только по тексту фрагмента (chunks_fts), без заголовков над ним (chunks_ctx): ярус 1.
-    ids — список id документов (None — все); фильтр «док:» из запроса сужает его.
+    ids — список id документов (None — все); фильтр «док:» из запроса сужает его. lang — только фрагменты
+    на этом языке (02.7).
     """
-    f = _filters(con, q, kind, ids)
+    f = _filters(con, q, kind, ids, lang)
     if f is None:
         return []
     where, params = f
@@ -190,13 +198,13 @@ def _tier_rows(con, picked: list) -> list:
     return out
 
 
-def _candidates(con, q, kind, ids, keys: list) -> dict:
+def _candidates(con, q, kind, ids, keys: list, lang: str | None = None) -> dict:
     """
     Фрагменты, где хотя бы один из ключей (основы слова или фразы из словаря) есть в тексте (chunks_fts) или в
     заголовках над ним (chunks_ctx): {id: (оценка BM25 по тексту, основы текста, основы заголовков)}. У
     найденных только по заголовку оценки нет (0 — ниже всех). Не больше SOFT_CAP с каждой стороны.
     """
-    f = _filters(con, q, kind, ids)
+    f = _filters(con, q, kind, ids, lang)
     if f is None or not keys:
         return {}
     where, params = f
@@ -216,7 +224,7 @@ def _candidates(con, q, kind, ids, keys: list) -> dict:
 
 
 def tier_hits(con, q, plan, kind, ids, exclude: set, need: int, share: float, weights: dict,
-              soft: bool = True) -> list:
+              soft: bool = True, lang: str | None = None) -> list:
     """
     Ярусы ниже первого (спецификация 11):
       2 — все понятия запроса есть, но часть — только в заголовке над пунктом (глава, раздел, 4.2 над 4.2.3; 11.2);
@@ -229,7 +237,7 @@ def tier_hits(con, q, plan, kind, ids, exclude: set, need: int, share: float, we
         return []
     t2, t3, t4 = [], [], []
     # Ярусы 2 и 3: кандидаты — фрагменты хотя бы с одним понятием запроса или его вариантом из словаря.
-    for cid, (score, stems, context) in _candidates(con, q, kind, ids, plan.keys()).items():
+    for cid, (score, stems, context) in _candidates(con, q, kind, ids, plan.keys(), lang).items():
         if cid in exclude:
             continue
         status, head_form, rel = match(plan, stems, context)
@@ -249,7 +257,7 @@ def tier_hits(con, q, plan, kind, ids, exclude: set, need: int, share: float, we
             rest -= weights[plan.terms[i][1]]
             if rest < bar:
                 break
-        for cid, (score, stems, context) in _candidates(con, q, kind, ids, plan.keys(heavy)).items():
+        for cid, (score, stems, context) in _candidates(con, q, kind, ids, plan.keys(heavy), lang).items():
             if cid in exclude:
                 continue
             status, head_form, rel = match(plan, stems, context)
@@ -546,6 +554,7 @@ class SearchRequest:
     sections: list = field(default_factory=list)   # разделы — ключи или названия; пусто — вся библиотека
     doc_ids: list | None = None         # только эти документы (None — все)
     kind: str | None = None             # text / ocr / table
+    lang: str | None = None             # язык фрагмента: kk / ru; None — все (спецификация 02, 02.7)
     limit: int = 50
     all_words: bool = False             # «Все слова обязательно»: без яруса «не все слова» (спецификация 11, 11.4)
     synonyms: bool = True               # словарь поиска (спецификация 11, 11.3); False — «Без синонимов»
@@ -726,9 +735,9 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
             res.expansions += [x for x in (_variant_dict(w, v) for w, v in wplan.variants())
                                if (x["word"], x["text"], x["kind"]) not in seen]
     try:
-        rows = run_search(con, wq, limit, req.kind, ids=ids) if wq is not None else []
+        rows = run_search(con, wq, limit, req.kind, ids=ids, lang=req.lang) if wq is not None else []
         got = {h["id"] for h in rows}
-        rows += [h for h in run_search(con, q, limit, req.kind, ids=ids) if h["id"] not in got][
+        rows += [h for h in run_search(con, q, limit, req.kind, ids=ids, lang=req.lang) if h["id"] not in got][
             :max(0, limit - len(rows))]
         for h in rows:
             h.update(tier=1, missing=[], head_words=[], rel=[])
@@ -739,7 +748,7 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
             res.soft = True
             weights, res.absent = term_weights(con, q.terms, plan)
             rows += tier_hits(con, q, plan, req.kind, ids, {h["id"] for h in rows}, limit - len(rows),
-                              st.soft_share, weights, soft=len(q.terms) >= 2)
+                              st.soft_share, weights, soft=len(q.terms) >= 2, lang=req.lang)
         elif plan is not None and not rows:
             res.absent = term_weights(con, q.terms, plan)[1]   # ничего не нашлось — каких слов нет совсем
         elif plan is None and not rows and q.regex is None:  # запрос со знаками или полями (02.6)
@@ -866,6 +875,7 @@ def print_hits(res: SearchResult, show: int = 10) -> None:
         snip = ("…" if a > 0 else "") + colorize(text, rng, a, b) + ("…" if b < len(text) else "")
         col = {"ok": ANSI_GREEN, "bad": ANSI_RED}.get(h["level"], ANSI_DIM)
         kind = f"  [{KIND_LABEL[h['kind']]}]" if h["kind"] in KIND_LABEL else ""
+        kind += f"  [{LANG_NAMES[KK]}]" if h.get("lang") == KK else ""
         print(f"\n{ANSI_BOLD}[{i}] {h['label']}{ANSI_RESET} — {h['loc']}{kind}  "
               f"{col}({h['status']}){ANSI_RESET}")
         print(f"{ANSI_DIM}    {h['relpath']}" + (f" · {h['sub']}" if h["sub"] else "") + ANSI_RESET)
@@ -1024,7 +1034,7 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
         lvl, label, title, sub, loc = h["level"], h["status"], h["label"], h["sub"], h["loc"]
         link = pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
         kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
-                if h["kind"] in KIND_LABEL else "")
+                if h["kind"] in KIND_LABEL else "") + (LANG_BADGE if h.get("lang") == KK else "")
         parts.append(f"<div class='hit' id='h{i}'><div class='meta'><b>{i}.</b> "
                      f"<a href='{html.escape(link)}' title='Открыть файл'><b>{html.escape(title)}</b></a>"
                      f" — {html.escape(loc)}{kind}<span class='badge st-{lvl}'>{html.escape(label)}</span></div>"
@@ -1222,7 +1232,7 @@ def build_places_html(res: SearchResult, query_text: str, st, with_images: bool 
             h = hits[i]
             href = link(h) if link else pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
             kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
-                    if h["kind"] in KIND_LABEL else "")
+                    if h["kind"] in KIND_LABEL else "") + (LANG_BADGE if h.get("lang") == KK else "")
             a, b = h["sentence"]
             parts.append(f"<div class='hit' id='h{n}'><div class='meta'><b>{n}.</b> "
                          f"<a href='{html.escape(href)}' title='Открыть файл'>{html.escape(location(h))}</a> "
@@ -1257,6 +1267,7 @@ def print_groups(res: SearchResult, per_doc: int = 5) -> None:
             h = res.hits[i]
             a, b = h["sentence"]
             kind = f"  [{KIND_LABEL[h['kind']]}]" if h["kind"] in KIND_LABEL else ""
+            kind += f"  [{LANG_NAMES[KK]}]" if h.get("lang") == KK else ""
             print(f"  — {location(h)} (авто, проверить){kind}"
                   + (f"  {ANSI_DIM}{h['how']}{ANSI_RESET}" if res.graded else ""))
             print("    «" + ("…" if a else "") + colorize(h["text"], h["ranges"], a, b).replace("\n", " ")
@@ -1385,7 +1396,8 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
     limit = args.limit or st.max_results
     answer = BEST if getattr(args, "answer", LIST) == BEST else LIST
     res = search(con, st, SearchRequest(text=text, regex=args.regex, doc=args.doc, clause=args.clause,
-                                        sections=list(sections or []), kind=args.kind, limit=limit,
+                                        sections=list(sections or []), kind=args.kind,
+                                        lang=getattr(args, "lang", None), limit=limit,
                                         all_words=bool(getattr(args, "all_words", False)),
                                         synonyms=not getattr(args, "no_synonyms", False),
                                         smart=not getattr(args, "no_smart", False), answer=answer), reg=reg)
@@ -1442,6 +1454,8 @@ def cli_args(argv=None):
     ap.add_argument("-d", "--doc", help="искать только в документах с этим текстом в имени/обозначении")
     ap.add_argument("-p", "--clause", help="номер пункта, например 4.2.3")
     ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"], help="только такие фрагменты")
+    ap.add_argument("--lang", choices=["ru", "kk"], help="только фрагменты на этом языке: ru — русский, "
+                    "kk — казахский (определяется автоматически, по казахским буквам)")
     ap.add_argument("-s", "--section", action="append", metavar="РАЗДЕЛЫ",
                     help="искать только в этих разделах библиотеки (папках), через запятую: general,oil")
     ap.add_argument("-n", "--limit", type=int, help="сколько результатов (по умолчанию из config.ini)")
