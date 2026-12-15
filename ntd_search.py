@@ -43,6 +43,7 @@ from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI
                         now_human, now_stamp, open_file, parse_query, path_key, pdf_link, read_registry,
                         safe_filename, searched_text, section_doc_ids, section_label, section_names,
                         sentence_bounds, setup_console, spans_list, status_info, stem_text, token_matcher)
+from ntd_formats import EXCEL_EXTS, EXCEL_SOURCE
 from ntd_measures import NUMBER_NOTE, UNIT_CHOICES, number_filter
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
@@ -90,7 +91,7 @@ def doc_ids_for(con, filt: str):
             if f in f"{r['relpath']} {r['title'] or ''}".casefold()]
 
 
-COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.lang, c.text, c.spans, c.place, c.heads, "
+COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.lang, c.text, c.spans, c.place, c.heads, c.note, "
         "d.path, d.relpath, d.name, d.title, d.ext")
 
 
@@ -546,7 +547,8 @@ def suggest_text(suggest: dict) -> str:
 # ---------------------------------------------------------------------------
 SOURCE = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
           "table": "таблица, извлечена автоматически — сверить"}
-EXT_SOURCE = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX"}
+EXT_SOURCE = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX",
+              **{e: EXCEL_SOURCE for e in EXCEL_EXTS}}      # Excel — спецификация 12
 
 
 @dataclass
@@ -653,8 +655,11 @@ def cite_text(text: str, label: str, sub: str, loc: str, status: str) -> str:
 
 
 def source_of(h) -> str:
-    """Откуда текст фрагмента; у распознанного и извлечённого автоматически — «сверить»."""
-    return SOURCE.get(h["kind"]) or EXT_SOURCE.get(h["ext"], "текстовый файл")
+    """Откуда текст фрагмента; у распознанного и извлечённого автоматически — «сверить»; пометка фрагмента
+    (Excel: «скрытая строка», спецификация 12) — через «;»."""
+    src = SOURCE.get(h["kind"]) or EXT_SOURCE.get(h["ext"], "текстовый файл")
+    note = h.get("note") or ""
+    return f"{src}; {note}" if note else src
 
 
 def missing_sections_text(names: list, indexing: bool, searched: bool) -> str:

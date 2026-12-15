@@ -42,6 +42,7 @@
 | openpyxl | 3.1.5 | MIT | License: MIT | Excel |
 | et-xmlfile | 2.0.0 | MIT | License: MIT | через openpyxl |
 | python-docx | 1.2.0 | MIT | License: MIT | Word (DOCX) |
+| xlrd | 2.0.2 | BSD-3-Clause AND LicenseRef-BSD-4-Clause-Giffin | License: BSD; классификатор «BSD License»; файл LICENSE в пакете — две лицензии, см. примечание 4 | Excel .xls (спецификация 12) |
 | lxml | 6.2.1 | BSD-3-Clause | License: BSD-3-Clause | через python-docx |
 | typing-extensions | 4.16.0 | PSF-2.0 | License-Expression: PSF-2.0 | через python-docx |
 | onnxruntime | 1.32.0 | MIT | License: MIT License; классификатор MIT | через pymupdf |
@@ -60,6 +61,7 @@
 | pluggy | 1.7.0 | MIT | License: MIT | только автотесты, через pytest |
 | pygments | 2.21.0 | BSD-2-Clause | License-Expression: BSD-2-Clause | только автотесты, через pytest |
 | colorama | 0.4.6 | BSD-3-Clause | классификатор «BSD License»; файл LICENSE.txt — BSD из трёх условий | только автотесты на Windows, через pytest |
+| xlwt | 1.3.0 | BSD-3-Clause AND LicenseRef-BSD-4-Clause-Kiseliov | License: BSD; классификатор «BSD License»; docs/licenses.rst в исходниках — см. примечание 4 | только автотесты: пишет вымышленные .xls |
 
 **Примечания**
 1. **PyMuPDF, pymupdf-layout, pymupdf4llm.** У pymupdf-layout лицензия менялась (PyPI): 1.26.6 —
@@ -78,6 +80,18 @@
    условиях.
 3. **pymupdf (внутри — библиотека MuPDF) и onnxruntime** содержат сторонние библиотеки; их лицензии —
    в файлах внутри пакетов. Отдельно не проверялись.
+4. **xlrd и xlwt — «BSD» с оговоркой.** В файле LICENSE пакета xlrd 2.0.2 две лицензии: основная — BSD из трёх
+   условий (Stephen John Machin, Lingfo Pty Ltd), и «некоторая более ранняя работа» — David Giffin (2001), старая
+   BSD с пунктами «All advertising materials mentioning features or use of this software must display the
+   following acknowledgment» и «Redistributions of any form whatsoever must retain the following
+   acknowledgment». В модулях `formula.py`, `formatting.py`, `compdoc.py`, `xldate.py` написано, что из этой
+   работы в них ничего нет; про остальные модули — не написано. У xlwt 1.3.0 так же: основная — BSD из трёх
+   условий (Machin), xlwt выросла из pyExcelerator — Roman V. Kiseliov (2005), старая BSD с теми же двумя
+   пунктами (`docs/licenses.rst` в исходниках). Фонд свободного ПО считает такую BSD («с пунктом о рекламе»)
+   несовместимой с GNU GPL; это важно при совместном распространении. Программа xlrd и xlwt не распространяет:
+   они ставятся с PyPI, xlwt — только для автотестов. Не из списка пункта 2 — решал владелец: на карточке
+   решения 15.12.2026 выбрал «Оставить xlrd с оговоркой». Тест лицензий принимает эту оговорку только для xlrd
+   и xlwt. Раздавать программу вместе с xlrd на сторону — только после консультации юриста.
 
 ## Файлы в репозитории
 | Файлы | Лицензия | Где проверено |

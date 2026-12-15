@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ntd_common import (KK, RU, TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet,
                         ocr_plan, parse_query, path_key, spans_list, status_info, token_matcher, version_label)
+from ntd_formats import unread_files
 from ntd_search import (BEST, LIST, LIST_LIMIT, SearchRequest, build_places_html, esc_hl, grade_name, grade_note,
                         places_text, places_xlsx, query_line, render_region, search)
 
@@ -57,8 +58,10 @@ def api_docs(req, qs):
                     "ocr_pages": r["ocr_pages"] or 0, "images": r["images_no_text"] or 0,
                     "indexed_at": r["indexed_at"] or "", "warnings": r["warnings"] or "",
                     "status": {"level": lvl, "label": label}, "section": sec_of.get(r["id"], "")})
+    unread = [{k: x[k] for k in ("name", "relpath", "reason", "kind")}      # «Не прочитаны» (спецификация 12)
+              for x in unread_files(con, req.app.st.library)]
     con.close()
-    return req.reply({"docs": out})
+    return req.reply({"docs": out, "unread": unread})
 
 
 def _request(req, b) -> SearchRequest:

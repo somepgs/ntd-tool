@@ -22,6 +22,7 @@ export async function renderDocs(keepFilter = "") {
       </div>
     </div>
     <div id="dsecs">${sectionsRowHTML("Разделы")}</div>
+    <div id="dunread"></div>
     <div id="dlist" class="loading">Загружаю список…</div>
     <p class="note">Статус и обозначение заполняются в реестре Excel: «Статус в РК», «Дата проверки», «Чем подтверждён статус». Сохраните реестр — здесь он обновится сам. Пометку «(авто)» у обозначения уберите, когда проверите его.</p>
   </section>`;
@@ -30,7 +31,7 @@ export async function renderDocs(keepFilter = "") {
   if (!page.isConnected) return;             // пока ждали список, страницу открыли заново — там свои кнопки
   const filter = $("#dfilter", page);
   filter.value = keepFilter;
-  filter.addEventListener("input", (e) => drawDocTable(e.target.value));
+  filter.addEventListener("input", (e) => { drawDocTable(e.target.value); drawUnread(e.target.value); });
   $("#dsecs", page).addEventListener("click", (e) => {
     if (!onSectionClick(e)) return;
     paintSections($("#dsecs", page));
@@ -38,11 +39,30 @@ export async function renderDocs(keepFilter = "") {
   });
   page.addEventListener("click", onDocsAction);
   drawDocTable(keepFilter);
+  drawUnread(keepFilter);
   if (!docs.length) {
     $("#dlist").innerHTML = (S.state && S.state.index_exists === false)
       ? `<div class="empty"><h2>Документов пока нет</h2><p>Укажите папку с нормативами в <a href="#/settings">настройках</a> и обновите <a href="#/index">индекс</a>.</p></div>`
       : `<p class="note">В индексе нет документов.</p>`;
   }
+}
+
+// Файлы, которые программа не прочитала (не открылись или формат не читается), — с причиной и советом.
+function drawUnread(filter) {
+  const box = $("#dunread");
+  if (!box) return;
+  const all = S.unread || [];
+  const f = filter.trim().toLowerCase();
+  const list = all.filter((x) => !f || `${x.name} ${x.relpath}`.toLowerCase().includes(f));
+  if (!all.length) { box.innerHTML = ""; return; }
+  const open = box.querySelector("details") ? box.querySelector("details").open : true;
+  box.innerHTML = `<details class="unread"${open ? " open" : ""}><summary>Не прочитаны (${all.length})` +
+    `<span class="u-hint">— этих файлов нет в поиске</span></summary>` +
+    (list.length ? `<table class="reg u-list"><tbody>${list.map((x) => `<tr>
+      <td><span class="d-name">${esc(x.name)}</span>${x.relpath !== x.name ? `<span class="d-path">${esc(x.relpath)}</span>` : ""}</td>
+      <td class="u-why">${esc(x.reason)}</td></tr>`).join("")}</tbody></table>`
+      : `<p class="note">Нет файлов с «${esc(filter)}» в названии.</p>`) +
+    `</details>`;
 }
 
 function drawDocTable(filter) {

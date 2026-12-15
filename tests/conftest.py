@@ -27,8 +27,11 @@ import make_test_docs  # noqa: E402
 MAIN_PDF = str(Path("Пожарная безопасность/ТЕСТ 9.99-999-2026.pdf"))
 EMPTY_PDF = str(Path("Ошибки/ТЕСТ пустой.pdf"))
 INDEXED = {MAIN_PDF, "ТЕСТ 35 страниц.pdf", "ТЕСТ docx-версия.docx", "ТЕСТ кодировка 1251.txt",
-           "ТЕСТ переносы.pdf", "ТЕСТ скан 3 стр.pdf", EMPTY_PDF, make_test_docs.RULES_NAME}
-FAILED = {"ТЕСТ битый.pdf", "ТЕСТ с паролем.pdf"}
+           "ТЕСТ переносы.pdf", "ТЕСТ скан 3 стр.pdf", EMPTY_PDF, make_test_docs.RULES_NAME,
+           make_test_docs.XLSX_NAME, make_test_docs.XLS_NAME}
+FAILED = {"ТЕСТ битый.pdf", "ТЕСТ с паролем.pdf", "ТЕСТ Excel с паролем.xlsx"}
+# Похожие форматы, которые программа не читает, — в списке «Не прочитаны» (спецификация 12)
+SIMILAR = {"ТЕСТ двоичная книга.xlsb", "ТЕСТ письмо.rtf"}
 
 
 def write_config(path: Path, library, work: Path, ocr: bool = True) -> Path:

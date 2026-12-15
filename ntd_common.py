@@ -34,11 +34,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "9"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+SCHEMA_VERSION = "10"  # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
 #                        4 — сокращения «(далее – …)» из текста (11.3);
 #                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5);
 #                        7 — слова текста для подсказок при опечатках, таблица vocab (02.6);
-#                        8 — язык фрагмента, chunks.lang (02.7); 9 — величины фрагмента, таблица measures (02.8)
+#                        8 — язык фрагмента, chunks.lang (02.7); 9 — величины фрагмента, таблица measures (02.8);
+#                        10 — Excel: пометка фрагмента chunks.note, список «Не прочитаны» — таблица unread (спец. 12)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.4.0.dev0"
@@ -101,6 +102,7 @@ def resolve_path(p: str) -> Path:
 
 
 CONFIG_EXAMPLE = "config.example.ini"
+DEFAULT_EXTENSIONS = "pdf, docx, txt, xlsx, xlsm, xls"      # [index] extensions по умолчанию (спецификация 12)
 
 
 def ensure_config(path: Path) -> Path:
@@ -153,7 +155,7 @@ def load_settings(config_path=None) -> Settings:
     library = [resolve_path(x) for x in library_raw]
     exts = tuple(
         "." + e.strip().lower().lstrip(".")
-        for e in g("index", "extensions", "pdf, docx, txt").split(",")
+        for e in g("index", "extensions", DEFAULT_EXTENSIONS).split(",")
         if e.strip()
     )
     return Settings(
@@ -416,7 +418,8 @@ CREATE TABLE IF NOT EXISTS chunks(
     spans TEXT,
     place TEXT,                 -- полное место: «Приложение 1, п. 47» (авто, спецификация 11, 11.2)
     heads TEXT,                 -- заголовки над фрагментом, JSON-список (снаружи внутрь)
-    lang TEXT);                 -- язык фрагмента: kk — казахский, ru — остальные (авто, спецификация 02, 02.7)
+    lang TEXT,                  -- язык фрагмента: kk — казахский, ru — остальные (авто, спецификация 02, 02.7)
+    note TEXT);                 -- пометка фрагмента: «скрытая строка» и т. п. (Excel, спецификация 12)
 CREATE INDEX IF NOT EXISTS ix_chunks_doc ON chunks(doc_id, seq);
 CREATE TABLE IF NOT EXISTS pages(
     doc_id INTEGER, page INTEGER, chars INTEGER, ocr TEXT,
@@ -427,6 +430,8 @@ CREATE TABLE IF NOT EXISTS images(
 CREATE INDEX IF NOT EXISTS ix_images_doc ON images(doc_id);
 CREATE TABLE IF NOT EXISTS failed(
     path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, error TEXT, at TEXT);
+CREATE TABLE IF NOT EXISTS unread(           -- «Не прочитаны», кроме failed: формат, который программа не читает
+    path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, reason TEXT, kind TEXT, at TEXT);   -- (спецификация 12)
 CREATE TABLE IF NOT EXISTS fingerprints(
     path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, sha256 TEXT);
 CREATE TABLE IF NOT EXISTS definitions(      -- «Взрывчатые материалы (далее – ВМ)» (авто, спецификация 11, 11.3)

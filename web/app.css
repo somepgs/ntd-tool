@@ -282,6 +282,12 @@ table.reg .acts button, table.reg .acts .btn { padding: 5px 10px; font-size: 13p
 .d-name { display: block; font-weight: 600; }
 .d-sub, .d-path { display: block; font-size: 12.5px; color: var(--ink-2); overflow-wrap: anywhere; }
 .d-warn { display: block; font-size: 12.5px; color: var(--red); margin-top: 2px; }
+/* «Не прочитаны» (спецификация 12): файлы, которых нет в поиске, — причина и что сделать */
+.unread { margin: 0 0 16px; padding: 10px 14px; background: var(--amber-wash); border: 1px solid var(--amber); }
+.unread summary { cursor: pointer; font-weight: 600; color: var(--amber); }
+.unread .u-hint { font-weight: 400; color: var(--ink-2); margin-left: 6px; }
+.unread table.reg { margin-top: 10px; border-width: 1px; }
+.unread .u-why { color: var(--ink); }
 table.reg tbody.grp tr.grp-h th {
   padding: 12px 10px 6px; font-size: 14px; color: var(--ink); background: var(--paper);
   border-top: 2px solid var(--ink); border-bottom: 1px solid var(--rule);

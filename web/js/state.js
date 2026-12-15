@@ -41,6 +41,7 @@ export async function loadDocs(force = false) {
   if (S.docs && !force) return S.docs;
   const r = await api("/api/docs");
   S.docs = r.error ? [] : r.docs;
+  S.unread = r.error ? [] : (r.unread || []);   // «Не прочитаны» (спецификация 12)
   return S.docs;
 }
 

@@ -354,6 +354,8 @@ def _read_lists(et: Etalon, rows: list) -> None:
 # Совпадение найденного фрагмента с правильным местом
 # ---------------------------------------------------------------------------
 _PAGE_RE = re.compile(r"^(?:стр|страница|с|page|p)\.?\s*(\d+)$")
+# Место в Excel (спецификация 12): «лист «Таблица 1», строка 12» — после norm_clause (строчные, буквы-двойники)
+_SHEET_ROW_RE = re.compile(r"^лист\s*«(.+?)»,?\s*строка\s*(\d+)")
 _CLAUSE_PREFIX_RE = re.compile(r"^(?:п\.|пп\.|пункт|подпункт)\s*")
 
 
@@ -385,6 +387,10 @@ def answer_matches(hit: dict, file_part: str, clause: str) -> bool:
     want = norm_clause(clause)
     if not want:
         return True
+    m = _SHEET_ROW_RE.match(want)
+    if m:                                   # Excel: тот же лист и та же строка (спецификация 12)
+        hm = _SHEET_ROW_RE.match(norm_clause(hit.get("place") or ""))
+        return bool(hm) and hm.groups() == m.groups()
     m = _PAGE_RE.match(want)
     if m:
         p = int(m.group(1))
@@ -393,6 +399,73 @@ def answer_matches(hit: dict, file_part: str, clause: str) -> bool:
         return bool(a) and a <= p <= max(a, b)
     have = norm_clause(hit.get("clause") or "")
     return bool(have) and (have == want or have.startswith(want + ".") or have.startswith(want + " /"))
+
+
+# Виды документов для цифр эталона (спецификация 12, требование 7): определяются по документу первого
+# правильного места (авто). PDF — «скан», если страница места (или большая часть страниц) распознана OCR
+# или без текста.
+DOC_KINDS = ("PDF с текстом", "скан", "DOCX", "DOC", "Excel", "DjVu", "TXT")
+NO_KIND = "вид не определён"
+_EXT_KIND = {".docx": "DOCX", ".doc": "DOC", ".xlsx": "Excel", ".xlsm": "Excel", ".xls": "Excel",
+             ".djvu": "DjVu", ".djv": "DjVu", ".txt": "TXT", ".md": "TXT", ".pdf": "PDF с текстом"}
+NOT_MEASURED = "нет вопросов — не измерено"
+
+
+def _pdf_kind(con, doc_id: int, pages: int, clause: str) -> str:
+    """PDF: «скан» (место — на странице, распознанной OCR или без текста) или «PDF с текстом»."""
+    scan_sql = "IFNULL(ocr, '') != '' OR IFNULL(chars, 0) < 25"
+    m = _PAGE_RE.match(norm_clause(split_place(clause)[1]))
+    if m:
+        row = con.execute(f"SELECT ({scan_sql}) AS scan FROM pages WHERE doc_id=? AND page=?",
+                          (doc_id, int(m.group(1)))).fetchone()
+        if row is not None:
+            return "скан" if row["scan"] else "PDF с текстом"
+    n = con.execute(f"SELECT COUNT(*) FROM pages WHERE doc_id=? AND ({scan_sql})", (doc_id,)).fetchone()[0]
+    return "скан" if pages and n * 2 >= pages else "PDF с текстом"
+
+
+def answer_kind(con, answers: list) -> str:
+    """Вид документа вопроса (авто): по первому правильному месту, файл которого есть в индексе или в списке
+    «Не прочитаны»; не нашёлся — NO_KIND."""
+    docs = [dict(r) for r in con.execute("SELECT id, relpath, name, ext, pages FROM docs")]
+    gone = [r[0] for r in con.execute("SELECT path FROM failed UNION ALL SELECT path FROM unread")]
+    for file_part, clause in answers:
+        fp = _fold(file_part).replace("\\", "/")
+        if not fp:
+            continue
+        for d in docs:
+            if fp in _fold(d["relpath"]).replace("\\", "/") or fp in _fold(d["name"]):
+                if d["ext"] == ".pdf":
+                    return _pdf_kind(con, d["id"], d["pages"] or 0, clause)
+                return _EXT_KIND.get(d["ext"], NO_KIND)
+        for path in gone:
+            if fp in _fold(Path(path).name):
+                return _EXT_KIND.get(Path(path).suffix.lower(), NO_KIND)
+    return NO_KIND
+
+
+def metrics_by_kind(results: list) -> dict:
+    """{вид документа: {"n", "found", "recall", "mrr"}} — все виды DOC_KINDS по порядку (n = 0 — не измерено)."""
+    out = {}
+    for k in DOC_KINDS + (NO_KIND,):
+        rs = [r for r in results if r.get("doc_kind") == k]
+        if not rs and k == NO_KIND:
+            continue
+        n = len(rs)
+        out[k] = {"n": n, "found": sum(1 for r in rs if r["rank"]),
+                  "recall": sum(1 for r in rs if r["rank"]) / n if n else 0.0,
+                  "mrr": sum(1 / r["rank"] for r in rs if r["rank"]) / n if n else 0.0}
+    return out
+
+
+def kinds_lines(by_kind: dict, top: int) -> list:
+    """Строки «по видам документов» для терминала и окна."""
+    out = []
+    for k, v in by_kind.items():
+        out.append(f"  {k}: " + (NOT_MEASURED if not v["n"] else
+                                 f"{_count(v['n'], 'вопрос', 'вопроса', 'вопросов')}, найдено {v['found']}, "
+                                 f"recall@{top} {_fmt(v['recall'])}, MRR@{top} {_fmt(v['mrr'])}"))
+    return out
 
 
 def first_correct(hits: list, answers: list):
@@ -638,7 +711,7 @@ def _top_text(top: tuple) -> str:
 
 
 def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, prev, top: int,
-                 became=(), lost=(), lists=()) -> None:
+                 became=(), lost=(), lists=(), by_kind=None) -> None:
     openpyxl = _openpyxl()
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -665,6 +738,14 @@ def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, pre
             if g == "Всего":
                 for c in ws[ws.max_row]:
                     c.font = bold
+    if results and by_kind:                     # по видам документов (авто, спецификация 12)
+        ws.append([])
+        ws.append(["Вид документа (авто)", "Вопросов", "Найдено в первых " + str(top), f"recall@{top}", f"MRR@{top}"])
+        for c in ws[ws.max_row]:
+            c.font = bold
+        for k, v in by_kind.items():
+            ws.append([k, v["n"], v["found"], round(v["recall"], 3), round(v["mrr"], 3)] if v["n"] else
+                      [k, 0, NOT_MEASURED])
     if lists:
         ws.append([])
         ws.append([f"Вопросы-перечни: все найденные места (до {LIST_LIMIT}); полнота — главная цифра"])
@@ -713,7 +794,7 @@ def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, pre
 
     ws2 = wb.create_sheet("По вопросам")
     ws2.append(["№", "Раздел", "Вопрос", "Режим", "Правильные места", f"Место правильного (из {top})",
-                "Изменение", "1-й результат", "2-й результат", "3-й результат", "Замечание"])
+                "Изменение", "1-й результат", "2-й результат", "3-й результат", "Замечание", "Вид документа (авто)"])
     for c in ws2[1]:
         c.font = bold
     ranks = prev[2] if prev else {}
@@ -731,10 +812,10 @@ def write_report(path: Path, info: dict, et: Etalon, results: list, m: dict, pre
         note = "; ".join(x for x in (r["note"], q.comment) if x)
         ws2.append([q.no, q.section or ALL_LIBRARY, q.text, r["mode"],
                     "\n".join(f"{f}" + (f" — {c}" if c else "") for f, c in q.answers),
-                    r["rank"] or "не найдено", change, *top3[:3], note])
+                    r["rank"] or "не найдено", change, *top3[:3], note, r.get("doc_kind", "")])
         if not r["rank"]:
             ws2.cell(row=ws2.max_row, column=6).fill = warn
-    for i, w in enumerate((7, 16, 44, 9, 34, 14, 16, 40, 40, 40, 36), 1):
+    for i, w in enumerate((7, 16, 44, 9, 34, 14, 16, 40, 40, 40, 36, 16), 1):
         ws2.column_dimensions[get_column_letter(i)].width = w
     for row in ws2.iter_rows(min_row=2):
         for c in row:
@@ -824,11 +905,14 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
         reg = read_registry(st)              # статусы — один раз на весь прогон
         opts = {"all_words": all_words, "synonyms": synonyms, "smart": smart}
         results = [run_question(con, st, q, top, mode, reg=reg, **opts) for q in et.questions]
+        for r in results:
+            r["doc_kind"] = answer_kind(con, r["q"].answers)      # вид документа (авто, спецификация 12)
         lists = [run_list(con, st, lq, reg=reg, **opts) for lq in et.lists]
     finally:
         if own:
             con.close()
     m = metrics(results)
+    by_kind = metrics_by_kind(results)
     mode_label = ((mode or "по эталону") + (f", {ALL_WORDS_LABEL}" if all_words else "")
                   + ("" if synonyms else f", {NO_SYNONYMS_LABEL}") + ("" if smart else f", {NO_SMART_LABEL}"))
     history = st.results_dir / HISTORY_NAME
@@ -847,7 +931,7 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
     out = {"created": False, "etalon": etalon, "questions": len(results), "metrics": m, "prev": prev,
            "became": became, "lost": lost, "not_found": [r for r in results if not r["rank"]],
            "skipped": et.skipped, "results": results, "lists": lists, "report": None, "warnings": warnings,
-           "top": top, "mode": mode_label}
+           "top": top, "mode": mode_label, "by_kind": by_kind}
     if write:
         base = stamp = now_stamp()
         report = st.results_dir / f"качество_поиска_{stamp}.xlsx"
@@ -860,7 +944,7 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
                 "Режим": mode_label, "Первых результатов": top}
         if lists:
             info["Вопросов-перечней"] = len(lists)
-        write_report(report, info, et, results, m, prev, top, became, lost, lists)
+        write_report(report, info, et, results, m, prev, top, became, lost, lists, by_kind)
         out["report"] = report
         w = append_history(history, stamp, etalon.name, mode_label, top, m, results, lists)
         if w:
@@ -910,6 +994,9 @@ def summary_lines(res: dict) -> list:
         dr, dm = _delta(v["recall"], p.get("recall")), _delta(v["mrr"], p.get("mrr"))
         lines.append(f"{g[:24]:<24} {_fmt(v['recall']):>12} {_fmt(v['mrr']):>12}"
                      + (f"   ({dr}; {dm})" if dr else ""))
+    if res.get("by_kind"):
+        lines.append("По видам документов (авто):")
+        lines += kinds_lines(res["by_kind"], top)
     if prev:
         lines.append(f"Стали находиться: {len(res['became'])}. Перестали находиться: {len(res['lost'])}.")
         for r in res["lost"]:

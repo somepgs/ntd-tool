@@ -5,17 +5,21 @@
 Все документы вымышленные: обозначение «ТЕСТ 9.99-999-2026», значения и требования
 выдуманы. Это не нормативы — только материал для проверки программы.
 
-Нужны только PyMuPDF и python-docx (они уже есть в requirements.txt): без LibreOffice
-и без системных шрифтов, поэтому генератор одинаково работает в облаке и на Windows.
+Нужны только PyMuPDF, python-docx и openpyxl (они уже есть в requirements.txt) и xlwt (только для автотестов,
+пишет старые файлы Excel .xls — requirements-dev.txt): без LibreOffice и без системных шрифтов, поэтому генератор
+одинаково работает в облаке и на Windows.
 
 Запуск вручную:   python tests/make_test_docs.py <папка>
 В тестах:         build_library(папка) — см. tests/conftest.py
 """
 from __future__ import annotations
 
+import datetime
 import io
 import random
+import re
 import sys
+import zipfile
 from pathlib import Path
 
 import docx
@@ -322,6 +326,101 @@ def build_txt_cp1251(path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Excel (спецификация 12): строки листов, шапка, объединённые ячейки, форматы чисел, скрытое, формулы
+# ---------------------------------------------------------------------------
+XLSX_NAME = "ТЕСТ расстояния до боксов.xlsx"
+XLS_NAME = "ТЕСТ старый формат Excel.xls"
+XLSX_TITLE = "Таблица 7 — Расстояния до боксов горной техники (вымышленные значения)"
+XLSX_HEADER = ("Объект", "Расстояние, м", "Примечание")
+
+
+def build_xlsx(path: Path) -> None:
+    """
+    Вымышленная таблица Excel. Лист «Таблица 7»: строка 1 — название таблицы (объединена на три столбца),
+    строка 2 — шапка, дальше строки. Формула B9 — со значением, записанным «как Excel» (вписано в файл),
+    B10 — без значения (так сохраняют не Excel). Скрытые строка 11, столбец E и лист «Справочно».
+    """
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Таблица 7"
+    ws["A1"] = XLSX_TITLE
+    ws.merge_cells("A1:C1")
+    ws.append(list(XLSX_HEADER))
+    ws.append(["Бокс горной техники", 15, "без проёмов"])
+    ws.append(["Вахтовый городок", 12.5, "от стены"])
+    ws["B4"].number_format = "0.0"
+    ws.append(["Доля площади остекления", 0.125, "не более"])
+    ws["B5"].number_format = "0.0%"
+    ws.append(["Дата пересмотра таблицы", datetime.datetime(2026, 12, 15), ""])
+    ws["B6"].number_format = "DD.MM.YYYY"
+    ws.append(["Шиномонтажная площадка", "по расчёту"])
+    ws.merge_cells("B7:C7")                                  # объединённая ячейка — в тексте один раз
+    ws.append(["4.2.7 Компрессорная станция", 9, "п. 4.2.7"])
+    ws.append(["Мойка самосвалов", "=B3*2", "формула со значением"])
+    ws.append(["Аккумуляторная", "=B4+1", "формула без значения"])
+    ws.append(["Резервный пост охраны", 6, "скрытая строка"])
+    ws.row_dimensions[11].hidden = True
+    ws["E3"] = "внутренняя отметка рамп"
+    ws.column_dimensions["E"].hidden = True
+    hid = wb.create_sheet("Справочно")
+    hid.append(["Пояснение", "Значение"])
+    hid.append(["Шифр учёта", "КЛ-77 скрытого листа"])
+    hid.sheet_state = "hidden"
+    wb.save(path)
+    _set_cached_value(path, "xl/worksheets/sheet1.xml", "B9", "30")
+
+
+def _set_cached_value(path: Path, part: str, cell: str, value: str) -> None:
+    """Вписать в формулу ячейки сохранённое значение — как это делает Excel (openpyxl значений формул не пишет)."""
+    with zipfile.ZipFile(path) as z:
+        items = [(i, z.read(i.filename)) for i in z.infolist()]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info, data in items:
+            if info.filename == part:
+                text = data.decode("utf-8")
+                text, n = re.subn(rf'(<c r="{cell}"[^>]*>\s*<f>[^<]*</f>\s*)<v\s*/?>(?:</v>)?', rf"\g<1><v>{value}</v>", text)
+                assert n == 1, f"в {part} нет формулы {cell}"
+                data = text.encode("utf-8")
+            z.writestr(info, data)
+
+
+def build_xls(path: Path) -> None:
+    """Вымышленный старый файл Excel (.xls, Excel 97–2003) — пишет xlwt (только для автотестов)."""
+    import xlwt
+    wb = xlwt.Workbook(encoding="utf-8")
+    ws = wb.add_sheet("Перечень")
+    ws.write_merge(0, 0, 0, 2, "Перечень вымышленных требований к освещению")
+    for c, v in enumerate(("Помещение", "Освещённость, лк", "Примечание")):
+        ws.write(1, c, v)
+    ws.write(2, 0, "Диспетчерская карьера")
+    ws.write(2, 1, 300)
+    ws.write(2, 2, "рабочее освещение")
+    ws.write(3, 0, "Доля аварийного освещения")
+    ws.write(3, 1, 0.25, xlwt.easyxf(num_format_str="0%"))
+    ws.write(4, 0, "Дата утверждения перечня")
+    ws.write(4, 1, datetime.date(2026, 3, 1), xlwt.easyxf(num_format_str="DD.MM.YYYY"))
+    ws.write(5, 0, "Тамбур насосной")
+    ws.write_merge(5, 5, 1, 2, "по проекту")
+    ws.write(6, 0, "Кладовая инвентаря")
+    ws.write(6, 1, 75)
+    ws.row(6).hidden = True
+    hid = wb.add_sheet("Служебный")
+    hid.write(0, 0, "Пометка служебного листа")
+    hid.write(0, 1, "ЗК-15")
+    hid.visibility = 1                               # скрытый лист
+    wb.save(str(path))
+
+
+def build_password_xlsx(path: Path) -> None:
+    """Заготовка файла Excel с паролем: так он выглядит изнутри — контейнер Office 97–2003 с разделом
+    EncryptedPackage вместо обычного ZIP (зашифрованный .xlsx; программа его не открывает, а сообщает)."""
+    head = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504
+    entry = "EncryptedPackage".encode("utf-16-le") + b"\x00" * 94
+    path.write_bytes(head + entry + b"\x00" * 1024)
+
+
+# ---------------------------------------------------------------------------
 # Вся тестовая библиотека
 # ---------------------------------------------------------------------------
 def build_library(root: Path) -> dict:
@@ -345,6 +444,12 @@ def build_library(root: Path) -> dict:
     build_blank_pdf(lib / "Ошибки" / "ТЕСТ пустой.pdf")
     build_password_pdf(lib / "Ошибки" / "ТЕСТ с паролем.pdf")
     build_broken_pdf(lib / "Ошибки" / "ТЕСТ битый.pdf")
+    build_xlsx(lib / XLSX_NAME)
+    build_xls(lib / XLS_NAME)
+    build_password_xlsx(lib / "Ошибки" / "ТЕСТ Excel с паролем.xlsx")
+    (lib / "Ошибки" / "~$ТЕСТ расстояния до боксов.xlsx").write_bytes(b"\x00" * 165)   # временный файл Excel
+    (lib / "Ошибки" / "ТЕСТ двоичная книга.xlsb").write_bytes(b"PK\x03\x04" + b"\x00" * 60)
+    (lib / "Ошибки" / "ТЕСТ письмо.rtf").write_text("{\\rtf1\\ansi Тест}", encoding="ascii", errors="replace")
     build_main_pdf(diff / "old.pdf", 1, imgs)
     build_main_pdf(diff / "new.pdf", 2, imgs)
     return {"root": root, "library": lib, "main_pdf": main_pdf,
