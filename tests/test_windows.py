@@ -7,13 +7,13 @@
 - файл, открытый «как в Excel» другой программой: реестр и словарь поиска не тронуты, сообщение «закройте файл»
   (спецификации 07 и 11.3);
 - «Пересоздать индекс» из окна при одновременном поиске: замена файла индекса между процессами (спецификация 08);
-- PowerShell с русскими путями, окно выбора папки, ярлыки (спецификация 06);
+- PowerShell с русскими путями, окно выбора папки, папка в Проводнике, ярлыки (спецификация 06);
 - запуск ярлыком: окно Edge в режиме приложения, программа завершается после закрытия окна (спецификация 06);
 - окно рисуется в Edge, номер версии в «Настройках» (спецификации 06 и 09);
 - русский текст в консоли Windows без «кракозябр» (спецификация 11.5).
 
 Чего здесь нет (нужен рабочий ПК): Excel (открыть файл, фильтры, списки), буфер обмена и вставка в Word,
-программы по умолчанию (PDF на нужной странице, Проводник), Python из Microsoft Store (pymanager).
+программы по умолчанию (PDF на нужной странице), Python из Microsoft Store (pymanager).
 Ни один тест не трогает рабочий стол, меню «Пуск» и папку программы: всё — во временных папках.
 """
 from __future__ import annotations
@@ -239,6 +239,22 @@ def test_folder_dialog_opens_and_cancel_changes_nothing(tmp_path):
     u32.PostMessageW(dlg[0], WM_CLOSE, 0, 0)                               # как кнопка «Отмена»
     t.join(60)
     assert res.get("v") == ""
+
+
+def test_window_opens_a_folder_in_explorer(tmp_path):
+    lib, work = tmp_path / "Нормы", tmp_path / "Рабочая папка"
+    lib.mkdir()
+    work.mkdir()
+    cfg = write_config(work / "config.ini", lib, work, ocr=False)
+    theirs = {w[0] for w in windows()}
+    a = start_server(cfg)
+    try:
+        assert jcall(a, "POST", "/api/open", {"what": "tables"})[0] == 200       # «Открыть папку с таблицами»
+        win = wait_for(lambda: next((w for w in windows() if w[0] not in theirs and w[2] == "CabinetWClass"
+                                     and w[1].endswith("tables")), None), 60, "Проводник не открыл папку")
+        u32.PostMessageW(win[0], WM_CLOSE, 0, 0)
+    finally:
+        stop_server(a)
 
 
 def shortcut_props(lnk: Path) -> list:
