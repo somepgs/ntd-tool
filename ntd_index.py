@@ -697,6 +697,10 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
         if ch["kind"] != "table":            # «(далее – ВМ)» — для «Предложений программы» (спецификация 11, 11.3)
             con.executemany("INSERT INTO definitions(doc_id, chunk_id, abbr, full) VALUES(?,?,?,?)",
                             [(doc_id, c.lastrowid, a, f) for a, f in find_definitions(ch["text"])])
+        # обозначения документов во фрагменте — «Ссылки в пункте» и «На этот документ ссылаются» (02.5)
+        con.executemany("INSERT INTO refs(doc_id, chunk_id, desig, kind, flag) VALUES(?,?,?,?,?)",
+                        [(doc_id, c.lastrowid, d, k, f) for d, k, f in
+                         dict.fromkeys((d, k, f) for d, k, f, _a, _b in find_designations(ch["text"]))])
     con.executemany("INSERT OR REPLACE INTO pages(doc_id, page, chars, ocr, images, images_no_text, tables) "
                     "VALUES(?,?,?,?,?,?,?)",
                     [(doc_id, p["page"], p["chars"], p["ocr"], p["images"], p["images_no_text"], p["tables"])

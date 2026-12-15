@@ -127,7 +127,7 @@ def api_search(req, b):
                     "tier": h["tier"], "missing": h["missing"], "in_head": h["in_head"], "related": h["related"],
                     "place": h["place"] or "", "heads": h["heads"],
                     "grade": h["grade"], "grade_name": grade_name(h), "grade_note": grade_note(h), "apart": h["apart"],
-                    "how": h["how"], "quote": _cut_hl(t, rng, sa, sz)})
+                    "how": h["how"], "quote": _cut_hl(t, rng, sa, sz), "refs": h["refs"]})
     return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note, "soft": res.soft,
                       "absent": res.absent, "expansions": res.expansions, "phrase": res.phrase,
                       "answer": answer, "graded": res.graded, "limit": LIST_LIMIT if answer == LIST else r.limit,

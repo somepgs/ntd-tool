@@ -385,11 +385,30 @@ function renderPreview(h) {
     </div>
     ${imgs}${noImg}
     <h3 class="quote-h">${h.cut ? "Фрагмент целиком" : "Текст фрагмента"} — дословно, как в файле</h3>
-    <div class="quote">${h.full}</div>`;
+    <div class="quote">${h.full}</div>${refsHTML(h)}`;
   $$(".sheet img", p).forEach((img) => img.addEventListener("error", () => {
     const f = img.closest(".sheet");
     if (f) f.outerHTML = `<p class="note">Картинку страницы показать не удалось — откройте PDF.</p>`;
   }));
+}
+
+// «Ссылки в пункте» (спецификация 02, 02.5): обозначения документов во фрагменте — есть ли они в библиотеке
+function refsHTML(h) {
+  if (!h.refs || !h.refs.length) return "";
+  const open = (d) => d.ext === ".pdf"
+    ? `<a target="_blank" rel="noopener" href="${esc(withToken(`/file/${d.doc_id}`))}" title="${esc(d.relpath)}">открыть</a>`
+    : `<button type="button" class="link" data-act="open-ref" data-id="${d.doc_id}" title="${esc(d.relpath)}">открыть</button>`;
+  const docs = (r) => r.docs.map((d) => (r.docs.length > 1 ? `${esc(d.label)} — ` : "") + open(d)).join("; ");
+  const items = h.refs.map((r) => {
+    let lib = "";
+    if (r.lib === "есть") lib = `<span class="ref-in">есть в библиотеке</span> (${docs(r)})`;
+    else if (r.lib === "другая редакция?") lib = `<span class="ref-other">в библиотеке другая редакция?</span> (${docs(r)}) — проверить`;
+    else if (r.lib) lib = `<span class="ref-out">нет в библиотеке</span>`;
+    const auto = r.auto ? ` <span class="auto">(сопоставлено по обозначению из текста — авто, проверить)</span>` : "";
+    const flag = r.flag ? ` <span class="tag st-warn">${esc(r.flag)}</span>` : "";
+    return `<li><b>${esc(r.desig)}</b>${lib ? " — " + lib : ""}${auto}${flag}</li>`;
+  }).join("");
+  return `<h3 class="quote-h">Ссылки в пункте — найдены автоматически, сверить с текстом</h3><ul class="refs">${items}</ul>`;
 }
 
 export async function onPreviewAction(e) {
@@ -405,8 +424,8 @@ export async function onPreviewAction(e) {
     S.docId = String(h.doc_id);
     $("#fdoc").value = S.docId;
     doSearch();
-  } else if (act === "open-doc") {
-    const r = await api("/api/open", { what: "doc", doc_id: h.doc_id });
+  } else if (act === "open-doc" || act === "open-ref") {
+    const r = await api("/api/open", { what: "doc", doc_id: act === "open-ref" ? Number(b.dataset.id) : h.doc_id });
     if (r.error) toast(r.error, true);
   }
 }
