@@ -47,8 +47,8 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
-from ntd_formats import (DJVU_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM, NeedProgram, copies_dir,
-                         extract_djvu, extract_excel, similar_reason)
+from ntd_formats import (COPIES_DIR, DJVU_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM, NeedProgram,
+                         copies_dir, extract_djvu, extract_excel, similar_reason)
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -679,7 +679,8 @@ def collect_files(st, only: str | None = None, unsupported: list | None = None):
     for root in sorted(st.library, key=lambda r: len(r.parts)):
         if not root.is_dir():
             continue
-        for dirpath, _dirs, names in os.walk(root, onerror=lambda e: None):
+        for dirpath, dirs, names in os.walk(root, onerror=lambda e: None):
+            dirs[:] = [d for d in dirs if d != COPIES_DIR]   # копии для чтения (индекс внутри библиотеки) — не документы
             for nm in names:
                 p = Path(dirpath) / nm
                 if nm.startswith(("~$", ".")):
@@ -940,7 +941,8 @@ def main(argv=None) -> int:
         print(f"  ! {crashed}: {CRASH_NOTE.format(name=Path(crashed).name)}")
     # Отпечатки файлов (SHA-256) — ключ строки реестра (ADR 0011): только у новых и изменённых файлов
     fp_done, fp_errors = update_fingerprints(con, files, prune=not args.only)
-    known = {path_key(r["path"]): r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
+    known = {path_key(r["path"]): r
+             for r in con.execute("SELECT id, path, root, relpath, size, mtime, copy FROM docs")}
     failed = {path_key(r["path"]): r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
     todo, skipped_failed, moved = [], [], 0
     for root, p in files:
@@ -954,7 +956,8 @@ def main(argv=None) -> int:
         if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (force or args.only):
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
         elif (force or args.ocr_all or k is None or k["size"] != s.st_size
-              or k["mtime"] != int(s.st_mtime)):
+              or k["mtime"] != int(s.st_mtime)
+              or (k["copy"] and not Path(k["copy"]).is_file())):   # копии для чтения нет (папку индекса перенесли)
             todo.append((root, p, s.st_size, int(s.st_mtime)))
         if k is not None and (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
             moved += (path_key(k["root"]), k["relpath"].lower()) != (path_key(root), rel.lower())

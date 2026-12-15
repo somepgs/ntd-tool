@@ -17,8 +17,8 @@ from conftest import write_config
 import ntd_formats
 import ntd_index
 from ntd_common import NtdError, connect_db, load_settings, pdf_file
-from ntd_formats import (BAD_DJVULIBRE, DJVU_INDIRECT, DJVU_SOURCE, NO_DJVULIBRE, UNREAD_PROGRAM, NeedProgram,
-                         djvu_kind, find_djvulibre, parse_djvutxt, unread_files)
+from ntd_formats import (BAD_DJVULIBRE, DJVU_INDIRECT, DJVU_PAGES_SKIPPED, DJVU_SOURCE, NO_DJVULIBRE, NOT_DJVU,
+                         UNREAD_PROGRAM, NeedProgram, djvu_kind, find_djvulibre, parse_djvutxt, unread_files)
 from ntd_search import SearchRequest, build_html, search
 
 REAL = mtd.djvulibre_tools()
@@ -198,6 +198,86 @@ def test_djvu_without_djvulibre_needs_program(tmp_path, monkeypatch):
         ntd_formats.extract_djvu(p, ntd_index.ExtractOptions(), extract_pdf=ntd_index.extract_pdf)
 
 
+def test_reused_copy_keeps_its_warnings(tmp_path, fake_djvulibre, monkeypatch):
+    """Предупреждение о пропущенных страницах записано в копию: у готовой копии (при «Пересоздать индекс») оно
+    остаётся, а не пропадает."""
+    tools, calls = fake_djvulibre
+    monkeypatch.setattr(ntd_formats, "_djvu_text", lambda _t, _tmp: b"()\n()\n")   # 2 страницы текста на 3 картинки
+    lib, work, cfg = _djvu_lib(tmp_path, tools)
+    for args in ([], ["--force"]):
+        assert ntd_index.main(["--config", str(cfg), *args]) == 0
+        con = connect_db(load_settings(cfg))
+        try:
+            warnings = con.execute("SELECT warnings FROM docs").fetchone()[0]
+        finally:
+            con.close()
+        assert DJVU_PAGES_SKIPPED in warnings
+    assert calls["images"] == 1                                # второй раз копия взята готовой
+
+
+def test_copy_is_made_again_when_missing_and_unused_copies_are_removed(tmp_path, fake_djvulibre):
+    tools, calls = fake_djvulibre
+    lib, work, cfg = _djvu_lib(tmp_path, tools)
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    copies = work / "копии_для_чтения"
+    copy = next(copies.glob("*.pdf"))
+    # папку индекса перенесли без копий — обычное «Обновить индекс» делает копию заново
+    copy.unlink()
+    (copies / "чужая.pdf").write_bytes(b"%PDF-1.4")             # копия документа, которого больше нет
+    (copies / "djvu_прерванный").mkdir()                       # временная папка прерванного перевода
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    assert calls["images"] == 2 and copy.is_file()
+    assert sorted(x.name for x in copies.iterdir()) == [copy.name]
+    con = connect_db(load_settings(cfg))
+    try:
+        assert con.execute("SELECT copy FROM docs").fetchone()[0] == str(copy)
+    finally:
+        con.close()
+
+
+def test_copies_never_land_in_the_library(tmp_path, fake_djvulibre):
+    """Индекс внутри папки библиотеки: копии для чтения не читаются как документы. Сравнение редакций DjVu
+    кладёт копии рядом с индексом, а не рядом с файлами библиотеки."""
+    import ntd_diff
+    tools, _calls = fake_djvulibre
+    lib, work, cfg = _djvu_lib(tmp_path, tools)
+    _djvu_lib(tmp_path, tools, name="ТЕСТ новая редакция.djvu")
+    inner = lib / "служебное"
+    text = cfg.read_text(encoding="utf-8").replace(str(work / "ntd_index.sqlite"), str(inner / "ntd_index.sqlite"))
+    cfg.write_text(text, encoding="utf-8")
+    for _ in range(2):
+        assert ntd_index.main(["--config", str(cfg)]) == 0
+    con = connect_db(load_settings(cfg))
+    try:
+        paths = [r[0] for r in con.execute("SELECT path FROM docs")]
+        assert sum(p.endswith(".djvu") for p in paths) == 2 and not any("копии_для_чтения" in p for p in paths)
+    finally:
+        con.close()
+    assert len(list((inner / "копии_для_чтения").glob("*.pdf"))) == 2
+    cfg.write_text(text.replace(str(inner / "ntd_index.sqlite"), str(work / "ntd_index.sqlite")), encoding="utf-8")
+    assert ntd_diff.main([str(lib / "ТЕСТ Қазақ кітабы.djvu"), str(lib / "ТЕСТ новая редакция.djvu"),
+                          "--config", str(cfg), "--no-open"]) == 0
+    assert len(list((work / "копии_для_чтения").glob("*.pdf"))) == 2
+    assert not (lib / "копии_для_чтения").exists()
+
+
+def test_djvulibre_that_hangs_or_fails_is_explained(tmp_path, monkeypatch):
+    import subprocess
+
+    def hang(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k.get("timeout"))
+    monkeypatch.setattr(ntd_formats.subprocess, "run", hang)
+    with pytest.raises(NtdError, match="не ответила за 60 мин"):
+        ntd_formats._run(["ddjvu"], tmp_path)
+
+    def fail(*a, **k):
+        return subprocess.CompletedProcess(a[0], 10, b"", b"ddjvu: some warning\nddjvu: corrupted chunk\n")
+    monkeypatch.setattr(ntd_formats.subprocess, "run", fail)
+    with pytest.raises(NtdError) as e:
+        ntd_formats._run(["ddjvu"], tmp_path)
+    assert str(e.value).startswith(NOT_DJVU) and "corrupted chunk" in str(e.value)
+
+
 def test_window_opens_djvu_copy(tmp_path, fake_djvulibre):
     """Окно: у результата из DjVu — PDF-копия (/file/<id> отдаёт её) и картинка участка страницы."""
     from test_web import jcall, start_server, stop_server
@@ -282,3 +362,24 @@ def test_real_indirect_djvu_pages_are_separate_documents(tmp_path):
         assert con.execute("SELECT COUNT(*) FROM docs").fetchone()[0] == 3     # страницы — отдельными документами
     finally:
         con.close()
+
+
+@needs_djvulibre
+def test_real_djvutxt_prints_every_page_even_without_text(tmp_path):
+    """djvutxt печатает «()» и для страницы без текстового слоя, и в конце книги: число страниц текста совпадает
+    с числом картинок, и текстовый слой не теряется из-за пустой последней страницы."""
+    import subprocess
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    book = lib / "книга.djvu"
+    mtd.build_djvu(book, lines_by_page=[["4.2.3 Первая страница 25 м"], ["вторая"], ["третья"]])
+    subprocess.run(["djvused", "-e", "select 3; remove-txt", "-s", book.name], cwd=lib, check=True)
+    pages = parse_djvutxt(subprocess.run(["djvutxt", "--detail=line", book.name], cwd=lib,
+                                         capture_output=True, check=True).stdout)
+    assert len(pages) == 3 and pages[2] is None and pages[0] is not None
+    tools, _ = find_djvulibre()
+    out = tmp_path / "копия.pdf"
+    assert ntd_formats.djvu_to_pdf(book, out, tools) == []
+    import pymupdf
+    with pymupdf.open(out) as d:
+        assert d.page_count == 3 and "4.2.3 Первая страница 25 м" in d[0].get_text()

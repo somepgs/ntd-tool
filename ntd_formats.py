@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import io
+import json
 import os
 import re
 import shutil
@@ -552,6 +553,7 @@ DJVU_COPY_NOTE = ("DjVu читается через PDF-копию (папка �
 DJVU_PAGES_SKIPPED = ("часть страниц DjVu повреждена и пропущена: номера страниц копии могут не совпадать "
                       "с оригиналом, текстовый слой DjVu не использован — смотреть оригинал")
 COPIES_DIR = "копии_для_чтения"
+_NOTES_KEY = "ntd-notes:"        # предупреждения в свойствах PDF-копии (поле «ключевые слова»)
 DJVU_TIMEOUT = 3600          # с: книга на сотни страниц — минуты, дольше — программа зависла
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -767,11 +769,24 @@ def djvu_to_pdf(path: Path, out: Path, tools: Path) -> list:
             for page, tp in zip(pdf, pages_text):
                 if tp:
                     _add_text_layer(page, tp, font)
+            # предупреждения — в самой копии: готовая копия (при «Пересоздать индекс») показывает их снова
+            pdf.set_metadata({"producer": "ntd-tool", "keywords": _NOTES_KEY + json.dumps(notes, ensure_ascii=True)})
             pdf.save(tmp / "copy.pdf", garbage=3, deflate=True)
         os.replace(tmp / "copy.pdf", out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return notes
+
+
+def _copy_notes(copy: Path) -> list:
+    """Предупреждения, записанные в PDF-копию при её создании (djvu_to_pdf)."""
+    import pymupdf
+    try:
+        with pymupdf.open(copy) as d:
+            kw = (d.metadata or {}).get("keywords") or ""
+        return [str(x) for x in json.loads(kw[len(_NOTES_KEY):])] if kw.startswith(_NOTES_KEY) else []
+    except Exception:
+        return []
 
 
 def extract_djvu(path: Path, opts, progress=None, extract_pdf=None) -> dict:
@@ -789,11 +804,10 @@ def extract_djvu(path: Path, opts, progress=None, extract_pdf=None) -> dict:
         raise NtdError(DJVU_INDIRECT.format(name=path.name))
     if tools is None:
         raise NeedProgram(problem)
-    folder = Path(getattr(opts, "copies", "") or (path.parent / COPIES_DIR))
+    # папка копий — рядом с индексом; без неё — во временной папке, но никогда не в папке библиотеки
+    folder = Path(getattr(opts, "copies", "") or (Path(tempfile.gettempdir()) / f"ntd_{COPIES_DIR}"))
     copy = folder / f"{file_sha256(path)}.pdf"
-    notes = []
-    if not copy.is_file():
-        notes = djvu_to_pdf(path, copy, tools)
+    notes = djvu_to_pdf(path, copy, tools) if not copy.is_file() else _copy_notes(copy)
     try:
         import dataclasses
         pdf_opts = dataclasses.replace(opts, page_is_scan=True) if dataclasses.is_dataclass(opts) else opts
