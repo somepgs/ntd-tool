@@ -22,6 +22,7 @@ export async function renderSearch(params, raw) {
   const mode = params.get("mode") === "re" ? "re" : "words";
   if (q !== null) {
     S.kind = params.get("kind") || "";
+    S.lang = ["ru", "kk"].includes(params.get("lang")) ? params.get("lang") : "";
     S.docId = params.get("doc") || "";
     S.clause = params.get("clause") || "";
     S.allWords = params.get("all") === "1";
@@ -50,6 +51,7 @@ export async function renderSearch(params, raw) {
   S.mode = q !== null ? mode : S.mode;
   setSeg("mode", S.mode);
   setSeg("kind", S.kind);
+  setSeg("lang", S.lang);
   await fillDocSelect();
   const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched ||
     JSON.stringify(S.more) !== S.lastMore);
@@ -153,7 +155,7 @@ export async function doSearch(selIndex = null, again = null) {
 // Условия поиска для программы: то же для поиска и для выгрузки найденного (спецификация 11, 11.5).
 function searchBody(q, mode, sections) {
   return {
-    q, mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
+    q, mode, kind: S.kind, lang: S.lang, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
     sections: sections || [], all_words: S.allWords, synonyms: !S.noSyn, smart: S.smart, keep: S.keep,
     answer: S.answer, phrase: S.more.ph, any: S.more.any, exclude: S.more.ex, prefix: S.more.pre,
   };
@@ -208,6 +210,7 @@ export function updateHash() {
   if (S.lastQ.q || more) p.set("q", S.lastQ.q);
   if (S.lastQ.mode === "re") p.set("mode", "re");
   if (S.kind) p.set("kind", S.kind);
+  if (S.lang) p.set("lang", S.lang);
   if (S.docId) p.set("doc", S.docId);
   if (S.clause) p.set("clause", S.clause);
   if (S.allWords) p.set("all", "1");

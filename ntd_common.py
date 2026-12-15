@@ -33,10 +33,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "7"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+SCHEMA_VERSION = "8"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
 #                        4 — сокращения «(далее – …)» из текста (11.3);
 #                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5);
-#                        7 — слова текста для подсказок при опечатках, таблица vocab (02.6)
+#                        7 — слова текста для подсказок при опечатках, таблица vocab (02.6);
+#                        8 — язык фрагмента, chunks.lang (02.7)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.3.0.dev0"
@@ -317,6 +318,25 @@ def vocab_words(text: str) -> Counter:
     return Counter(w for w in WORD_RE.findall(normalize_text(text or "").lower()) if 3 <= len(w) <= 40 and w.isalpha())
 
 
+# Язык фрагмента (спецификация 02, часть 02.7). Казахский — если слов с казахскими буквами не меньше четверти
+# слов кириллицей (от 3 букв). Отдельное казахское слово в русском тексте язык не меняет: «приказ № 68-НҚ»,
+# «ИПС «Әділет»», «В-ІІа» (римская цифра с кириллической «І»), «гололҰдных» (так шрифт передал «ё»).
+KK, RU = "kk", "ru"
+LANG_NAMES = {KK: "каз", RU: "рус"}
+KK_SHARE = 0.25
+_KK_LETTER_RE = re.compile(r"[әғқңөұүһіҥҧӛ]", re.I)     # ҥ ҧ ӛ — так шрифты некоторых PDF передают ү, ұ, ө
+_LANG_WORD_RE = re.compile(r"[^\W\d_]{3,}")
+_LANG_CYR_RE = re.compile(r"[а-яёәғқңөұүһіҥҧӛ]", re.I)
+_ROMAN_LIKE_RE = re.compile(r"[IІVXХ]+[a-zа-я]?")        # «ІІІа», «IІа» — римские цифры, а не казахские слова
+
+
+def text_lang(text: str) -> str:
+    """Язык фрагмента по казахским буквам (авто): KK — казахский, RU — русский и всё остальное."""
+    words = [w for w in _LANG_WORD_RE.findall(text or "") if _LANG_CYR_RE.search(w) and not _ROMAN_LIKE_RE.fullmatch(w)]
+    kk = sum(1 for w in words if _KK_LETTER_RE.search(w))
+    return KK if kk and kk >= KK_SHARE * len(words) else RU
+
+
 # Формы слова (спецификация 02, часть 02.2): словарь pymorphy3. У некоторых форм одного слова основы Snowball
 # разные — «люди» и «человек», «молниезащита» и «молниезащите», «материалов» и «материала». Слово запроса ищется
 # и по основам других своих форм. Нет библиотеки — поиск только по основе, как раньше.
@@ -394,7 +414,8 @@ CREATE TABLE IF NOT EXISTS chunks(
     text TEXT,
     spans TEXT,
     place TEXT,                 -- полное место: «Приложение 1, п. 47» (авто, спецификация 11, 11.2)
-    heads TEXT);                -- заголовки над фрагментом, JSON-список (снаружи внутрь)
+    heads TEXT,                 -- заголовки над фрагментом, JSON-список (снаружи внутрь)
+    lang TEXT);                 -- язык фрагмента: kk — казахский, ru — остальные (авто, спецификация 02, 02.7)
 CREATE INDEX IF NOT EXISTS ix_chunks_doc ON chunks(doc_id, seq);
 CREATE TABLE IF NOT EXISTS pages(
     doc_id INTEGER, page INTEGER, chars INTEGER, ocr TEXT,

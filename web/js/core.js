@@ -7,7 +7,7 @@ export const barStatus = document.getElementById("barStatus");
 export const jobline = document.getElementById("jobline");
 export const S = {
   state: null, docs: null, hits: [], sel: -1, ndocs: 0, limited: false, errors: [], searched: false,
-  mode: "words", kind: "", docId: "", clause: "", q: "", lastQ: { q: "", mode: "words" },
+  mode: "words", kind: "", lang: "", docId: "", clause: "", q: "", lastQ: { q: "", mode: "words" },
   allWords: false,  // «Все слова обязательно» — без пунктов, где есть не все слова (спецификация 11, 11.4)
   noSyn: false,     // «Без синонимов» — без словаря поиска (спецификация 11, 11.3)
   smart: true,      // «Понимать фразу» — разбор фразы (спецификация 11, 11.1)

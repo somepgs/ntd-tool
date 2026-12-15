@@ -5,6 +5,10 @@ import { doSearch, lastSearchBody, updateHash } from "./search.js";
 import { EXAMPLES, fillDocSelect, moreOf, paintMore, queryLabel, recent, setSeg } from "./search-form.js";
 import { allSections, paintSections, saveSectionChoice, searchedSectionNames, setSections } from "./sections.js";
 
+// Метка языка фрагмента (спецификация 02, 02.7): в списке — только у казахских, в карточке — у всех
+const LANG_TAG = `<span class="tag lang" title="Фрагмент на казахском языке (определено автоматически, по казахским буквам)">каз</span>`;
+const LANG_NAME = { kk: "каз", ru: "рус" };
+
 function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }
 
 // Черта перед ярусом (спецификация 11: 11.2 — слово в заголовке над пунктом, 11.3 — по связанному слову
@@ -194,6 +198,7 @@ export function renderHits() {
     }
     if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
     if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
+    if (h.lang === "kk") tags.push(LANG_TAG);
     tags.push(`<span class="tag st-${h.status.level}">${esc(statusShort(h.status))}</span>`);
     const line = h.tier > 1 && (i === 0 || S.hits[i - 1].tier !== h.tier)
       ? `<li class="tier-line" role="presentation">${TIER_LINES[h.tier]}</li>` : "";
@@ -292,6 +297,7 @@ function placeHTML(i) {
   const tags = [];
   if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
   if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
+  if (h.lang === "kk") tags.push(LANG_TAG);
   const lvl = S.graded ? `<span class="lvl lvl-${h.grade}">${esc(h.grade_name)}</span>` : "";
   const note = S.graded && h.grade_note ? `<span class="hit-miss">${esc(h.grade_note)}</span>` : "";
   const open = h.ext === ".pdf" && h.page
@@ -403,7 +409,7 @@ function renderPreview(h) {
       <div class="c c-place"><span class="k">Место — определено автоматически, проверить</span><span class="v v-mid">${esc(h.place || "—")}</span>${heads}</div>
       <div class="c c-file"><span class="k">Файл</span><span class="v v-small">${esc(h.relpath)}</span>${secLine}</div>
       <div class="c c-st st-${st.level}"><span class="k">Статус в РК</span><span class="v">${esc(st.text)}</span>${stSub ? `<span class="s">${esc(stSub)}</span>` : ""}</div>
-      <div class="c c-src"><span class="k">Источник текста</span><span class="v v-small">${esc(h.source)}</span></div>
+      <div class="c c-src"><span class="k">Источник текста</span><span class="v v-small">${esc(h.source)}</span><span class="s">язык: ${LANG_NAME[h.lang] || "рус"} (авто, по буквам)</span></div>
     </div>
     <div class="pactions">
       ${openBtn}

@@ -8,8 +8,8 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-from ntd_common import (TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet, ocr_plan,
-                        parse_query, path_key, spans_list, status_info, token_matcher, version_label)
+from ntd_common import (KK, RU, TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet,
+                        ocr_plan, parse_query, path_key, spans_list, status_info, token_matcher, version_label)
 from ntd_search import (BEST, LIST, LIST_LIMIT, SearchRequest, build_places_html, esc_hl, grade_name, grade_note,
                         places_text, places_xlsx, query_line, render_region, search)
 
@@ -74,6 +74,7 @@ def _request(req, b) -> SearchRequest:
         sections=[str(x) for x in wanted if str(x).strip()] if isinstance(wanted, list) else [],
         doc_ids=[int(x) for x in ids] if isinstance(ids, list) and ids else None,
         kind=b.get("kind") if b.get("kind") in ("text", "ocr", "table") else None,
+        lang=b.get("lang") if b.get("lang") in (KK, RU) else None,
         limit=max(5, min(int(b.get("limit") or req.app.st.max_results), 500)),
         all_words=b.get("all_words") is True, synonyms=b.get("synonyms") is not False,
         smart=b.get("smart") is not False,
@@ -119,7 +120,8 @@ def api_search(req, b):
         spans = spans_list(h["spans"]) if h["ext"] == ".pdf" else []
         out.append({"id": h["id"], "doc_id": h["doc_id"], "label": h["label"], "sub": h["sub"],
                     "relpath": h["relpath"], "ext": h["ext"], "page": h["page"] or 0, "page_end": h["page_end"] or 0,
-                    "clause": h["clause"] or "", "loc": h["loc"], "kind": h["kind"], "source": h["source"],
+                    "clause": h["clause"] or "", "loc": h["loc"], "kind": h["kind"], "lang": h["lang"] or RU,
+                    "source": h["source"],
                     "status": {"level": h["level"], "label": h["status"], "text": entry.get("status") or "не проверен",
                                "date": entry.get("date", ""), "from": entry.get("source", "")},
                     "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": h["cite"],

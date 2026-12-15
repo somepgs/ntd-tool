@@ -52,6 +52,9 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_typo", "#/search?ans=best&q=" + quote("противопожраные расстояния"), 1440),
     ("search_typo_none", "#/search?all=1&q=" + quote("склад резирвуаров"), 1440),
     ("search_typo_clicked", "#/search?all=1&q=" + quote("склад резирвуаров"), 1440),
+    # язык фрагмента (02.7): метка «каз» в списке и язык в карточке; фильтр «каз»
+    ("search_lang", "#/search?ans=best&q=" + quote("IEC 62305"), 1440),
+    ("search_lang_kk", "#/search?ans=best&lang=kk&q=" + quote("IEC 62305"), 1440),
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -77,6 +80,9 @@ def main() -> int:
     lib = build_library(tmp)
     from test_dictionary import DOC                     # нефтебаза, резервуарные парки — ярус 3 (11.3)
     (lib["library"] / "ТЕСТ склады.txt").write_text(DOC, encoding="utf-8")
+    from test_language import DOCS as LANG_DOCS       # фрагменты на казахском и русском (02.7)
+    for name, lines in LANG_DOCS.items():
+        (lib["library"] / name).write_text("\n\n".join(lines), encoding="utf-8")
     cfg = write_config(tmp / "config.ini", lib["library"], tmp)
     print("Индексация тестовой библиотеки…", flush=True)
     rc, log = run_tool("ntd_index.py", "--config", cfg)

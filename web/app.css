@@ -187,6 +187,7 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 .tag { font-size: 12px; line-height: 1.35; padding: 1px 7px; border-radius: 3px; border: 1px solid currentColor; white-space: nowrap; }
 .tag.ocr { color: var(--amber); background: var(--amber-wash); }
 .tag.table { color: var(--blue); background: var(--blue-wash); }
+.tag.lang { color: var(--ink-2); background: var(--paper); border-color: var(--rule); }
 .tag.st-ok { color: var(--green); background: var(--green-wash); }
 .tag.st-bad { color: #fff; background: var(--red); border-color: var(--red); }
 .tag.st-warn { color: var(--amber); background: var(--amber-wash); }
