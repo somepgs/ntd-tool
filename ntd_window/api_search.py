@@ -82,7 +82,10 @@ def _request(req, b) -> SearchRequest:
         answer=answer,
         # «Ещё условия» (спецификация 02, 02.0): из полей берутся только слова (compose_query)
         phrase=_field(b, "phrase"), any_words=_field(b, "any"), exclude=_field(b, "exclude"),
-        prefix=b.get("prefix") is True)
+        prefix=b.get("prefix") is True,
+        # «Число: от … до … [единица]» (02.8): строки как вписаны, разбирает number_filter
+        num_from=_field(b, "num_from")[:40] or None, num_to=_field(b, "num_to")[:40] or None,
+        unit=_field(b, "unit")[:20])
     return r
 
 
@@ -106,7 +109,7 @@ def api_search(req, b):
     answer = r.answer
     res = _search(req, r)
     if res.empty:
-        return req.reply({"errors": ["Введите, что найти: слова, фразу в кавычках или номер пункта."], "hits": [],
+        return req.reply({"errors": ["Введите, что найти: слова, фразу в кавычках, номер пункта или число."], "hits": [],
                           "phrase": res.phrase})
     if res.errors:
         return req.reply({"errors": res.errors, "hits": [], "phrase": res.phrase})

@@ -33,11 +33,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "8"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+SCHEMA_VERSION = "9"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
 #                        4 — сокращения «(далее – …)» из текста (11.3);
 #                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5);
 #                        7 — слова текста для подсказок при опечатках, таблица vocab (02.6);
-#                        8 — язык фрагмента, chunks.lang (02.7)
+#                        8 — язык фрагмента, chunks.lang (02.7); 9 — величины фрагмента, таблица measures (02.8)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.3.0.dev0"
@@ -435,6 +435,11 @@ CREATE TABLE IF NOT EXISTS refs(             -- обозначения доку�
     doc_id INTEGER NOT NULL, chunk_id INTEGER NOT NULL, desig TEXT, kind TEXT, flag TEXT);
 CREATE INDEX IF NOT EXISTS ix_refs_chunk ON refs(chunk_id);
 CREATE INDEX IF NOT EXISTS ix_refs_doc ON refs(doc_id);
+CREATE TABLE IF NOT EXISTS measures(         -- величины во фрагменте: «не менее 50 м» (авто, спецификация 02, 02.8)
+    doc_id INTEGER NOT NULL, chunk_id INTEGER NOT NULL, value REAL, unit TEXT, qty TEXT, base REAL, cond TEXT,
+    start INTEGER, stop INTEGER);              -- base — в основной единице величины; [start, stop) — место в тексте
+CREATE INDEX IF NOT EXISTS ix_measures_q ON measures(qty, base);
+CREATE INDEX IF NOT EXISTS ix_measures_doc ON measures(doc_id);
 CREATE TABLE IF NOT EXISTS vocab(            -- слова текста и сколько раз встречаются: подсказки при опечатках (02.6)
     word TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
 """
@@ -521,7 +526,7 @@ def delete_doc(con: sqlite3.Connection, doc_id: int) -> None:
     con.executemany("DELETE FROM vocab WHERE word=? AND n <= 0", [(w,) for w in gone])
     for t in ("chunks_fts", "chunks_ctx"):
         con.execute(f"DELETE FROM {t} WHERE rowid IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
-    for t in ("chunks", "pages", "images", "definitions", "refs"):
+    for t in ("chunks", "pages", "images", "definitions", "refs", "measures"):
         con.execute(f"DELETE FROM {t} WHERE doc_id=?", (doc_id,))
     con.execute("DELETE FROM docs WHERE id=?", (doc_id,))
 
@@ -674,9 +679,10 @@ class Query:
     terms: list = field(default_factory=list)      # [(слово, (основы…))] понятия — для мягкого совпадения
     plain: bool = True                             # только простые слова: без кавычек, ИЛИ, -слова, слова*
     parts: list = field(default_factory=list)      # [(вид, [слова])] — для строки «Искал:» (02.0)
+    number: object = None                          # фильтр «Число» (ntd_measures.NumberFilter, 02.8)
 
     def is_empty(self) -> bool:
-        return not (self.fts or self.regex or self.clause)
+        return not (self.fts or self.regex or self.clause or self.number)
 
 
 _TOKEN_RE = re.compile(r'[^\s"]+:"[^"]*"|"[^"]*"|\S+')
@@ -686,9 +692,11 @@ QUOTE_ERROR = ("В запросе непарная кавычка. Точную 
 
 # Строка «Искал:» (спецификация 02, 02.0): запрос со знаками или полями «Ещё условия» — обычными словами
 WORDS, PHRASE, ANY, PREFIX, NOT, DOC, CLAUSE = "words", "phrase", "any", "prefix", "not", "doc", "clause"
+NUMBER = "number"
 PART_NAMES = {WORDS: "все слова", PHRASE: "точная фраза", ANY: "любое из слов",
-              PREFIX: "слова, которые начинаются на", NOT: "без слов", DOC: "документ", CLAUSE: "пункт"}
-_PART_ORDER = (WORDS, PHRASE, ANY, PREFIX, NOT, DOC, CLAUSE)
+              PREFIX: "слова, которые начинаются на", NOT: "без слов", NUMBER: "число", DOC: "документ",
+              CLAUSE: "пункт"}
+_PART_ORDER = (WORDS, PHRASE, ANY, PREFIX, NOT, NUMBER, DOC, CLAUSE)
 _FIELD_WORD_RE = re.compile(r"\w+(?:-\w+)*")
 
 
@@ -861,9 +869,15 @@ def highlight_ranges(text: str, q: Query):
                 out.append((m.start(), m.end()))
     if q.regex is not None:
         out.extend((m.start(), m.end()) for m in q.regex.finditer(text) if m.end() > m.start())
-    out.sort()
+    if q.number is not None:                      # величина в пределах фильтра «Число» (02.8)
+        out.extend(q.number.spans(text))
+    return merge_ranges(out)
+
+
+def merge_ranges(ranges) -> list:
+    """Отрезки подсветки по порядку; пересекающиеся и соседние — одним."""
     merged = []
-    for a, b in out:
+    for a, b in sorted(ranges):
         if merged and a <= merged[-1][1]:
             merged[-1] = (merged[-1][0], max(merged[-1][1], b))
         else:
