@@ -125,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/ping":
                 if self._token_ok(qs):
                     self.app.touch()
-                return self.reply({"app": "ntd", "ok": True})
+                return self.reply({"app": "ntd", "ok": True, "closing": self.app.closing()})
             if path in ("/", "/index.html"):
                 html_ = (WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__NTD_TOKEN__", self.app.token)
                 return self.reply_bytes(200, html_.encode("utf-8"), "text/html; charset=utf-8",

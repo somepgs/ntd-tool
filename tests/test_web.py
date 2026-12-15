@@ -123,7 +123,46 @@ def test_static_files(app):
 
 
 def test_ping_without_token(app):
-    assert jcall(app, "GET", "/api/ping", token=False) == (200, {"app": "ntd", "ok": True})
+    assert jcall(app, "GET", "/api/ping", token=False) == (200, {"app": "ntd", "ok": True, "closing": False})
+
+
+def test_ping_tells_that_the_program_is_about_to_close(app):
+    def closing():
+        return jcall(app, "GET", "/api/ping", token=False)[1]["closing"]
+    app.bye_at = time.time()                                    # окно закрыли
+    assert closing() is True
+    jcall(app, "GET", "/api/ping")                              # нет — страницу обновили, окно на связи
+    assert closing() is False
+    app.bye_at, app.job.running = time.time(), True             # во время индексации программа не закрывается
+    try:
+        assert closing() is False
+    finally:
+        app.job.running, app.bye_at = False, None
+
+
+def test_start_right_after_the_window_was_closed_waits_for_the_old_copy(ws, tmp_path):
+    """Ярлык сразу после закрытия окна: новое окно не открывается к копии, которая вот-вот завершится,
+    а программа дожидается её конца и запускается заново (иначе окно остаётся без сервера)."""
+    a = start_server(ws["cfg"])
+    lock = tmp_path / ".ntd_web.json"
+    lock.write_text(json.dumps({"port": a.port, "pid": 1}), encoding="utf-8")
+    stopped = threading.Event()
+
+    def stop():
+        if not stopped.is_set():
+            stopped.set()
+            stop_server(a)
+    try:
+        assert ntd_web.running_instance(lock) == a.port          # работает — окно откроется к ней
+        a.bye_at = time.time()                                    # окно только что закрыли
+        assert ntd_web.running_instance(lock, wait=0.5) is None   # долго не завершается — не ждём бесконечно
+        threading.Timer(1.0, stop).start()                        # через секунду её сервер остановился,
+        threading.Timer(2.0, lock.unlink).start()                 # ещё через секунду она убрала свой файл
+        t0 = time.monotonic()
+        assert ntd_web.running_instance(lock) is None              # не «уже запущена»: дождались её конца
+        assert time.monotonic() - t0 >= 1.9 and not lock.exists()
+    finally:
+        stop()
 
 
 # --- данные -----------------------------------------------------------------

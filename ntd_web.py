@@ -57,6 +57,7 @@ LOG_FILE = TOOL_DIR / "ntd_web.log"
 IDLE_LIMIT = 15 * 60      # от окна 15 минут нет сигналов — завершаемся
 FIRST_LIMIT = 10 * 60     # окно так и не открылось за 10 минут — завершаемся
 BYE_DELAY = 6             # окно закрыто: ждём 6 с (вдруг страницу просто обновили)
+CLOSING_WAIT = 20         # с: запуск ярлыком, а прежняя копия как раз завершается — столько ждём её конца
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +97,11 @@ class App:
 
     def touch(self) -> None:
         self.last_ping, self.bye_at = time.time(), None
+
+    def closing(self) -> bool:
+        """Окно закрыли, и программа вот-вот завершится (watchdog): новое окно к ней открывать нельзя —
+        оно осталось бы без сервера. Во время индексации программа не завершается."""
+        return self.stopping or (self.bye_at is not None and not self.job.running)
 
     def registry(self) -> dict:
         """Статусы документов по реестру. Перечитываются, когда изменился реестр или индекс (строка документа
@@ -184,20 +190,36 @@ def bind_server(port0: int):
     raise NtdError(f"Не удалось занять порт {port0}–{port0 + 20}: {last}")
 
 
-def running_instance():
-    try:
-        d = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
-        port = int(d["port"])
-    except Exception:
-        return None
-    try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/api/ping", timeout=1.5) as r:
-            if json.load(r).get("app") == "ntd":
-                return port
-    except Exception:
-        return None
-    return None
+def running_instance(lock: Path | None = None, wait: float | None = None):
+    """Порт уже запущенной копии программы или None. Если её окно только что закрыли и она вот-вот завершится,
+    она не считается запущенной: новое окно к ней осталось бы без сервера («сервер не отвечает» после запуска
+    ярлыком сразу после закрытия окна). Тогда ждём её конца (до CLOSING_WAIT с) — и запускаемся заново."""
+    lock = lock or LOCK_FILE
+    end = time.time() + (CLOSING_WAIT if wait is None else wait)
+    port = None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while True:
+        try:
+            p = int(json.loads(lock.read_text(encoding="utf-8"))["port"])
+            with opener.open(f"http://127.0.0.1:{p}/api/ping", timeout=1.5) as r:
+                reply = json.load(r)
+        except Exception:
+            # прежняя копия уже не отвечает; ждали её — дождаться, пока она уберёт свой .ntd_web.json,
+            # иначе она могла бы стереть файл новой копии
+            if port is not None and lock.exists() and time.time() < end:
+                time.sleep(0.3)
+                continue
+            return None
+        if reply.get("app") != "ntd":
+            return None
+        if not reply.get("closing"):
+            return p
+        if time.time() > end:
+            return None
+        if port is None:
+            port = p
+            log.info("Прежняя копия программы (порт %s) завершается — жду её конца", port)
+        time.sleep(0.3)
 
 
 def main(argv=None) -> int:

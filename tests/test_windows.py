@@ -305,7 +305,7 @@ def shortcut_props(lnk: Path) -> list:
 
 
 @windows_only
-def test_shortcut_opens_the_edge_window_and_the_program_ends_after_it_is_closed(tmp_path):
+def test_shortcut_opens_the_edge_window_the_program_ends_after_it_is_closed_and_starts_again(tmp_path):
     assert find_edge(), "Microsoft Edge не найден"
     prog = installed_copy(tmp_path / "NTD_tool")
     lib, work = tmp_path / "Нормы", tmp_path / "work"
@@ -330,27 +330,47 @@ def test_shortcut_opens_the_edge_window_and_the_program_ends_after_it_is_closed(
 
     theirs = {w[0] for w in windows()}
     lock, logf = prog / ".ntd_web.json", prog / "ntd_web.log"
-    os.startfile(str(lnk))                                                 # как двойной щелчок по ярлыку
-    pid = None
-    try:
-        info = wait_for(lambda: read_lock(lock), 90, "программа не запустилась (нет .ntd_web.json)")
-        pid, port = info["pid"], info["port"]
-        assert process_name(pid) == "pythonw.exe"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/api/ping", timeout=10) as r:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    pids: list = []
+
+    def launch(seen: set):
+        """Двойной щелчок по ярлыку → (номер процесса, порт, окно Edge)."""
+        os.startfile(str(lnk))
+        info = wait_for(lambda: (lambda d: d if d and d["pid"] not in pids else None)(read_lock(lock)), 90,
+                        "программа не запустилась (нет нового .ntd_web.json)")
+        pids.append(info["pid"])
+        assert process_name(info["pid"]) == "pythonw.exe"                 # без окна консоли
+        with opener.open(f"http://127.0.0.1:{info['port']}/api/ping", timeout=10) as r:
             assert json.load(r)["app"] == "ntd"
-        win = wait_for(lambda: next((w for w in windows() if w[0] not in theirs and w[1] == APP_TITLE
+        win = wait_for(lambda: next((w for w in windows() if w[0] not in seen and w[1] == APP_TITLE
                                      and w[3] == "msedge.exe"), None), 90, "окно Edge не открылось",
-                   lambda: new_windows(theirs))
+                       lambda: new_windows(seen))
         assert win[2].startswith("Chrome_WidgetWin")
+        return info["pid"], info["port"], win
+
+    try:
+        pid, _, win = launch(theirs)
         time.sleep(3)                                                      # окно успело прислать «я открыто»
         u32.PostMessageW(win[0], WM_CLOSE, 0, 0)                           # пользователь закрыл окно
-        wait_for(lambda: not alive(pid), 60, "программа не завершилась после закрытия окна")
+        # и сразу снова запустил ярлыком, пока прежняя копия ещё завершается (замечание владельца 15.12.2026:
+        # «редко локальный сервер не запускался после запуска ярлыком»)
+        time.sleep(1)
+        pid2, port2, win2 = launch(theirs | {win[0]})
+        assert pid2 != pid                                                 # новая копия со своим сервером,
+        wait_for(lambda: not alive(pid), 30, "прежняя копия не завершилась")  # а прежняя завершилась
+        time.sleep(10)                                                     # дольше, чем ждёт закрытое окно
+        assert alive(pid2)
+        with opener.open(f"http://127.0.0.1:{port2}/api/ping", timeout=10) as r:
+            assert json.load(r)["app"] == "ntd"                            # новое окно — с работающей программой
+        u32.PostMessageW(win2[0], WM_CLOSE, 0, 0)
+        wait_for(lambda: not alive(pid2), 60, "программа не завершилась после закрытия окна")
         assert not lock.exists()
-        assert "Завершение: окно закрыто" in logf.read_text(encoding="utf-8")
+        log = logf.read_text(encoding="utf-8")
+        assert log.count("Завершение: окно закрыто") == 2 and "завершается — жду её конца" in log
     finally:
-        if pid and alive(pid):
-            subprocess.run(["taskkill", "/pid", str(pid), "/f"], capture_output=True)
+        for p in pids:
+            if alive(p):
+                subprocess.run(["taskkill", "/pid", str(p), "/f"], capture_output=True)
         for w in windows():
             if w[0] not in theirs and w[1] == APP_TITLE and w[3] == "msedge.exe":
                 u32.PostMessageW(w[0], WM_CLOSE, 0, 0)
