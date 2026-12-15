@@ -30,6 +30,85 @@ from ntd_common import (NtdError, connect_db, designation_base, find_designation
                         norm_name_for_match, now_stamp, open_file, path_key, read_registry, setup_console, status_info)
 
 NOT_FILES = ("Закон РК", "Кодекс РК", "Приказ", "Постановление")
+IN_LIB, OTHER_EDITION, NOT_IN_LIB = "есть", "другая редакция?", "нет в библиотеке"
+
+
+# ---------------------------------------------------------------------------
+# Обозначение → документ библиотеки (перечень ссылок, «Ссылки в пункте» и «На этот документ ссылаются», 02.5)
+# ---------------------------------------------------------------------------
+def library_docs(con, reg) -> list:
+    """
+    Документы индекса для сопоставления с обозначениями: key — имя файла и обозначение, подтверждённое в реестре
+    (без пометки «(авто)»); auto — обозначение, найденное программой в тексте (только если подтверждённого нет).
+    """
+    out = []
+    for r in con.execute("SELECT id, path, relpath, name, title, ext FROM docs"):
+        d = dict(r)
+        v = (reg.get(path_key(d["path"])) or {}).get("designation", "")
+        confirmed = "" if v.endswith("(авто)") else v
+        d["key"] = norm_name_for_match(Path(d["name"]).stem + " " + confirmed)
+        d["auto"] = norm_name_for_match(d["title"]) if d["title"] and not confirmed else ""
+        out.append(d)
+    return out
+
+
+def match_designation(desig: str, kind: str, lib: list) -> dict:
+    """
+    Есть ли документ с обозначением в библиотеке: {lib, docs, auto}. lib — IN_LIB (по имени файла или
+    обозначению из реестра; иначе — по обозначению из текста, тогда auto=True: «(авто, проверить)»),
+    OTHER_EDITION (то же без года), NOT_IN_LIB; для законов, кодексов, приказов и постановлений — "" (файлы
+    с ними не сопоставляются).
+    """
+    if kind in NOT_FILES:
+        return {"lib": "", "docs": [], "auto": False}
+    key = desig.upper()
+    exact = [d for d in lib if key in d["key"]]
+    if exact:
+        return {"lib": IN_LIB, "docs": exact, "auto": False}
+    auto = [d for d in lib if d["auto"] == key]
+    if auto:
+        return {"lib": IN_LIB, "docs": auto, "auto": True}
+    base = designation_base(key)
+    other = [d for d in lib if base != key and base in d["key"]]
+    auto_other = [d for d in lib if base != key and d["auto"] and base in d["auto"] and d not in other]
+    if other or auto_other:
+        return {"lib": OTHER_EDITION, "docs": other + auto_other, "auto": not other}
+    return {"lib": NOT_IN_LIB, "docs": [], "auto": False}
+
+
+def lib_text(m: dict) -> str:
+    """«есть: файл; …», «есть (авто, проверить): …», «другая редакция?: …», «нет в библиотеке», «—»."""
+    if not m["lib"]:
+        return "—"
+    if not m["docs"]:
+        return m["lib"]
+    return (m["lib"] + (" (авто, проверить)" if m["auto"] else "") + ": " +
+            "; ".join(d["relpath"] for d in m["docs"][:3]))
+
+
+def referring_docs(con, reg, doc_id: int, lib: list | None = None) -> list:
+    """
+    «На этот документ ссылаются» (02.5): какие другие документы библиотеки упоминают этот — по обозначениям
+    во фрагментах (таблица refs). → [{doc, desig, lib, auto, places: [(стр., пункт)]}] по документам.
+    """
+    lib = library_docs(con, reg) if lib is None else lib
+    cache, out = {}, OrderedDict()
+    rows = con.execute("SELECT r.doc_id, r.desig, r.kind, c.page, c.clause, c.seq FROM refs r "
+                       "JOIN chunks c ON c.id = r.chunk_id WHERE r.doc_id <> ? ORDER BY r.doc_id, c.seq", (doc_id,))
+    by_id = {d["id"]: d for d in lib}
+    for r in rows:
+        k = (r["desig"], r["kind"])
+        if k not in cache:
+            cache[k] = match_designation(r["desig"], r["kind"], lib)
+        m = cache[k]
+        if m["lib"] not in (IN_LIB, OTHER_EDITION) or doc_id not in {d["id"] for d in m["docs"]}:
+            continue
+        e = out.setdefault((r["doc_id"], r["desig"]), {"doc": by_id.get(r["doc_id"]), "desig": r["desig"],
+                                                       "lib": m["lib"], "auto": m["auto"], "places": []})
+        place = (r["page"] or None, r["clause"] or "")
+        if place not in e["places"]:
+            e["places"].append(place)
+    return [e for e in out.values() if e["doc"]]
 
 
 def main(argv=None) -> int:
@@ -65,9 +144,8 @@ def main(argv=None) -> int:
         v = (reg.get(path_key(d["path"])) or {}).get("designation", "")
         return "" if v.endswith("(авто)") else v
 
-    # сопоставление — по имени файла и подтверждённому обозначению (автоопределённому не доверяем)
-    library = [(norm_name_for_match(Path(d["name"]).stem + " " + confirmed_designation(d)), d)
-               for d in docs.values()]
+    # сопоставление — по имени файла и подтверждённому обозначению, иначе — по обозначению из текста «(авто)»
+    library = library_docs(con, reg)
 
     mentions = []
     for row in con.execute("SELECT doc_id, page, clause, kind, text FROM chunks ORDER BY doc_id, seq"):
@@ -93,19 +171,10 @@ def main(argv=None) -> int:
                                                      "n": 0, "docs": OrderedDict()})
         s["n"] += 1
         s["docs"][m["doc"]["relpath"]] = 1
-    for key, s in summary.items():
-        if s["kind"] in NOT_FILES:
-            s["lib"], s["status"] = "—", ""
-            continue
-        exact = [d for name, d in library if key in name]
-        if exact:
-            s["lib"] = "есть: " + "; ".join(d["relpath"] for d in exact[:3])
-            s["status"] = status_info(reg.get(path_key(exact[0]["path"])))[1]
-            continue
-        base = designation_base(key)
-        other = [d for name, d in library if base != key and base in name]
-        s["lib"] = ("другая редакция?: " + "; ".join(d["relpath"] for d in other[:3])) if other else "нет в библиотеке"
-        s["status"] = ""
+    for s in summary.values():
+        m = match_designation(s["desig"], s["kind"], library)
+        s["lib"] = lib_text(m)
+        s["status"] = status_info(reg.get(path_key(m["docs"][0]["path"])))[1] if m["lib"] == IN_LIB else ""
 
     wb = openpyxl.Workbook()
     head_fill = PatternFill("solid", fgColor="DDEBF7")

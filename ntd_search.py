@@ -44,6 +44,7 @@ from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI
                         stem_text, token_matcher)
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
+from ntd_refs import IN_LIB, OTHER_EDITION, library_docs, match_designation, referring_docs
 
 try:
     import pymupdf
@@ -505,6 +506,34 @@ class SearchResult:
         return len({h["doc_id"] for h in self.hits})
 
 
+def hit_refs(con, rows, reg) -> None:
+    """
+    «Ссылки в пункте» (спецификация 02, 02.5): обозначения документов во фрагменте (таблица refs, найдены
+    автоматически) и есть ли такой документ в библиотеке — h["refs"] = [{desig, kind, flag, lib, auto, docs}].
+    Ссылка документа на самого себя не показывается.
+    """
+    found = {}
+    ids = [h["id"] for h in rows]
+    for k in range(0, len(ids), 500):
+        part = ids[k:k + 500]
+        for r in con.execute(f"SELECT chunk_id, desig, kind, flag FROM refs WHERE chunk_id IN "
+                             f"({','.join('?' * len(part))}) ORDER BY rowid", part):
+            found.setdefault(r["chunk_id"], []).append((r["desig"], r["kind"], r["flag"] or ""))
+    lib, cache = None, {}
+    for h in rows:
+        h["refs"] = []
+        for desig, kind, flag in found.get(h["id"], []):
+            if (desig, kind) not in cache:
+                lib = library_docs(con, reg) if lib is None else lib
+                cache[(desig, kind)] = match_designation(desig, kind, lib)
+            m = cache[(desig, kind)]
+            if m["lib"] == IN_LIB and h["doc_id"] in {d["id"] for d in m["docs"]}:
+                continue
+            h["refs"].append({"desig": desig, "kind": kind, "flag": flag, "lib": m["lib"], "auto": m["auto"],
+                              "docs": [{"doc_id": d["id"], "label": Path(d["name"]).stem, "relpath": d["relpath"],
+                                        "ext": d["ext"]} for d in m["docs"][:3]]})
+
+
 def cite_text(text: str, label: str, sub: str, loc: str, status: str) -> str:
     """Текст цитаты — один для окна, HTML-отчёта и терминала: с файлом, местом и напоминанием сверить."""
     return (f"«{text}»\n— файл «{label}»" + (f" ({sub})" if sub else "") + f", {loc}.\n"
@@ -644,6 +673,7 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
                  source=source_of(h), cite=cite_text(h["text"], label, sub, loc, status),
                  section=sec_of.get(h["doc_id"], {"key": "", "name": ""}), how=grade_text(h),
                  sentence=sentence_bounds(h["text"], ranges))
+    hit_refs(con, rows, reg)
     res.hits = rows
     res.limited = len(rows) >= limit
     res.groups = group_by_doc(rows, plan)
@@ -1164,6 +1194,24 @@ def list_docs(con, reg, ids=None, st=None) -> None:
     print("\nФрг — фрагментов; OCR — страниц распознано; Карт — картинок без текста (формулы, рисунки).")
 
 
+def referring_html(con, reg, doc_id: int) -> str:
+    """«На этот документ ссылаются» (02.5) — блок отчёта по документу; обозначения найдены автоматически."""
+    refs = referring_docs(con, reg, doc_id)
+    if not refs:
+        return ("<div class='box'><b>На этот документ ссылаются:</b> в других документах библиотеки ссылок на него "
+                "не найдено (обозначения ищутся автоматически — возможны пропуски).</div>")
+    items = []
+    for e in refs:
+        places = "; ".join(", ".join(x for x in (f"стр. {p}" if p else "", f"п. {c}" if c else "") if x) or "—"
+                           for p, c in e["places"][:12]) + ("; …" if len(e["places"]) > 12 else "")
+        note = (" — <i>на другую редакцию? проверить</i>" if e["lib"] == OTHER_EDITION else "") + \
+               (" <i>(сопоставлено по обозначению из текста — авто, проверить)</i>" if e["auto"] else "")
+        items.append(f"<li><b>{html.escape(Path(e['doc']['name']).stem)}</b> — «{html.escape(e['desig'])}»: "
+                     f"{html.escape(places)}{note}</li>")
+    return (f"<div class='box'><b>На этот документ ссылаются</b> ({len(refs)}; обозначения найдены автоматически — "
+            f"сверить с оригиналом):<ul>{''.join(items)}</ul></div>")
+
+
 def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link=None) -> Path | None:
     """HTML-отчёт по документу. link(path, page) — как строить ссылки на страницы (по умолчанию file://)."""
     link = link or pdf_link
@@ -1189,6 +1237,7 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
         if d["warnings"]:
             parts.append("<ul>" + "".join(f"<li>{html.escape(w)}</li>" for w in d["warnings"].split("\n")) + "</ul>")
         parts.append("</div>")
+        parts.append(referring_html(con, reg, doc_id))
         imgs = con.execute("SELECT * FROM images WHERE doc_id=? AND status<>'ocr' ORDER BY page, y0",
                            (doc_id,)).fetchall()
         if imgs:

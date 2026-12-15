@@ -47,6 +47,7 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_more_typed", "#/search", 1440),   # поля заполнены в окне, поиск — клавишей Enter
     ("search_start", "#/search", 1440),        # примеры: часть — с «Ещё условиями»
     ("search_example", "#/search", 1440),      # нажат пример «склад или хранилище · без: жилой»
+    ("search_refs", "#/search?ans=best&q=" + quote("использованы"), 1440),   # «Ссылки в пункте» (02.5)
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -98,6 +99,9 @@ def main() -> int:
                     page.wait_for_timeout(1500)
                 if name == "search_help":
                     page.click("#helpBtn")
+                if name == "search_refs":           # «Ссылки в пункте» — внизу карточки
+                    page.eval_on_selector("#preview", "e => { e.scrollTop = e.scrollHeight; }")
+                    page.wait_for_timeout(300)
                 if name == "search_example":
                     page.click(".chip >> text=без: жилой")
                     page.wait_for_timeout(1500)

@@ -32,9 +32,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "5"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+SCHEMA_VERSION = "6"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
 #                        4 — сокращения «(далее – …)» из текста (11.3);
-#                        5 — основы по исправленным буквам-двойникам (02.1)
+#                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.3.0.dev0"
@@ -400,6 +400,10 @@ CREATE TABLE IF NOT EXISTS fingerprints(
 CREATE TABLE IF NOT EXISTS definitions(      -- «Взрывчатые материалы (далее – ВМ)» (авто, спецификация 11, 11.3)
     doc_id INTEGER NOT NULL, chunk_id INTEGER, abbr TEXT, full TEXT);
 CREATE INDEX IF NOT EXISTS ix_definitions_doc ON definitions(doc_id);
+CREATE TABLE IF NOT EXISTS refs(             -- обозначения документов во фрагменте (авто, спецификация 02, 02.5)
+    doc_id INTEGER NOT NULL, chunk_id INTEGER NOT NULL, desig TEXT, kind TEXT, flag TEXT);
+CREATE INDEX IF NOT EXISTS ix_refs_chunk ON refs(chunk_id);
+CREATE INDEX IF NOT EXISTS ix_refs_doc ON refs(doc_id);
 """
 FTS_SQL = ("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
            "stems, tokenize = 'unicode61 remove_diacritics 0')")
@@ -479,7 +483,7 @@ def connect_db(st: Settings, create: bool = False, db: Path | None = None) -> sq
 def delete_doc(con: sqlite3.Connection, doc_id: int) -> None:
     for t in ("chunks_fts", "chunks_ctx"):
         con.execute(f"DELETE FROM {t} WHERE rowid IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
-    for t in ("chunks", "pages", "images", "definitions"):
+    for t in ("chunks", "pages", "images", "definitions", "refs"):
         con.execute(f"DELETE FROM {t} WHERE doc_id=?", (doc_id,))
     con.execute("DELETE FROM docs WHERE id=?", (doc_id,))
 

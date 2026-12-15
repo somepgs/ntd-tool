@@ -221,6 +221,15 @@ mark { background: var(--marker); color: inherit; padding: 0 1px; border-radius:
 .sheet img { display: block; width: 100%; height: auto; border: 1px solid var(--rule); background: #fff; }
 .sheet figcaption { margin-top: 6px; font-size: 12.5px; color: var(--ink-2); }
 .quote-h { margin: 18px 0 6px; font-size: 13px; font-weight: 400; color: var(--ink-2); }
+/* «Ссылки в пункте» (спецификация 02, 02.5) */
+.refs { margin: 0 0 18px; padding-left: 20px; font-size: 14px; color: var(--ink-2); }
+.refs li { margin: 3px 0; }
+.refs b { color: var(--ink); font-weight: 600; }
+.refs .ref-in { color: var(--green); }
+.refs .ref-other { color: var(--amber); }
+.refs .ref-out { color: var(--ink-3); }
+.refs .auto { color: var(--ink-3); font-size: 12.5px; }
+.refs button.link { padding: 0 2px; font-size: 14px; }
 .quote { max-width: 76ch; font: 16px/1.68 var(--doc); white-space: pre-wrap; border-left: 3px solid var(--rule); padding-left: 14px; }
 .pempty { max-width: 46ch; margin: 64px auto; color: var(--ink-2); font-size: 14.5px; }
 
