@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import io
+import itertools
 import json
 import os
 import re
@@ -846,6 +847,9 @@ DOC_PASSWORD = ("документ Word защищён паролем — сни�
 DOC_TIMEOUT = ("Word не ответил за {sec} с — файл пропущен (документы, которые вы открыли в Word сами, не тронуты). "
                "Откройте файл в Word: не задаёт ли он вопросов? Время ожидания — [formats] word_timeout")
 DOC_FAILED = f"Word не смог открыть или сохранить файл ({{detail}}) — {_AS_DOCX}"
+COPY_BUSY = ("копию .docx не удалось поставить на место: файл занят другой программой ({detail}) — обновите "
+             f"индекс ещё раз; не поможет — {_AS_DOCX}")
+COPY_BUSY_WAIT = 10.0         # с: сколько ждать, пока только что сохранённую копию отпустит Word или антивирус
 DOC_COPY_NOTE = ("документ .doc прочитан через Word: копия .docx — в папке «копии_для_чтения» рядом с индексом, "
                  "номера автонумерации превращены в текст (авто) — сверить с оригиналом")
 _WRONG_PASSWORD = "ntd-tool: no password"     # заведомо неверный пароль: файл с паролем не откроется без окна
@@ -863,6 +867,9 @@ $ErrorActionPreference = 'Stop'
 function Say([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
 function B64([string]$s) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }
 function UnB64([string]$s) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
+# Close и Quit без сохранения. У настоящего Word в Windows PowerShell 5.1 их аргумент — только по ссылке ([ref]),
+# иначе ошибка «should be a System.Management.Automation.PSReference» (рабочий ПК, 15.12.2026)
+function NoSave($obj, [string]$what) { try { [void]$obj.$what(0) } catch { [void]$obj.$what([ref]0) } }
 # Word, запущенный программой (COM), — с ключом /Automation; Word, который открыл человек, — без него
 function Words { @(Get-CimInstance Win32_Process -Filter "Name='WINWORD.EXE'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match '/Automation' } | ForEach-Object { [int]$_.ProcessId }) }
@@ -875,7 +882,7 @@ try {
   $word.AutomationSecurity = 3         # msoAutomationSecurityForceDisable: макросы выключены
 } catch {
   Say ('NOWORD ' + (B64 $_.Exception.Message))
-  if ($word -ne $null) { try { $word.Quit(0) } catch { } }
+  if ($word -ne $null) { try { NoSave $word 'Quit' } catch { } }
   exit
 }
 $mine = @(Words | Where-Object { $before -notcontains $_ })
@@ -887,23 +894,25 @@ while ($true) {
   if ([string]::IsNullOrEmpty($line)) { break }
   $parts = $line.Split("`t")
   $doc = $null
+  $answer = 'OK'
   try {
     # Open(FileName, ConfirmConversions, ReadOnly, AddToRecentFiles, PasswordDocument, PasswordTemplate, Revert,
     #      WritePasswordDocument, WritePasswordTemplate, Format, Encoding, Visible)
     $doc = $word.Documents.Open((UnB64 $parts[0]), $false, $true, $false, $pw, $pw, $false, $m, $m, $m, $m, $false)
     [void]$doc.ConvertNumbersToText()  # номера автонумерации — текстом (меняется только копия)
     $doc.SaveAs2((UnB64 $parts[1]), 12)  # wdFormatXMLDocument (.docx)
-    Say 'OK'
   } catch {
     $e = $_.Exception
     while ($e.InnerException -ne $null) { $e = $e.InnerException }
-    Say ('ERR ' + $e.HResult + ' ' + (B64 $e.Message))
+    $answer = 'ERR ' + $e.HResult + ' ' + (B64 $e.Message)
   } finally {
-    if ($doc -ne $null) { try { $doc.Close(0) } catch { } }
+    # Сначала закрыть документ: пока он открыт, Word держит сохранённую копию, и программа не может её забрать
+    if ($doc -ne $null) { try { NoSave $doc 'Close' } catch { } }
   }
+  Say $answer
 }
 # Документ, который человек открыл двойным щелчком, мог попасть в этот Word: тогда Word не закрываем, а показываем
-try { if ($word.Documents.Count -eq 0) { $word.Quit(0) } else { $word.Visible = $true } } catch { }
+try { if ($word.Documents.Count -eq 0) { NoSave $word 'Quit' } else { $word.Visible = $true } } catch { }
 """
 
 
@@ -1118,16 +1127,38 @@ def close_word() -> None:
         _WORD = None
 
 
+_TMP_SEQ = itertools.count(1)
+
+
+def _replace_when_free(tmp: Path, out: Path) -> None:
+    """tmp → out. В Windows только что сохранённый файл ещё несколько мгновений может держать другая программа
+    (Word, антивирус) — ждать до COPY_BUSY_WAIT секунд; дольше — понятная причина вместо ошибки Windows."""
+    import time
+    end = time.monotonic() + COPY_BUSY_WAIT
+    while True:
+        try:
+            os.replace(tmp, out)
+            return
+        except PermissionError as e:
+            if time.monotonic() >= end:
+                raise NtdError(COPY_BUSY.format(detail=e.strerror or e))
+            time.sleep(0.2)
+
+
 def doc_to_docx(path: Path, out: Path, timeout: int = WORD_TIMEOUT) -> None:
     """Копия .docx через Word: во временный файл рядом, затем на место целиком."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f"{out.stem}.{os.getpid()}.tmp.docx")     # своё имя: индексация и сравнение — не мешают
-    tmp.unlink(missing_ok=True)
+    # своё имя на каждый перевод: индексация и сравнение не мешают друг другу, а файл, который прошлая неудача
+    # оставила занятым, не мешает следующему
+    tmp = out.with_name(f"{out.stem}.{os.getpid()}.{next(_TMP_SEQ)}.tmp.docx")
     try:
         _word_session(timeout).convert(path.resolve(), tmp.resolve())
-        os.replace(tmp, out)
+        _replace_when_free(tmp, out)
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass                                  # ещё занят — уберёт полное обновление индекса (prune_copies)
 
 
 def extract_doc(path: Path, opts, progress=None, extract_docx=None) -> dict:
