@@ -8,6 +8,7 @@
 требует токен (X-NTD-Token или ?t=). Токен вписывается в главную страницу при отдаче.
 """
 import http.client
+import http.server
 import json
 import shutil
 import threading
@@ -157,12 +158,62 @@ def test_start_right_after_the_window_was_closed_waits_for_the_old_copy(ws, tmp_
         a.bye_at = time.time()                                    # окно только что закрыли
         assert ntd_web.running_instance(lock, wait=0.5) is None   # долго не завершается — не ждём бесконечно
         threading.Timer(1.0, stop).start()                        # через секунду её сервер остановился,
-        threading.Timer(2.0, lock.unlink).start()                 # ещё через секунду она убрала свой файл
+        threading.Timer(2.0, lambda: lock.unlink(missing_ok=True)).start()   # ещё через секунду убрала свой файл
         t0 = time.monotonic()
         assert ntd_web.running_instance(lock) is None              # не «уже запущена»: дождались её конца
         assert time.monotonic() - t0 >= 1.9 and not lock.exists()
     finally:
         stop()
+
+
+def test_program_ends_only_when_the_last_window_is_closed(app):
+    """Ярлык при открытой программе открывает к ней второе окно: закрыли одно — второе не остаётся без сервера."""
+    def closing():
+        return jcall(app, "GET", "/api/ping", token=False)[1]["closing"]
+    jcall(app, "GET", "/api/ping?w=first")
+    jcall(app, "GET", "/api/ping?w=second")
+    app.windows["lost"] = time.time() - ntd_web.WINDOW_SEEN - 1   # окно, закрытое без прощания, давно молчит
+    assert jcall(app, "POST", "/api/bye?w=first", {})[0] == 200
+    assert closing() is False and app.bye_at is None
+    assert jcall(app, "POST", "/api/bye?w=second", {})[0] == 200
+    assert closing() is True and app.why_stop(time.time() + ntd_web.BYE_DELAY + 1) == "окно закрыто"
+
+
+def test_window_closed_during_indexing_the_program_waits_a_little_after_it(app):
+    """Окно закрыли во время индексации: по её окончании программа завершается не сразу — вдруг к ней
+    как раз открыли новое окно, которое ещё не успело подать сигнал."""
+    now = time.time()
+    app.bye_at = now - 600                          # окно закрыли 10 минут назад, шла индексация
+    app.job.running = True
+    try:
+        assert app.why_stop(now) is None
+    finally:
+        app.job.running = False
+    app.job.finished = now - 1                      # индексация закончилась секунду назад
+    assert app.why_stop(now) is None
+    assert app.why_stop(now + ntd_web.BYE_DELAY + 1) == "окно закрыто"
+
+
+def test_port_taken_by_another_program_is_not_taken_for_our_copy(tmp_path):
+    class Other(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"[1, 2]"                        # отвечает JSON, но не нашим
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+    try:
+        lock = tmp_path / ".ntd_web.json"
+        lock.write_text(json.dumps({"port": srv.server_address[1], "pid": 1}), encoding="utf-8")
+        assert ntd_web.running_instance(lock, wait=0) is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 # --- данные -----------------------------------------------------------------

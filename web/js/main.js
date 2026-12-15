@@ -10,12 +10,17 @@ import { loadState, parseHash } from "./state.js";
 import { renderTools } from "./tools.js";
 
 // ---------- связь с программой: окно открыто / закрыто ----------
-const ping = () => { if (!S.closed) fetch(withToken("/api/ping"), { cache: "no-store" }).catch(() => {}); };
+// Своё имя у каждого окна: окон к программе бывает несколько (ярлык при открытой программе), и программа
+// завершается, только когда закрыто последнее.
+const WINDOW_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+const ping = () => {
+  if (!S.closed) fetch(withToken("/api/ping?w=" + WINDOW_ID), { cache: "no-store" }).catch(() => {});
+};
 ping();
 setInterval(ping, 20000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) ping(); });
 window.addEventListener("pagehide", () => {
-  try { navigator.sendBeacon(withToken("/api/bye")); } catch (e) { /* окно закрывается */ }
+  try { navigator.sendBeacon(withToken("/api/bye?w=" + WINDOW_ID)); } catch (e) { /* окно закрывается */ }
 });
 
 async function route() {

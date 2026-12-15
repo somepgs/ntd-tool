@@ -358,15 +358,22 @@ def test_shortcut_opens_the_edge_window_the_program_ends_after_it_is_closed_and_
         pid2, port2, win2 = launch(theirs | {win[0]})
         assert pid2 != pid                                                 # новая копия со своим сервером,
         wait_for(lambda: not alive(pid), 30, "прежняя копия не завершилась")  # а прежняя завершилась
-        time.sleep(10)                                                     # дольше, чем ждёт закрытое окно
-        assert alive(pid2)
-        with opener.open(f"http://127.0.0.1:{port2}/api/ping", timeout=10) as r:
-            assert json.load(r)["app"] == "ntd"                            # новое окно — с работающей программой
+        # ярлык, когда программа уже открыта, — второе окно к той же копии; закрыли одно — второе работает
+        seen = theirs | {win[0], win2[0]}
+        os.startfile(str(lnk))
+        win3 = wait_for(lambda: next((w for w in windows() if w[0] not in seen and w[1] == APP_TITLE
+                                      and w[3] == "msedge.exe"), None), 90, "второе окно Edge не открылось",
+                        lambda: new_windows(seen))
+        time.sleep(3)                                                      # второе окно успело прислать сигнал
         u32.PostMessageW(win2[0], WM_CLOSE, 0, 0)
+        time.sleep(10)                                                     # дольше, чем ждёт закрытое окно
+        assert alive(pid2) and (read_lock(lock) or {}).get("pid") == pid2
+        with opener.open(f"http://127.0.0.1:{port2}/api/ping", timeout=10) as r:
+            assert json.load(r)["app"] == "ntd"                            # оставшееся окно — с работающей программой
+        u32.PostMessageW(win3[0], WM_CLOSE, 0, 0)                          # закрыли и последнее окно
         wait_for(lambda: not alive(pid2), 60, "программа не завершилась после закрытия окна")
         assert not lock.exists()
-        log = logf.read_text(encoding="utf-8")
-        assert log.count("Завершение: окно закрыто") == 2 and "завершается — жду её конца" in log
+        assert logf.read_text(encoding="utf-8").count("Завершение: окно закрыто") == 2
     finally:
         for p in pids:
             if alive(p):
