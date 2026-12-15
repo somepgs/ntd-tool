@@ -43,9 +43,29 @@ def test_numbers_follow_cell_format():
     assert number_text(1e20) == "1E+20"
 
 
+def test_numbers_round_half_away_from_zero_like_excel():
+    """Excel округляет половину от нуля по десятичной записи числа, а не «к чётному» по двоичной."""
+    assert number_text(2.5, "0") == "3"
+    assert number_text(-2.5, "0") == "-3"
+    assert number_text(0.125, "0.00") == "0,13"
+    assert number_text(2.675, "0.00") == "2,68"
+    assert number_text(0.005, "0%") == "1%"
+    assert number_text(0.0125, "0.0%") == "1,3%"
+
+
+def test_number_format_sections_and_optional_digits():
+    assert number_text(0, '0.00;-0.00;"-"') == "-"                  # третья часть формата — для нуля
+    assert number_text(0, '0.00;-0.00;"нет"') == "нет"
+    assert number_text(-1.5, '0.00;-0.00;"-"') == "-1,50"
+    assert number_text(1.5, "0.0#") == "1,5"                         # «#» — цифра, только если она не ноль
+    assert number_text(1.234, "0.0#") == "1,23"
+    assert number_text(3, "#,##0.##") == "3"
+
+
 def test_cell_text_dates_booleans_and_text():
     assert cell_text(datetime.datetime(2026, 12, 15), "DD.MM.YYYY") == "15.12.2026"
     assert cell_text(datetime.datetime(2026, 12, 15, 9, 30), "DD.MM.YYYY hh:mm") == "15.12.2026 09:30"
+    assert cell_text(datetime.datetime(2026, 12, 15, 9, 30), "DD.MM.YYYY") == "15.12.2026"   # формат без времени
     assert cell_text(datetime.date(2026, 3, 1)) == "01.03.2026"
     assert cell_text(datetime.time(8, 5)) == "08:05"
     assert cell_text(True) == "ИСТИНА" and cell_text(False) == "ЛОЖЬ"
@@ -61,6 +81,17 @@ def test_clause_from_first_cell():
     assert cell_clause("4.2.7 Компрессорная станция", detect_clause) == "4.2.7"
     assert cell_clause("12") == ""                              # номер строки по порядку — не пункт
     assert cell_clause("Бокс горной техники", detect_clause) == ""
+
+
+def test_place_of_article_in_first_cell_has_no_extra_p():
+    from ntd_formats import Sheet, sheet_chunks
+    from ntd_index import detect_clause
+    sh = Sheet("Лист1", False)
+    sh.rows = [(4, [(1, "Статья 5. Требования"), (2, "текст")], ["s", "s"]),
+               (5, [(1, "4.2.3"), (2, "текст")], ["s", "s"])]
+    ch = sheet_chunks(sh, 1, detect_clause)
+    assert ch[0]["place"] == "лист «Лист1», строка 4, Статья 5"
+    assert ch[1]["place"] == "лист «Лист1», строка 5, п. 4.2.3"
 
 
 # ---- .xlsx в индексе ----------------------------------------------------------------------------------
@@ -120,7 +151,7 @@ def test_xls_is_read_like_xlsx(db):
     assert r["place"] == "лист «Перечень», строка 3"
     assert json.loads(r["heads"])[-1] == "Помещение | Освещённость, лк | Примечание"
     d = db.execute("SELECT warnings FROM docs WHERE name = ?", (mtd.XLS_NAME,)).fetchone()[0]
-    assert "картинки, диаграммы и надписи в файлах .xls не читаются" in d
+    assert "картинки, диаграммы, надписи и примечания к ячейкам в файлах .xls не читаются" in d
 
 
 def test_password_xlsx_is_not_read_and_explained(db):
@@ -141,6 +172,156 @@ def test_format_is_taken_from_content_not_extension(tmp_path):
     from ntd_common import NtdError
     with pytest.raises(NtdError, match="не удалось открыть файл Excel"):
         extract_excel(bad)
+
+
+def _patch_sheet(path: Path, fn) -> None:
+    """Поправить XML первого листа книги (как его сохранил бы Excel или другая программа)."""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        items = [(i, z.read(i.filename)) for i in z.infolist()]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info, data in items:
+            if info.filename == "xl/worksheets/sheet1.xml":
+                data = fn(data.decode("utf-8")).encode("utf-8")
+            z.writestr(info, data)
+
+
+def test_formula_with_empty_text_result_is_empty_not_missing(tmp_path):
+    """=ЕСЛИ(…;"далеко";"") дала пустую строку: Excel хранит её как <c t="str"><f>…</f><v></v></c>."""
+    import re
+    import openpyxl
+    p = tmp_path / "пусто.xlsx"
+    wb = openpyxl.Workbook()
+    ws_ = wb.active
+    ws_.append(["Объект", "Расстояние, м", "Оценка"])
+    ws_.append(["Склад", 15, '=IF(B2>20,"далеко","")'])
+    wb.save(p)
+    _patch_sheet(p, lambda x: re.sub(r'<c r="C2"[^>]*>(<f>.*?</f>)<v\s*/?>(?:</v>)?', r'<c r="C2" t="str">\1<v></v>', x))
+    res = extract_excel(p)
+    assert [c["text"] for c in res["chunks"]][1] == "Склад | 15"
+    assert not any("без сохранённого значения" in w for w in res["warnings"])
+
+
+def test_formula_without_value_found_even_with_wrong_dimension(tmp_path):
+    """Другая программа записала размер листа неверно (<dimension ref="A1"/>) — формула без значения всё равно видна."""
+    import re
+    import openpyxl
+    p = tmp_path / "размер.xlsx"
+    wb = openpyxl.Workbook()
+    ws_ = wb.active
+    for i in range(1, 10):
+        ws_.append([f"Строка {i}", i])
+    ws_.append(["Итого", "=SUM(B1:B9)"])
+    wb.save(p)
+    _patch_sheet(p, lambda x: re.sub(r'<dimension ref="[^"]*"\s*/>', '<dimension ref="A1"/>', x))
+    res = extract_excel(p)
+    assert res["chunks"][-1]["text"] == f"Итого | {NO_VALUE}"
+    assert any("формул без сохранённого значения: 1" in w for w in res["warnings"])
+
+
+def test_far_formatted_empty_cell_does_not_slow_reading(tmp_path):
+    """Пустая, но оформленная ячейка далеко внизу (AD200000) не должна заставлять читать миллионы пустых клеток."""
+    import time
+    import openpyxl
+    from openpyxl.styles import Font
+    p = tmp_path / "далеко.xlsx"
+    wb = openpyxl.Workbook()
+    ws_ = wb.active
+    for i in range(1, 21):
+        ws_.append([f"Объект {i}", i])
+    ws_["AD200000"].font = Font(bold=True)
+    wb.save(p)
+    t = time.time()
+    res = extract_excel(p)
+    assert len(res["chunks"]) == 20 and time.time() - t < 5
+
+
+def test_far_formatted_empty_cell_in_xls_does_not_slow_reading(tmp_path):
+    import time
+    import xlwt
+    p = tmp_path / "далеко.xls"
+    wb = xlwt.Workbook()
+    ws_ = wb.add_sheet("Лист1")
+    for i in range(20):
+        ws_.write(i, 0, f"Объект {i + 1}")
+        ws_.write(i, 1, i + 1)
+    ws_.write(65000, 250, None, xlwt.easyxf("font: bold on"))
+    wb.save(str(p))
+    t = time.time()
+    res = extract_excel(p)
+    assert len(res["chunks"]) == 20 and time.time() - t < 5
+
+
+def test_empty_and_chart_only_workbooks(tmp_path):
+    import openpyxl
+    p = tmp_path / "пустая.xlsx"
+    openpyxl.Workbook().save(p)
+    res = extract_excel(p)
+    assert res["chunks"] == [] and res["first_text"] == ""
+    from openpyxl.chart import BarChart
+    p2 = tmp_path / "диаграмма.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append([1, 2, 3])
+    wb.create_chartsheet("Диаграмма").add_chart(BarChart())
+    wb.save(p2)
+    res = extract_excel(p2)
+    assert [c["text"] for c in res["chunks"]] == ["1 | 2 | 3"]
+    assert any("примечания к ячейкам" in w for w in res["warnings"])
+
+
+def test_not_excel_messages_say_what_to_do(tmp_path):
+    from ntd_common import NtdError
+    html = tmp_path / "выгрузка.xls"
+    html.write_text("<html><body><table><tr><td>1</td></tr></table></body></html>", encoding="utf-8")
+    with pytest.raises(NtdError, match="веб-страница или XML.*сохраните как .xlsx"):
+        extract_excel(html)
+    bad = tmp_path / "битый.xlsx"
+    bad.write_bytes(b"PK\x03\x04 not a zip archive")
+    with pytest.raises(NtdError, match="откройте его в Excel и сохраните как .xlsx"):
+        extract_excel(bad)
+
+
+def test_xls_waits_for_library_and_is_read_when_it_appears(tmp_path, monkeypatch, capsys):
+    """Нет библиотеки xlrd — .xls в «Не прочитаны» («нужна библиотека»), не в ошибках; появилась — читается
+    при обычном обновлении индекса, без «Пересоздать»."""
+    import sys
+    import ntd_index
+    from ntd_formats import NO_XLRD, UNREAD_PROGRAM
+    lib, work = tmp_path / "lib", tmp_path / "work"
+    lib.mkdir()
+    work.mkdir()
+    mtd.build_xls(lib / "старый.xls")
+    cfg = write_config(work / "config.ini", lib, work, ocr=False)
+    st = load_settings(cfg)
+    monkeypatch.setitem(sys.modules, "xlrd", None)                  # import xlrd → ImportError
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    assert "нужна программа или библиотека: 1" in capsys.readouterr().out
+    con = connect_db(st)
+    try:
+        assert [(x["name"], x["reason"], x["kind"]) for x in unread_files(con, st.library)] == \
+            [("старый.xls", NO_XLRD, UNREAD_PROGRAM)]
+        assert con.execute("SELECT COUNT(*) FROM failed").fetchone()[0] == 0
+    finally:
+        con.close()
+    monkeypatch.delitem(sys.modules, "xlrd")
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    con = connect_db(st)
+    try:
+        assert unread_files(con, st.library) == []
+        assert con.execute("SELECT COUNT(*) FROM docs WHERE name = 'старый.xls'").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_similar_format_counted_once_with_nested_library_folders(tmp_path, capsys):
+    import ntd_index
+    lib, work = tmp_path / "lib", tmp_path / "work"
+    (lib / "раздел").mkdir(parents=True)
+    work.mkdir()
+    (lib / "раздел" / "письмо.rtf").write_text("{\\rtf1}", encoding="ascii")
+    cfg = write_config(work / "config.ini", f"{lib} | {lib / 'раздел'}", work, ocr=False)
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    assert "(.rtf, .odt, .ods, .xlsb): 1 " in capsys.readouterr().out
 
 
 # ---- поиск ---------------------------------------------------------------------------------------------
@@ -180,7 +361,10 @@ def test_unread_list_in_documents_api(app):
     _, d = jcall(app, "GET", "/api/docs")
     names = {x["name"] for x in d["unread"]}
     assert SIMILAR <= names and "ТЕСТ битый.pdf" in names
-    assert all(set(x) == {"name", "relpath", "reason", "kind"} for x in d["unread"])   # без полных путей
+    assert all(set(x) == {"name", "relpath", "reason", "kind", "section"} for x in d["unread"])
+    secs = {doc["section"] for doc in d["docs"]}
+    err = next(x for x in d["unread"] if x["name"] == "ТЕСТ битый.pdf")
+    assert err["section"] in secs and err["section"].endswith("::Ошибки")   # раздел — как у документов
 
 
 @pytest.fixture

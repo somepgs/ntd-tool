@@ -425,13 +425,18 @@ def _pdf_kind(con, doc_id: int, pages: int, clause: str) -> str:
     return "скан" if pages and n * 2 >= pages else "PDF с текстом"
 
 
-def answer_kind(con, answers: list, library_names: list | None = None) -> str:
+def kind_sources(con) -> tuple:
+    """Документы индекса и файлы «Не прочитаны» — один раз на прогон эталона (для answer_kind)."""
+    return ([dict(r) for r in con.execute("SELECT id, relpath, name, ext, pages FROM docs")],
+            [r[0] for r in con.execute("SELECT path FROM failed UNION ALL SELECT path FROM unread")])
+
+
+def answer_kind(con, answers: list, library_names: list | None = None, sources: tuple | None = None) -> str:
     """Вид документа вопроса (авто): по первому правильному месту, файл которого есть в индексе или в списке
     «Не прочитаны»; иначе — по расширению файла с таким именем в папках библиотеки (library_names: имена
     файлов; так считается, например, DjVu, пока его расширения нет в настройке «extensions»); не нашёлся —
-    NO_KIND."""
-    docs = [dict(r) for r in con.execute("SELECT id, relpath, name, ext, pages FROM docs")]
-    gone = [r[0] for r in con.execute("SELECT path FROM failed UNION ALL SELECT path FROM unread")]
+    NO_KIND. sources — готовый kind_sources(con)."""
+    docs, gone = sources or kind_sources(con)
     names = [n for n in (library_names or []) if not n.startswith(("~$", "."))]
     for file_part, clause in answers:
         fp = _fold(file_part).replace("\\", "/")
@@ -923,13 +928,14 @@ def evaluate(st, etalon: Path | None = None, top: int = 10, mode: str | None = N
         reg = read_registry(st)              # статусы — один раз на весь прогон
         opts = {"all_words": all_words, "synonyms": synonyms, "smart": smart}
         results = [run_question(con, st, q, top, mode, reg=reg, **opts) for q in et.questions]
-        for r in results:
-            r["doc_kind"] = answer_kind(con, r["q"].answers)      # вид документа (авто, спецификация 12)
+        sources = kind_sources(con)
+        for r in results:                                         # вид документа (авто, спецификация 12)
+            r["doc_kind"] = answer_kind(con, r["q"].answers, sources=sources)
         if any(r["doc_kind"] == NO_KIND for r in results):       # файла нет в индексе — смотрим папки библиотеки
             names = library_file_names(st)
             for r in results:
                 if r["doc_kind"] == NO_KIND:
-                    r["doc_kind"] = answer_kind(con, r["q"].answers, names)
+                    r["doc_kind"] = answer_kind(con, r["q"].answers, names, sources)
         lists = [run_list(con, st, lq, reg=reg, **opts) for lq in et.lists]
     finally:
         if own:

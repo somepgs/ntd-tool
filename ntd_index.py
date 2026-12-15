@@ -46,7 +46,8 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
-from ntd_formats import EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, extract_excel, similar_reason
+from ntd_formats import (EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM, NeedProgram, extract_excel,
+                         similar_reason)
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -672,17 +673,16 @@ def collect_files(st, only: str | None = None, unsupported: list | None = None):
                 p = Path(dirpath) / nm
                 if nm.startswith(("~$", ".")):
                     continue
-                if p.suffix.lower() not in st.extensions:
-                    if unsupported is not None and p.suffix.lower() in SIMILAR and \
-                            not (only and only.lower() not in nm.lower()):
-                        unsupported.append((root, p))
-                    continue
                 if only and only.lower() not in nm.lower():
                     continue
                 key = path_key(p)
                 if key in seen:
                     continue
                 seen.add(key)
+                if p.suffix.lower() not in st.extensions:
+                    if unsupported is not None and p.suffix.lower() in SIMILAR:
+                        unsupported.append((root, p))
+                    continue
                 files.append((root, p))
     files.sort(key=lambda x: str(x[1]).lower())
     return files
@@ -943,6 +943,9 @@ def main(argv=None) -> int:
         # файла больше нет в библиотеке — и в списке «Не прочитаны» его нет (спецификация 12)
         con.executemany("DELETE FROM failed WHERE path=?", [(f["path"],) for k, f in failed.items() if k not in present])
         con.execute("DELETE FROM unread WHERE kind=?", (UNREAD_FORMAT,))
+        con.executemany("DELETE FROM unread WHERE path=?",
+                        [(r[0],) for r in con.execute("SELECT path FROM unread WHERE kind=?", (UNREAD_PROGRAM,))
+                         if path_key(r[0]) not in present])
         con.commit()
     n_similar = record_similar(con, similar)
 
@@ -964,6 +967,7 @@ def main(argv=None) -> int:
     print("Таблицы: " + ("ищутся" if opts.tables else "не ищутся"))
     log = [f"Индексация {now_human()}", ocr_note, ""]
     t_all, errors, done, stopped = time.time(), [], 0, False
+    waiting = []          # нет нужной программы или библиотеки — файл в «Не прочитаны», прочитается, когда появится
 
     for i, (root, path, size, mtime) in enumerate(todo, 1):
         t0 = time.time()
@@ -980,6 +984,7 @@ def main(argv=None) -> int:
             old_failed = failed.get(path_key(path))
             for fp in {str(path), old_failed["path"] if old_failed else str(path)}:
                 con.execute("DELETE FROM failed WHERE path=?", (fp,))
+            con.execute("DELETE FROM unread WHERE path=?", (str(path),))
             clear_mark(con)
             con.commit()
             xlsx = tables_xlsx_path(st, root, path)
@@ -1014,6 +1019,15 @@ def main(argv=None) -> int:
                   "индексация продолжится с места остановки.")
             stopped = True
             break
+        except NeedProgram as e:
+            con.rollback()
+            waiting.append(f"{path}: {e}")
+            print(f"    ! {e}")
+            con.execute("DELETE FROM failed WHERE path=?", (str(path),))
+            con.execute("INSERT OR REPLACE INTO unread(path, size, mtime, reason, kind, at) VALUES(?,?,?,?,?,?)",
+                        (str(path), size, mtime, str(e), UNREAD_PROGRAM, now_human()))
+            clear_mark(con)
+            con.commit()
         except Exception as e:
             con.rollback()
             errors.append(f"{path}: {e}")
@@ -1061,11 +1075,15 @@ def main(argv=None) -> int:
             con.close()
         if prop_msg:
             print(prop_msg[0].upper() + prop_msg[1:])
+    if waiting:
+        print(f"Не прочитаны — нужна программа или библиотека: {len(waiting)} (список «Не прочитаны» во вкладке "
+              "«Документы»; файлы прочитаются при следующем обновлении индекса, когда она появится)")
     if errors:
         print("Ошибки:")
         for e in errors:
             print("  - " + e)
     log += ["", f"Обработано: {done}, ошибок: {len(errors)}"] + [f"ОШИБКА: {e}" for e in errors]
+    log += [f"НУЖНА ПРОГРАММА: {w}" for w in waiting]
     if skipped_failed:
         log += ["", "Пропущены (не открылись раньше и не менялись):"] + [f"  {x}" for x in skipped_failed]
     log_path = st.index_db.parent / "index_log.txt"        # рядом с индексом (по умолчанию — папка программы)

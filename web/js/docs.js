@@ -36,6 +36,7 @@ export async function renderDocs(keepFilter = "") {
     if (!onSectionClick(e)) return;
     paintSections($("#dsecs", page));
     drawDocTable(filter.value);
+    drawUnread(filter.value);
   });
   page.addEventListener("click", onDocsAction);
   drawDocTable(keepFilter);
@@ -51,7 +52,8 @@ export async function renderDocs(keepFilter = "") {
 function drawUnread(filter) {
   const box = $("#dunread");
   if (!box) return;
-  const all = S.unread || [];
+  const act = activeSections();
+  const all = (S.unread || []).filter((x) => !act || act.includes(x.section));     // выбранные разделы
   const f = filter.trim().toLowerCase();
   const list = all.filter((x) => !f || `${x.name} ${x.relpath}`.toLowerCase().includes(f));
   if (!all.length) { box.innerHTML = ""; return; }
