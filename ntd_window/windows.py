@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Действия, которые работают только в Windows (в облаке не проверяются — проверить на рабочем ПК)."""
+"""Действия, которые работают только в Windows (проверяет tests/test_windows.py на машине Windows автотестов)."""
 from __future__ import annotations
 
 import base64
+import html
 import os
+import re
 import subprocess
 import webbrowser
 from pathlib import Path
@@ -38,6 +40,15 @@ def _decode_any(b: bytes) -> str:
     return b.decode("utf-8", "replace")
 
 
+def ps_error(err: str) -> str:
+    """Первая строка ошибки PowerShell. Когда вывод перехвачен программой, PowerShell пишет ошибки не текстом,
+    а в виде CLIXML («#< CLIXML» и XML, где перевод строки — «_x000D__x000A_»): достаём из него сам текст."""
+    if err.lstrip().startswith("#< CLIXML"):
+        text = "".join(re.findall(r'<S S="Error">(.*?)</S>', err, re.S))
+        err = html.unescape(re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text))
+    return next((ln.strip() for ln in err.splitlines() if ln.strip()), "")
+
+
 PS_OUT = "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(({0}))))\n"
 
 
@@ -51,8 +62,8 @@ def powershell(script: str, timeout: int = 1800) -> str:
     p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", enc],
                        capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
     if p.returncode != 0:
-        err = _decode_any(p.stderr).strip()
-        raise NtdError("Не удалось выполнить действие Windows: " + (err.splitlines()[0] if err else f"код {p.returncode}"))
+        err = ps_error(_decode_any(p.stderr))
+        raise NtdError("Не удалось выполнить действие Windows: " + (err or f"код {p.returncode}"))
     out = p.stdout.decode("ascii", "ignore").strip()
     try:
         return base64.b64decode(out).decode("utf-8") if out else ""
@@ -91,26 +102,44 @@ def pick_path(kind: str, title: str, initial: str = "") -> str:
     return powershell(head + body + tail)
 
 
-def make_shortcuts(config_arg: str | None = None) -> list:
-    """Ярлыки «Поиск по НТД» на рабочем столе и в меню «Пуск». Возвращает пути созданных ярлыков."""
+def make_shortcuts(config_arg: str | None = None, folders: list | None = None) -> list:
+    """Ярлыки «Поиск по НТД» на рабочем столе и в меню «Пуск» (folders — другие папки, для автотестов).
+    Возвращает пути созданных ярлыков.
+
+    Ярлык пишет Shell.Application (ShellLinkObject), а не WScript.Shell: тот сохраняет ярлык по пути в старой
+    кодировке Windows и не может, если в имени или папке есть буквы вне её («Unable to save shortcut» —
+    например, казахские буквы в папке рабочего стола OneDrive). ShellLinkObject не создаёт файл с нуля —
+    сначала пустой временный файл, в нём ярлык, и только потом он заменяет прежний ярлык (не вышло — прежний цел)."""
     if os.name != "nt":
         raise NtdError("Ярлыки создаются только в Windows.")
     args = f'"{TOOL_DIR / "ntd_web.py"}"'
     if config_arg:
         args += f' --config "{Path(config_arg).resolve()}"'
+    dirs = (", ".join(psq(Path(f)) for f in folders) if folders is not None else
+            "[Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')")
     script = (
         "$ErrorActionPreference = 'Stop'\n"
-        "$ws = New-Object -ComObject WScript.Shell\n$res = @()\n"
-        "foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {\n"
+        "$sh = New-Object -ComObject Shell.Application\n$res = @()\n"
+        f"foreach ($dir in @({dirs})) {{\n"
         "  if (-not $dir) { continue }\n"
-        f"  $p = Join-Path $dir {psq(APP_NAME + '.lnk')}\n"
-        "  $l = $ws.CreateShortcut($p)\n"
-        f"  $l.TargetPath = {psq(windowed_python())}\n"
-        f"  $l.Arguments = {psq(args)}\n"
-        f"  $l.WorkingDirectory = {psq(TOOL_DIR)}\n"
-        f"  $l.IconLocation = {psq(str(WEB_DIR / 'ntd.ico') + ',0')}\n"
-        "  $l.Description = 'Поиск по нормативно-технической документации'\n"
-        "  $l.Save()\n"
+        f"  $name = {psq(APP_NAME + '.lnk')}\n"
+        "  $p = Join-Path $dir $name\n"
+        "  $tmpName = '~ntd_' + [guid]::NewGuid().ToString('N') + '.lnk'\n"
+        "  $tmp = Join-Path $dir $tmpName\n"
+        "  try {\n"
+        "    [System.IO.File]::WriteAllBytes($tmp, [byte[]]@())\n"
+        "    $l = $sh.NameSpace($dir).ParseName($tmpName).GetLink\n"
+        f"    $l.Path = {psq(windowed_python())}\n"
+        f"    $l.Arguments = {psq(args)}\n"
+        f"    $l.WorkingDirectory = {psq(TOOL_DIR)}\n"
+        f"    $l.SetIconLocation({psq(WEB_DIR / 'ntd.ico')}, 0)\n"
+        "    $l.Description = 'Поиск по нормативно-технической документации'\n"
+        "    $l.Save()\n"
+        "    Move-Item -LiteralPath $tmp -Destination $p -Force\n"
+        "  } catch {\n"
+        "    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue\n"
+        "    throw\n"
+        "  }\n"
         "  $res += $p\n"
         "}\n" + PS_OUT.format("$res -join [char]10"))
     return [x for x in powershell(script, timeout=60).splitlines() if x.strip()]

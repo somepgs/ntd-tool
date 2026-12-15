@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import sqlite3
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 from conftest import ROOT, run_tool, write_config
 
 import ntd_index
-from ntd_common import NtdError, SCHEMA_VERSION, connect_db, load_settings, parse_query
+from ntd_common import NtdError, SCHEMA_VERSION, connect_db, load_settings, parse_query, swap_mark_path
 from ntd_search import run_search
 
 
@@ -159,6 +161,7 @@ def test_index_busy_at_the_end_of_rebuild_keeps_the_old_one_and_the_next_try_fin
     monkeypatch.setattr(ntd_index.time, "sleep", lambda s: None)
     with pytest.raises(NtdError, match="заменить им прежний не удалось.*Прежний индекс цел"):
         index(cfg, "--force")
+    assert not swap_mark_path(load_settings(cfg)).exists()               # отметка замены убрана и при неудаче
     assert search(cfg) == ["a.txt"] and new_file(cfg).exists()          # прежний индекс цел и работает
     monkeypatch.setattr(ntd_index.os, "replace", real_replace)
     read = []
@@ -171,6 +174,55 @@ def test_index_busy_at_the_end_of_rebuild_keeps_the_old_one_and_the_next_try_fin
     index(cfg, "--force")
     assert read == []                                                   # повтор не перечитывает файлы
     assert search(cfg) == ["a.txt", "b.txt"] and not new_file(cfg).exists()
+
+
+def test_searches_wait_while_the_index_is_being_replaced(tmp_path):
+    """В Windows файл, открытый поиском, заменить нельзя: пока идёт замена, новые поиски ждут (спецификация 08)."""
+    cfg = make(tmp_path, ["a.txt"])
+    index(cfg)
+    st = load_settings(cfg)
+    mark = swap_mark_path(st)
+    mark.write_text("1", encoding="utf-8")
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(search(cfg)))
+    t.start()
+    t.join(1.0)
+    assert t.is_alive() and got == []                                  # ждёт, индекс не открыт
+    mark.unlink()
+    t.join(10)
+    assert got == [["a.txt"]]                                          # замена кончилась — поиск прошёл
+
+
+def test_when_another_program_holds_the_index_the_window_is_not_kept_waiting(tmp_path, monkeypatch):
+    """Файл держит не окно, а другая программа: через SWAP_WAIT секунд отметка снимается — поиски не ждут
+    все остальные попытки замены."""
+    cfg = make(tmp_path, ["a.txt"])
+    index(cfg)
+    (tmp_path / "lib" / "b.txt").write_text("Резервуары. Новый документ b.txt.", encoding="utf-8")
+    mark, seen = swap_mark_path(load_settings(cfg)), []
+
+    def busy(src, dst):
+        seen.append(mark.exists())
+        raise PermissionError("файл занят другим процессом")
+    monkeypatch.setattr(ntd_index.os, "replace", busy)
+    monkeypatch.setattr(ntd_index, "SWAP_WAIT", 0)
+    monkeypatch.setattr(ntd_index.time, "sleep", lambda s: None)
+    with pytest.raises(NtdError, match="заменить им прежний не удалось"):
+        index(cfg, "--force")
+    assert seen[0] and not any(seen[1:]) and not mark.exists()
+
+
+def test_mark_left_by_an_interrupted_replacement_is_not_waited_for(tmp_path):
+    cfg = make(tmp_path, ["a.txt"])
+    index(cfg)
+    mark = swap_mark_path(load_settings(cfg))
+    mark.write_text("1", encoding="utf-8")
+    old = mark.stat().st_mtime - 3600
+    os.utime(mark, (old, old))
+    t0 = time.monotonic()
+    assert search(cfg) == ["a.txt"] and time.monotonic() - t0 < 5
+    index(cfg, "--force")                                              # следующая замена уберёт её сама
+    assert not mark.exists()
 
 
 def test_stopped_rebuild_keeps_the_old_index_and_continues_next_time(tmp_path, monkeypatch):
