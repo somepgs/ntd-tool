@@ -114,10 +114,12 @@ def main(argv=None) -> int:
                           djvulibre=st.djvulibre, copies=str(copies_dir(st)),   # DjVu, DOC: копия — рядом с индексом
                           word_timeout=st.word_timeout)
     maps = []
-    for label, p in zip(("старую", "новую"), paths):
-        print(f"Читаю {label} редакцию: {p.name}")
-        maps.append(clause_map(extract_document(p, opts)["chunks"]))
-    close_word()                                  # свой Word (если запускался для .doc) — закрыть
+    try:
+        for label, p in zip(("старую", "новую"), paths):
+            print(f"Читаю {label} редакцию: {p.name}")
+            maps.append(clause_map(extract_document(p, opts)["chunks"]))
+    finally:
+        close_word()                              # свой Word (если запускался для .doc) — закрыть
     old, new = maps
 
     same, changed = [], []

@@ -328,6 +328,17 @@ def test_word_script_gives_up_on_word_that_hangs(tmp_path, monkeypatch):
 
 
 @windows_only
+def test_word_script_gives_up_on_word_that_hangs_at_start():
+    """Word завис при запуске (окно активации, первый запуск): «Microsoft Word не запустился», без зависания."""
+    from ntd_formats import NeedProgram, WordSession
+    s = WordSession(5, factory="& { Start-Sleep -Seconds 600 }")
+    t0 = time.time()
+    with pytest.raises(NeedProgram, match=r"^Microsoft Word не запустился \(не ответил за 5 с\)"):
+        s.start()
+    assert time.time() - t0 < 90 and s.proc is None
+
+
+@windows_only
 def test_word_absent_on_this_machine_is_explained():
     """На машине автотестов GitHub Word нет: программа говорит об этом, а сценарий с настоящим Word.Application
     выполняется в PowerShell без ошибок синтаксиса и без зависания."""

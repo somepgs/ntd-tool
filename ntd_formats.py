@@ -853,7 +853,8 @@ WORD_FACTORY = "New-Object -ComObject Word.Application"
 
 # Сценарий PowerShell: свой экземпляр Word на всю индексацию. Строки запроса и ответа — латиницей (Base64 UTF-8):
 # русские и казахские пути не зависят от кодировки консоли. Запрос: «откуда<TAB>куда»; пустая строка — конец.
-# Ответ: READY <номера процессов своего Word> | NOWORD <Base64 причины> | POLICY <режим>; OK | ERR <код> <Base64>.
+# Ответ: BEFORE <номера процессов Word для программ до запуска своего>, затем READY <номера своего Word> |
+# NOWORD <Base64 причины> | POLICY <режим>; на файл — OK | ERR <код> <Base64>.
 WORD_SCRIPT = r"""
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
   'POLICY ' + $ExecutionContext.SessionState.LanguageMode; exit
@@ -862,8 +863,11 @@ $ErrorActionPreference = 'Stop'
 function Say([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
 function B64([string]$s) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }
 function UnB64([string]$s) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
-function Words { @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) }
+# Word, запущенный программой (COM), — с ключом /Automation; Word, который открыл человек, — без него
+function Words { @(Get-CimInstance Win32_Process -Filter "Name='WINWORD.EXE'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match '/Automation' } | ForEach-Object { [int]$_.ProcessId }) }
 $before = Words
+Say ('BEFORE ' + ($before -join ','))
 try {
   $word = __FACTORY__
   $word.Visible = $false
@@ -901,6 +905,27 @@ while ($true) {
 # Документ, который человек открыл двойным щелчком, мог попасть в этот Word: тогда Word не закрываем, а показываем
 try { if ($word.Documents.Count -eq 0) { $word.Quit(0) } else { $word.Visible = $true } } catch { }
 """
+
+
+_PASSWORD_HRESULT = -2146822880       # 0x800A1520 — ошибка Word 5408 «пароль неверный» (сверить на рабочем ПК)
+KILL_NEW_WORD = r"""
+$before = @(__BEFORE__)
+Get-CimInstance Win32_Process -Filter "Name='WINWORD.EXE'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match '/Automation' -and $before -notcontains [int]$_.ProcessId } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+"""
+
+
+def _kill_new_automation_word(before: list) -> None:
+    """Word не ответил при запуске (окно активации, первый запуск): закрыть Word, который запущен для программ
+    (/Automation) после снимка before, — то есть свой. Word, который открыл человек, не трогается."""
+    if os.name != "nt":
+        return
+    from ntd_window.windows import powershell
+    try:
+        powershell(KILL_NEW_WORD.replace("__BEFORE__", ",".join(str(int(x)) for x in before) or ""), timeout=60)
+    except Exception:
+        pass
 
 
 def find_word() -> str:
@@ -958,13 +983,23 @@ class WordSession:
             raise NeedProgram(WORD_START.format(detail=f"PowerShell не запустился: {e}"))
         self.lines = queue.Queue()
 
-        def pump(stream, put):
+        def pump(stream, put, text):
             for raw in iter(stream.readline, b""):
-                put(raw.decode("ascii", "replace").strip())
+                put(raw.decode("ascii", "replace").strip() if text else raw)
             put(None)
-        threading.Thread(target=pump, args=(self.proc.stdout, self.lines.put), daemon=True).start()
-        threading.Thread(target=pump, args=(self.proc.stderr, self.err.append), daemon=True).start()
-        word, _, rest = self._answer().partition(" ")
+        threading.Thread(target=pump, args=(self.proc.stdout, self.lines.put, True), daemon=True).start()
+        threading.Thread(target=pump, args=(self.proc.stderr, self.err.append, False), daemon=True).start()
+        before = None
+        try:
+            word, _, rest = self._answer().partition(" ")
+            if word == "BEFORE":
+                before = [int(x) for x in rest.split(",") if x.strip().isdigit()]
+                word, _, rest = self._answer().partition(" ")
+        except NtdError as e:               # PowerShell не ответил или завершился до ответа — Word «не запустился»
+            hung = str(e).startswith("Word не ответил")
+            if hung and before is not None:
+                _kill_new_automation_word(before)
+            raise NeedProgram(WORD_START.format(detail=f"не ответил за {self.timeout} с" if hung else self._why()))
         if word == "READY":
             self.pids = [int(x) for x in rest.split(",") if x.strip().isdigit()]
             return
@@ -974,8 +1009,19 @@ class WordSession:
         raise NeedProgram(WORD_START.format(detail=_unb64(rest)[:200] if word == "NOWORD" else self._why()))
 
     def _why(self) -> str:
-        from ntd_window.windows import ps_error
-        return ps_error("\n".join(x for x in self.err if x)) or "PowerShell завершился без ответа"
+        import time
+        from ntd_window.windows import _decode_any, ps_error
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for _ in range(50):                        # поток чтения ошибок дочитывает их после завершения процесса
+            if None in self.err:
+                break
+            time.sleep(0.02)
+        raw = b"".join(x for x in self.err if x)
+        return ps_error(_decode_any(raw)) or "PowerShell завершился без ответа"
 
     def _answer(self) -> str:
         import queue
@@ -1003,10 +1049,10 @@ class WordSession:
         word, _, rest = self._answer().partition(" ")
         if word == "OK":
             return
-        _code, _, msg = rest.partition(" ")
+        code, _, msg = rest.partition(" ")
         msg = _unb64(msg).strip()
         low = msg.lower()
-        if "парол" in low or "password" in low:
+        if code.strip() == str(_PASSWORD_HRESULT) or "парол" in low or "password" in low:
             raise NtdError(DOC_PASSWORD)
         raise NtdError(DOC_FAILED.format(detail=(msg or rest)[:200]))
 
@@ -1040,18 +1086,25 @@ class WordSession:
 
 
 _WORD: WordSession | None = None
+_WORD_BROKEN: list = []       # Word не запустился в этой индексации: остальные .doc — сразу в «Не прочитаны»
 _AT_EXIT: list = []
 
 
 def _word_session(timeout: int) -> WordSession:
     global _WORD
+    if _WORD_BROKEN:
+        raise NeedProgram(_WORD_BROKEN[0])
     if _WORD is None or not _WORD.alive():
         if not _AT_EXIT:
             import atexit
             _AT_EXIT.append(atexit.register(close_word))
         _WORD = None
         session = WordSession(timeout)
-        session.start()
+        try:
+            session.start()
+        except NeedProgram as e:
+            _WORD_BROKEN.append(str(e))
+            raise
         _WORD = session
     return _WORD
 
@@ -1059,6 +1112,7 @@ def _word_session(timeout: int) -> WordSession:
 def close_word() -> None:
     """Закрыть свой Word после индексации (ntd_index вызывает в конце; при выходе — ещё раз, на всякий случай)."""
     global _WORD
+    _WORD_BROKEN.clear()
     if _WORD is not None:
         _WORD.close()
         _WORD = None
@@ -1067,7 +1121,7 @@ def close_word() -> None:
 def doc_to_docx(path: Path, out: Path, timeout: int = WORD_TIMEOUT) -> None:
     """Копия .docx через Word: во временный файл рядом, затем на место целиком."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.stem + ".tmp.docx")
+    tmp = out.with_name(f"{out.stem}.{os.getpid()}.tmp.docx")     # своё имя: индексация и сравнение — не мешают
     tmp.unlink(missing_ok=True)
     try:
         _word_session(timeout).convert(path.resolve(), tmp.resolve())
@@ -1096,6 +1150,37 @@ def extract_doc(path: Path, opts, progress=None, extract_docx=None) -> dict:
         copy.unlink(missing_ok=True)                 # испорченную копию — заново в следующий раз
         raise NtdError(DOC_FAILED.format(detail=f"копия .docx не читается: {str(e)[:200]}"))
     res["copy"] = str(copy)
-    # номера автонумерации в копии — уже текст: предупреждение DOCX «автонумерация не извлекается» тут неверно
-    res["warnings"] = [DOC_COPY_NOTE] + [w for w in res["warnings"] if not w.startswith("DOCX: автонумерация")]
+    # номера автонумерации Word превратил в текст; где осталась автонумерация (например, в надписях), — предупреждение
+    # DOCX «автонумерация не извлекается» остаётся
+    keep = _has_auto_numbers(copy)
+    res["warnings"] = [DOC_COPY_NOTE] + [w for w in res["warnings"] if keep or not w.startswith("DOCX: автонумерация")]
     return res
+
+
+_NUM_ID_RE = re.compile(rb'<w:numId w:val="(\d+)"')
+_STYLE_RE = re.compile(rb'<w:style\b[^>]*w:styleId="([^"]+)"[^>]*>(.*?)</w:style>', re.S)
+_PARA_RE = re.compile(rb"<w:p\b.*?</w:p>", re.S)
+_PSTYLE_RE = re.compile(rb'<w:pStyle w:val="([^"]+)"')
+
+
+def _has_auto_numbers(docx_path: Path) -> bool:
+    """Есть ли в .docx абзацы с автонумерацией: свой номер списка (numId ≠ 0) или стиль с нумерацией без отмены.
+    Не прочитался — считаем, что есть (предупреждение лишним не бывает)."""
+    try:
+        with zipfile.ZipFile(docx_path) as z:
+            body = z.read("word/document.xml")
+            styles = z.read("word/styles.xml") if "word/styles.xml" in z.namelist() else b""
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return True
+    numbered = {m.group(1) for m in _STYLE_RE.finditer(styles)
+                if any(n != b"0" for n in _NUM_ID_RE.findall(m.group(2)))}
+    for p in _PARA_RE.finditer(body):
+        ids = _NUM_ID_RE.findall(p.group(0))
+        if ids:
+            if any(n != b"0" for n in ids):
+                return True
+            continue
+        st = _PSTYLE_RE.search(p.group(0))
+        if st and st.group(1) in numbered:
+            return True
+    return False

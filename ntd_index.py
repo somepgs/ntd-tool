@@ -44,7 +44,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
+from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path, pdf_file,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
 from ntd_formats import (COPIES_DIR, DJVU_EXTS, DOC_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM,
@@ -947,7 +947,7 @@ def main(argv=None) -> int:
     # Отпечатки файлов (SHA-256) — ключ строки реестра (ADR 0011): только у новых и изменённых файлов
     fp_done, fp_errors = update_fingerprints(con, files, prune=not args.only)
     known = {path_key(r["path"]): r
-             for r in con.execute("SELECT id, path, root, relpath, size, mtime, copy FROM docs")}
+             for r in con.execute("SELECT id, path, root, relpath, size, mtime, ext, copy FROM docs")}
     failed = {path_key(r["path"]): r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
     todo, skipped_failed, moved = [], [], 0
     for root, p in files:
@@ -962,7 +962,7 @@ def main(argv=None) -> int:
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
         elif (force or args.ocr_all or k is None or k["size"] != s.st_size
               or k["mtime"] != int(s.st_mtime)
-              or (k["copy"] and not Path(k["copy"]).is_file())):   # копии для чтения нет (папку индекса перенесли)
+              or (pdf_file(k) and not Path(pdf_file(k)).is_file())):   # нет PDF-копии DjVu (папку индекса перенесли)
             todo.append((root, p, s.st_size, int(s.st_mtime)))
         if k is not None and (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
             moved += (path_key(k["root"]), k["relpath"].lower()) != (path_key(root), rel.lower())
