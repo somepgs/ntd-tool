@@ -2,7 +2,7 @@
    Вкладка «Поиск»: список найденного, просмотр фрагмента и действия с ним. */
 import { $, $$, api, busy, copyText, esc, plural, S, toast, withToken } from "./core.js";
 import { doSearch, lastSearchBody, updateHash } from "./search.js";
-import { EXAMPLES, fillDocSelect, recent, setSeg } from "./search-form.js";
+import { EXAMPLES, fillDocSelect, moreOf, paintMore, queryLabel, recent, setSeg } from "./search-form.js";
 import { allSections, paintSections, saveSectionChoice, searchedSectionNames, setSections } from "./sections.js";
 
 function statusShort(s) { return s.level === "unknown" ? "статус не проверен" : s.text; }
@@ -62,6 +62,11 @@ function planHTML() {
   const edit = p.parsed
     ? ` <button type="button" class="link" data-act="edit-plan" title="Перенести разбор в строку поиска и поля, дальше — без разбора фразы">Изменить</button>` : "";
   return `<span class="rplan">${esc(t)}${keep}${edit}</span>`;
+}
+
+// «Искал: все слова: склад; без слов: жилой.» — запрос со знаками или «Ещё условиями» словами (спецификация 02, 02.0)
+function searchedHTML() {
+  return S.searchedLine ? `<span class="rplan rsearched">${esc(S.searchedLine)}</span>` : "";
 }
 
 // Кнопки строки «Понял так»: вернуть убранные слова; перенести разбор в поля и искать без разбора.
@@ -129,9 +134,10 @@ export function renderHits() {
       S.absent.join(", ") + "."
     : "";
   if (!n) {
-    rsum.innerHTML = planHTML() + esc((scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
+    rsum.innerHTML = planHTML() + searchedHTML() +
+      esc((scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
       (S.note ? " " + S.note : "") + (absent ? " " + absent : ""));
-    ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, начало слова со звёздочкой (<code>молниезащит*</code>) или сбросьте фильтры.` +
+    ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, «Слова по началу» в «Ещё условиях» или сбросьте фильтры.` +
       (scoped ? `<span class="nohits-all">Искали только в выбранных разделах. <button type="button" data-act="search-all">Искать во всей библиотеке</button></span>` : "") +
       `</li>`;
     return;
@@ -150,7 +156,7 @@ export function renderHits() {
     (S.limited ? ". Показаны лучшие — уточните запрос, чтобы увидеть остальные." : "");
   const more = [S.note, absent].filter(Boolean).join(" ");
   const exp = expansionsText(S.expansions || []);
-  rsum.innerHTML = planHTML() + esc(found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "")) +
+  rsum.innerHTML = planHTML() + searchedHTML() + esc(found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "")) +
     (exp ? `<span class="rexp">${esc(exp)}</span>` : "") + viewHTML();
   const manySections = allSections().length > 1;
   ul.innerHTML = S.hits.map((h, i) => {
@@ -228,7 +234,7 @@ function renderGroups(ul, rsum, scoped, absent) {
     (S.limited ? `. Показаны первые ${S.limit || n} — уточните запрос, чтобы увидеть остальные` : "") + ".";
   const more = [S.note, absent].filter(Boolean).join(" ");
   const exp = expansionsText(S.expansions || []);
-  rsum.innerHTML = planHTML() + esc(found + (more ? " " + more : "")) +
+  rsum.innerHTML = planHTML() + searchedHTML() + esc(found + (more ? " " + more : "")) +
     (S.graded ? `<span class="rlevels">Уровни: ${esc(levelCounts(total))}</span>` : "") +
     (exp ? `<span class="rexp">${esc(exp)}</span>` : "") + viewHTML();
   const top = S.graded && S.levels === "top";
@@ -313,8 +319,10 @@ export function renderPreviewEmpty() {
     p.innerHTML = `<p class="pempty">Здесь будет участок страницы оригинала и пункт целиком.</p>`;
     return;
   }
-  const chip = (x) => `<button type="button" class="chip" data-q="${esc(x.q)}" data-mode="${x.mode}">${esc(x.q)}</button>`;
-  const rec = recent();
+  const all = [...EXAMPLES, ...recent()];
+  const chip = (x) => `<button type="button" class="chip" data-k="${all.indexOf(x)}"` +
+    (x.mode === "re" ? ` title="Режим «Шаблон»"` : "") + `>${esc(queryLabel(x))}</button>`;
+  const rec = all.slice(EXAMPLES.length);
   p.innerHTML = `<div class="empty">
     <h2>Найдите пункт нормы</h2>
     <p>Ищутся все формы слова: «склад» найдёт и «склада», и «складов». Выберите результат слева — здесь появится участок страницы оригинала с выделенными словами. По нему сверяйте цитату.</p>
@@ -322,9 +330,12 @@ export function renderPreviewEmpty() {
     ${rec.length ? `<div class="chips-h">Недавние запросы</div><div class="chips">${rec.map(chip).join("")}</div>` : ""}
   </div>`;
   $$(".chip", p).forEach((b) => b.addEventListener("click", () => {
-    $("#q").value = b.dataset.q;
-    S.mode = b.dataset.mode === "re" ? "re" : "words";
+    const x = all[Number(b.dataset.k)];
+    $("#q").value = x.q;
+    S.mode = x.mode === "re" ? "re" : "words";
     setSeg("mode", S.mode);
+    S.more = moreOf(x.m);              // условия «Ещё условия» примера или недавнего запроса
+    paintMore();
     doSearch();
   }));
 }
@@ -336,8 +347,10 @@ function renderPreview(h) {
   const st = h.status;
   const stSub = [st.date, st.from].filter(Boolean).join(", ") || (st.level === "unknown" ? "впишите в реестр" : "");
   const imgs = (h.images || []).map((pg, k) => {
-    const words = S.phrase && S.phrase.parsed ? S.phrase.subject : S.lastQ.q;   // без служебных слов фразы
-    const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(words)}&mode=${S.lastQ.mode}`);
+    // искомые слова — без служебных слов фразы, с «Ещё условиями»; в режиме «Шаблон» — шаблон и слова условий
+    const re = S.lastQ.mode === "re";
+    const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(re ? S.lastQ.q : S.words)}` +
+      `&mode=${S.lastQ.mode}` + (re && S.words ? `&w=${encodeURIComponent(S.words)}` : ""));
     const cap = h.kind === "ocr"
       ? `Оригинал, стр. ${pg}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
       : `Оригинал, стр. ${pg}. Найденные слова выделены маркером.`;

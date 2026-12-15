@@ -585,6 +585,7 @@ class Query:
     errors: list = field(default_factory=list)
     terms: list = field(default_factory=list)      # [(слово, (основы…))] понятия — для мягкого совпадения
     plain: bool = True                             # только простые слова: без кавычек, ИЛИ, -слова, слова*
+    parts: list = field(default_factory=list)      # [(вид, [слова])] — для строки «Искал:» (02.0)
 
     def is_empty(self) -> bool:
         return not (self.fts or self.regex or self.clause)
@@ -592,6 +593,71 @@ class Query:
 
 _TOKEN_RE = re.compile(r'[^\s"]+:"[^"]*"|"[^"]*"|\S+')
 _OR_WORDS = {"или", "or", "|"}
+QUOTE_ERROR = ("В запросе непарная кавычка. Точную фразу заключите в кавычки с двух сторон: \"категория помещения\" "
+               "— или впишите её без кавычек в поле «Точная фраза» (кнопка «Ещё условия»).")
+
+# Строка «Искал:» (спецификация 02, 02.0): запрос со знаками или полями «Ещё условия» — обычными словами
+WORDS, PHRASE, ANY, PREFIX, NOT, DOC, CLAUSE = "words", "phrase", "any", "prefix", "not", "doc", "clause"
+PART_NAMES = {WORDS: "все слова", PHRASE: "точная фраза", ANY: "любое из слов",
+              PREFIX: "слова, которые начинаются на", NOT: "без слов", DOC: "документ", CLAUSE: "пункт"}
+_PART_ORDER = (WORDS, PHRASE, ANY, PREFIX, NOT, DOC, CLAUSE)
+_FIELD_WORD_RE = re.compile(r"\w+(?:-\w+)*")
+
+
+def _shown(tok: str) -> tuple:
+    """Слово запроса → (вид, как показать): «"категория помещения"» → (phrase, «категория помещения»)."""
+    t = tok[1:] if tok.startswith("-") and len(tok) > 1 else tok
+    if len(t) >= 2 and t.startswith('"') and t.endswith('"'):
+        return PHRASE, "«" + " ".join(WORD_RE.findall(t)) + "»"
+    if t.endswith("*"):
+        return PREFIX, t.rstrip("*").strip(".,;:!?()«»") + "…"
+    return WORDS, t.strip(".,;:!?()«»")
+
+
+def searched_text(q) -> str:
+    """
+    «Искал: все слова: склад; точная фраза: «категория помещения»; без слов: жилой.» — для запроса со знаками
+    (кавычки, ИЛИ, -слово, слово*, док:, п:) или полями «Ещё условия». У запроса из одних слов строка не нужна
+    (пусто): его разбор показывает «Понял так».
+    """
+    if all(kind == WORDS for kind, _w in q.parts):
+        return ""
+    by = {}
+    for kind, words in q.parts:
+        if kind == ANY:
+            by.setdefault(ANY, []).append(", ".join(words))
+        else:
+            by.setdefault(kind, []).extend(words)
+    out = []
+    for kind in _PART_ORDER:
+        if kind == ANY:
+            out += [f"{PART_NAMES[ANY]}: {x}" for x in by.get(ANY, [])]
+        elif by.get(kind):
+            out.append(f"{PART_NAMES[kind]}: " + ", ".join(by[kind]))
+    return "Искал: " + "; ".join(out) + "." if out else ""
+
+
+def compose_query(text: str = "", phrase: str = "", any_words: str = "", exclude: str = "",
+                  prefix: bool = False) -> str:
+    """
+    Поля «Ещё условия» (спецификация 02, 02.0) → тот же запрос, что знаками: точная фраза — в кавычках, любое
+    из слов — через ИЛИ, без слов — с минусом, «Слова по началу» — звёздочка у каждого слова строки и поля
+    «Любое из слов». Из полей берутся только слова: знаки в них ничего не значат.
+    """
+    out = []
+    for tok in _TOKEN_RE.findall(text or ""):
+        low = tok.lower()
+        plain_word = (prefix and not tok.startswith(("-", '"')) and ":" not in tok and low not in _OR_WORDS
+                      and not tok.endswith("*") and WORD_RE.search(tok))
+        out.append(tok + "*" if plain_word else tok)
+    ph = _FIELD_WORD_RE.findall(phrase or "")
+    if ph:
+        out.append('"' + " ".join(ph) + '"')
+    anyw = [w + ("*" if prefix else "") for w in _FIELD_WORD_RE.findall(any_words or "")]
+    if anyw:
+        out.append(" ИЛИ ".join(anyw))
+    out += ["-" + w for w in _FIELD_WORD_RE.findall(exclude or "")]
+    return " ".join(out)
 
 
 def _term_to_fts(tok: str, q: Query):
@@ -632,7 +698,11 @@ def parse_query(text: str = "", regex: str | None = None, doc: str | None = None
     if m:
         regex = m.group(1).strip()
         s = ""
+    if s.count('"') % 2:
+        q.errors.append(QUOTE_ERROR)
+        return q
     groups, negs, pending_or = [], [], False
+    gshow, nshow = [], []                # что показать в строке «Искал:» — по группам и исключениям
     for tok in _TOKEN_RE.findall(s):
         low = tok.lower()
         if low in _OR_WORDS:
@@ -640,9 +710,11 @@ def parse_query(text: str = "", regex: str | None = None, doc: str | None = None
             continue
         if low.startswith(("док:", "doc:")):
             q.doc_filter = tok.split(":", 1)[1].strip().strip('"')
+            q.parts.append((DOC, [f"«{q.doc_filter}»"]))
             continue
         if low.startswith(("п:", "пункт:", "cl:")):
             q.clause = tok.split(":", 1)[1].strip().strip('"').rstrip(".")
+            q.parts.append((CLAUSE, [q.clause]))
             continue
         neg = tok.startswith("-") and len(tok) > 1
         if neg:
@@ -651,13 +723,17 @@ def parse_query(text: str = "", regex: str | None = None, doc: str | None = None
         if not expr:
             continue
         simple = not neg and not tok.startswith('"') and not tok.endswith("*")
+        show = _shown(tok)
         if neg:
             negs.append(expr)
+            nshow.append(show)
         elif pending_or and groups:
             groups[-1].append(expr)
+            gshow[-1].append(show)
             q.plain = False
         else:
             groups.append([expr])
+            gshow.append([show])
         if simple:              # слово или слова через дефис («горюче-смазочных») — одно понятие
             stems = tuple(norm_token(w) for w in WORD_RE.findall(tok))
             if all(stems != st for _, st in q.terms):
@@ -665,17 +741,24 @@ def parse_query(text: str = "", regex: str | None = None, doc: str | None = None
         else:
             q.plain = False
         pending_or = False
+    for g in gshow:
+        kind = ANY if len(g) > 1 else g[0][0]
+        q.parts.append((kind, [x[1] for x in g]))
+    if nshow:
+        q.parts.append((NOT, [x[1] for x in nshow]))
     if groups:
         q.fts = " AND ".join(g[0] if len(g) == 1 else "(" + " OR ".join(g) + ")" for g in groups)
         if negs:
             q.fts += " NOT " + (negs[0] if len(negs) == 1 else "(" + " OR ".join(negs) + ")")
     elif negs:
-        q.errors.append("Запрос не может состоять только из исключений (-слово). Добавьте искомые слова.")
+        q.errors.append("Запрос не может состоять только из исключений («-слово» или поле «Без слов»). Добавьте, что "
+                        "найти: слова в строку поиска или фразу в поле «Точная фраза».")
     if regex:
         try:
             q.regex = re.compile(regex, re.I)
         except re.error as e:
-            q.errors.append(f"Ошибка в регулярном выражении: {e}")
+            q.errors.append(f"Ошибка в регулярном выражении: {e}. Проверьте скобки и знаки; чтобы искать слова, "
+                            "а не шаблон, переключите режим на «Слова» и задайте условия полями «Ещё условия».")
     return q
 
 

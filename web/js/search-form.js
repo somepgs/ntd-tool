@@ -6,24 +6,86 @@ import { clearResults, doSearch, searchEverywhere, updateHash } from "./search.j
 import { activeSections, allSections, onSectionClick, paintSections, sectionsRowHTML } from "./sections.js";
 import { loadDocs } from "./state.js";
 
+// Примеры: m — условия «Ещё условия» (спецификация 02, 02.0) — то же, что знаками, но без знаков
 export const EXAMPLES = [
   { q: "противопожарное расстояние резервуар", mode: "words" },
   { q: "найди все пункты, где упоминается склад нефтепродуктов", mode: "words" },
-  { q: "\"категория помещения\"", mode: "words" },
-  { q: "молниезащит* заземлени*", mode: "words" },
-  { q: "склад ИЛИ хранилище -жилой", mode: "words" },
+  { q: "", mode: "words", m: { ph: "категория помещения" } },
+  { q: "молниезащит заземлени", mode: "words", m: { pre: true } },
+  { q: "", mode: "words", m: { any: "склад хранилище", ex: "жилой" } },
   { q: "не менее\\s+\\d+(,\\d+)?\\s*м\\b", mode: "re" },
 ];
+
+const NO_MORE = { ph: "", any: "", ex: "", pre: false };
+export function moreOf(x) { return { ...NO_MORE, ...(x || {}) }; }
+
+// Подпись примера или недавнего запроса: строка поиска и условия «Ещё условия» словами
+export function queryLabel(x) {
+  const m = moreOf(x.m);
+  const words = (t) => (t.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu) || []);
+  const parts = [];
+  const start = (w) => (/[\p{L}\p{N}]$/u.test(w) ? w + "…" : w);     // «Слова по началу»: «молниезащит…»
+  if (x.q) parts.push(m.pre && x.mode !== "re" ? x.q.split(/\s+/).map(start).join(" ") : x.q);
+  if (m.ph) parts.push(`«${words(m.ph).join(" ")}»`);
+  if (m.any) parts.push(words(m.any).map((w) => w + (m.pre ? "…" : "")).join(" или "));
+  if (m.ex) parts.push("без: " + words(m.ex).join(", "));
+  return parts.join(" · ") || x.q;
+}
 
 export function recent() {
   try { return JSON.parse(localStorage.getItem("ntd.recent") || "[]"); } catch (e) { return []; }
 }
-export function remember(q, mode) {
+export function remember(q, mode, m) {
   try {
-    const list = recent().filter((x) => !(x.q === q && x.mode === mode));
-    list.unshift({ q, mode });
+    const key = (x) => JSON.stringify([x.q, x.mode, moreOf(x.m)]);
+    const item = { q, mode, m: moreOf(m) };
+    const list = recent().filter((x) => key(x) !== key(item));
+    list.unshift(item);
     localStorage.setItem("ntd.recent", JSON.stringify(list.slice(0, 12)));
   } catch (e) { /* память браузера недоступна — не страшно */ }
+}
+
+// ---------- «Ещё условия» (спецификация 02, 02.0) ----------
+// Сколько условий задано (на кнопке «Ещё условия»): поля, «Слова по началу», «Все слова обязательно»
+export function moreCount(m = S.more) {
+  return [m.ph, m.any, m.ex].filter((v) => v && v.trim()).length + (m.pre ? 1 : 0) + (S.allWords ? 1 : 0);
+}
+// Есть ли в «Ещё условиях» слова: тогда искать можно и с пустой строкой поиска (одни «Без слов» — программа
+// объяснит, что нужно добавить искомые слова)
+export function moreWords(m = S.more) {
+  return [m.ph, m.any, m.ex].some((v) => v && v.trim());
+}
+
+// Поля → S.more (при поиске)
+export function readMore() {
+  const m = formMore();
+  S.more = { ph: m.ph.trim(), any: m.any.trim(), ex: m.ex.trim(), pre: m.pre };
+}
+
+// S.more → поля и кнопка; блок открыт, если в нём что-то задано (open — открыть в любом случае)
+export function paintMore(open = false) {
+  if (!$("#more")) return;
+  $("#fphrase").value = S.more.ph; $("#fany").value = S.more.any; $("#fexcl").value = S.more.ex;
+  $("#fpre").checked = S.more.pre; $("#fall").checked = S.allWords;
+  countMore();
+  if (open || moreCount() || moreWords(formMore())) showMore(true);
+}
+
+function formMore() {
+  return { ph: $("#fphrase").value, any: $("#fany").value, ex: $("#fexcl").value, pre: $("#fpre").checked };
+}
+
+// Число на кнопке — по тому, что сейчас в полях
+function countMore() {
+  const n = moreCount(formMore());
+  const b = $("#moreBtn");
+  b.textContent = n ? `Ещё условия · ${n}` : "Ещё условия";
+  b.classList.toggle("on", n > 0);
+}
+
+function showMore(on) {
+  $("#more").hidden = !on;
+  $("#moreBtn").setAttribute("aria-expanded", String(on));
 }
 
 export function searchHTML() {
@@ -37,8 +99,17 @@ export function searchHTML() {
       <button type="button" role="radio" data-v="re" aria-checked="false" title="Регулярное выражение: числа, размеры, шаблоны">Шаблон</button>
     </div>
     <button class="primary" type="submit">Найти</button>
+    <button type="button" id="moreBtn" aria-expanded="false" aria-controls="more" title="Точная фраза, любое из слов, без слов, слова по началу — без знаков">Ещё условия</button>
     <button type="button" id="helpBtn" aria-expanded="false" aria-controls="help">Как искать</button>
   </form>
+  <div class="more" id="more" hidden>
+    <label>Точная фраза <input id="fphrase" spellcheck="false" placeholder="например: категория помещения" title="Слова подряд, именно в таком порядке"></label>
+    <label>Любое из слов <input id="fany" spellcheck="false" placeholder="например: склад хранилище" title="Достаточно одного из этих слов"></label>
+    <label>Без слов <input id="fexcl" spellcheck="false" placeholder="например: жилой" title="Не показывать пункты, где есть хотя бы одно из этих слов"></label>
+    <label title="Слова строки поиска и поля «Любое из слов» — как начало слова: «молниезащит» найдёт «молниезащита», «молниезащитный»"><input type="checkbox" id="fpre"> Слова по началу</label>
+    <label title="Без пунктов, где есть не все слова запроса"><input type="checkbox" id="fall"> Все слова обязательно</label>
+    <span class="more-note">Условия складываются со строкой поиска: найденный пункт подходит ко всем. Enter — искать.</span>
+  </div>
   <div id="where"></div>
   <div class="filters">
     <label>Документ <select id="fdoc"><option value="">Все документы</option></select></label>
@@ -50,20 +121,24 @@ export function searchHTML() {
     </div>
     <label>Пункт <input id="fclause" size="9" placeholder="4.2.3"></label>
     <label title="Не искать служебные слова («найди», «нормы», «точные ссылки»); «в ПУЭ», «п. 7.4», «в разделе …» — фильтры"><input type="checkbox" id="fsmart" checked> Понимать фразу</label>
-    <label title="Без пунктов, где есть не все слова запроса"><input type="checkbox" id="fall"> Все слова обязательно</label>
     <label title="Не искать сокращения, равнозначные и связанные слова из словаря поиска"><input type="checkbox" id="fsyn"> Без синонимов</label>
     <button type="button" class="link" id="fclear">Сбросить фильтры</button>
   </div>
   <div class="help" id="help" hidden>
     <table>
-      <tr><td><code>склад резервуар</code></td><td>сначала пункты со всеми словами, ниже — где есть не все слова (галочка «Все слова обязательно» оставит только первые); окончания и форма слова не важны («люди» найдёт и «человек»)</td></tr>
+      <tr><td><code>склад резервуар</code></td><td>сначала пункты со всеми словами, ниже — где есть не все слова («Все слова обязательно» в «Ещё условиях» оставит только первые); окончания и форма слова не важны («люди» найдёт и «человек»)</td></tr>
       <tr><td><code>найди нормы, где упоминается склад ГСМ в ПУЭ</code></td><td>фраза (галочка «Понимать фразу»): «найди», «нормы», «где упоминается» не ищутся; «в ПУЭ», «п. 7.4», «в разделе …» — фильтры; «требования», «правила» — желательно, но не обязательно. Как поняла программа — в строке «Понял так»</td></tr>
       <tr><td>Все места по документам</td><td>найденное по документам; у места — уровень: «упоминается» (предмет в тексте пункта, слова понятия рядом), «в заголовке» (часть слов — в заголовке над пунктом), «по связанному слову» (из словаря поиска), «не все слова или не рядом»; уровни 3–4 — проверить, касается ли вашего вопроса. «Только упоминания» — уровни 1–2. «Лучшие совпадения» — список по убыванию оценки</td></tr>
+      <tr><td>Ещё условия</td><td>«Точная фраза» — слова подряд; «Любое из слов» — достаточно одного; «Без слов» — без пунктов с этими словами; «Слова по началу» — «молниезащит» найдёт «молниезащита» и «молниезащитный». Условия складываются со строкой поиска; над результатами — строка «Искал:», как программа поняла условия</td></tr>
+      <tr><td>Пункт</td><td>пункт с этим номером и его подпункты</td></tr>
+    </table>
+    <p class="help-h">Для опытных — то же знаками в строке поиска (и в терминале)</p>
+    <table>
       <tr><td><code>"категория помещения"</code></td><td>точная фраза</td></tr>
       <tr><td><code>склад ИЛИ хранилище</code></td><td>любое из слов</td></tr>
       <tr><td><code>молниезащита -здание</code></td><td>без пунктов со словом «здание»</td></tr>
       <tr><td><code>молниезащит*</code></td><td>слова, которые так начинаются</td></tr>
-      <tr><td><code>п:4.2.3</code></td><td>пункт с этим номером и его подпункты (или поле «Пункт»)</td></tr>
+      <tr><td><code>п:4.2.3</code></td><td>пункт с этим номером и его подпункты</td></tr>
     </table>
     <p>Режим «Шаблон» — регулярное выражение для чисел и размеров: <code>не менее\\s+\\d+(,\\d+)?\\s*м\\b</code> найдёт «не менее 50 м» и «не менее 1,5 м». <code>\\d</code> — цифра, <code>\\s</code> — пробел, <code>+</code> — один раз или больше, <code>?</code> — может не быть, <code>(а|б)</code> — или.</p>
     <p>«Где искать» — разделы библиотеки (папки первого уровня в папке с нормативами): отметьте нужные, «Все» — вся библиотека. Выбор запоминается и действует на все виды поиска.</p>
@@ -115,11 +190,20 @@ export function drawWhere() {
 
 export function bindSearch() {
   $("#qform").addEventListener("submit", (e) => { e.preventDefault(); doSearch(); });
+  $("#moreBtn").addEventListener("click", () => {
+    showMore($("#more").hidden);
+    if (!$("#more").hidden) $("#fphrase").focus();
+  });
+  $("#more").addEventListener("input", countMore);
+  $("#more").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.matches("input:not([type=checkbox])")) { e.preventDefault(); doSearch(); }
+  });
+  $("#fpre").addEventListener("change", (e) => { S.more.pre = e.target.checked; if (S.searched) doSearch(); });
   $("#where").addEventListener("click", async (e) => {
     if (!onSectionClick(e)) return;
     paintSections($("#where"));
     await fillDocSelect();
-    if (S.searched && ($("#q").value.trim() || $("#fclause").value.trim())) doSearch();
+    if (S.searched && ($("#q").value.trim() || $("#fclause").value.trim() || moreWords())) doSearch();
     else if (S.searched) clearResults();
     else updateHash();
   });
@@ -138,15 +222,22 @@ export function bindSearch() {
     if (S.searched) doSearch();
   });
   $("#fdoc").addEventListener("change", (e) => { S.docId = e.target.value; if (S.searched) doSearch(); });
-  $("#fall").addEventListener("change", (e) => { S.allWords = e.target.checked; if (S.searched) doSearch(); });
+  $("#fall").addEventListener("change", (e) => {
+    S.allWords = e.target.checked;
+    countMore();
+    if (S.searched) doSearch();
+  });
   $("#fsyn").addEventListener("change", (e) => { S.noSyn = e.target.checked; if (S.searched) doSearch(); });
   $("#fsmart").addEventListener("change", (e) => { S.smart = e.target.checked; S.keep = []; if (S.searched) doSearch(); });
   $("#fclear").addEventListener("click", () => {
     S.docId = ""; S.kind = ""; S.clause = ""; S.allWords = false; S.noSyn = false; S.smart = true; S.keep = [];
-    $("#fdoc").value = ""; $("#fclause").value = ""; $("#fall").checked = false; $("#fsyn").checked = false;
+    S.more = moreOf();
+    $("#fdoc").value = ""; $("#fclause").value = ""; $("#fsyn").checked = false;
     $("#fsmart").checked = true;
     setSeg("kind", "");
+    paintMore();
     if (S.searched && $("#q").value.trim()) doSearch();
+    else if (S.searched) clearResults();
   });
   $("#helpBtn").addEventListener("click", (e) => {
     const h = $("#help");

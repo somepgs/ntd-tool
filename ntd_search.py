@@ -37,10 +37,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, WORD_RE, NtdError, Query,
-                        connect_db, doc_labels, highlight_ranges, list_sections, load_settings, make_snippet,
-                        match_sections, norm_token, now_human, now_stamp, open_file, parse_query, path_key, pdf_link,
-                        read_registry, safe_filename, section_doc_ids, section_label, section_names, sentence_bounds,
-                        setup_console, spans_list, status_info, stem_text, token_matcher)
+                        compose_query, connect_db, doc_labels, highlight_ranges, list_sections, load_settings,
+                        make_snippet, match_sections, norm_token, now_human, now_stamp, open_file, parse_query,
+                        path_key, pdf_link, read_registry, safe_filename, searched_text, section_doc_ids,
+                        section_label, section_names, sentence_bounds, setup_console, spans_list, status_info,
+                        stem_text, token_matcher)
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
 
@@ -457,6 +458,11 @@ class SearchRequest:
     smart: bool = True                  # «Понимать фразу» (спецификация 11, 11.1); False — искать как написано
     keep: list = field(default_factory=list)   # служебные слова, которые человек вернул («вернуть»)
     answer: str = BEST                  # LIST — «Все места по документам» (11.5): не меньше LIST_LIMIT мест
+    # «Ещё условия» (спецификация 02, 02.0): поля окна → тот же запрос, что знаками (compose_query)
+    phrase: str = ""                    # «Точная фраза» — как "…" в строке
+    any_words: str = ""                 # «Любое из слов» — как ИЛИ
+    exclude: str = ""                   # «Без слов» — как -слово
+    prefix: bool = False                # «Слова по началу» — как слово* у слов строки и поля «Любое из слов»
 
 
 @dataclass
@@ -491,6 +497,8 @@ class SearchResult:
     phrase: dict | None = None                  # разбор фразы для «Понял так» (11.1; Phrase.to_dict)
     groups: list = field(default_factory=list)  # места по документам (11.5)
     graded: bool = False                        # уровни мест осмыслены (запрос из простых слов, 11.5)
+    searched: str = ""                          # «Искал: …» — запрос со знаками или полями словами (02.0)
+    words: str = ""                             # искомые слова (со знаками) — для подсветки на картинке страницы
 
     @property
     def docs(self) -> int:
@@ -555,8 +563,12 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
             text = phrase.required
             doc, clause = doc or phrase.doc or None, clause or phrase.clause or None
             wanted = wanted or ([phrase.section] if phrase.section else [])
+    fields = (req.phrase, req.any_words, req.exclude, req.prefix)
+    shown = phrase.subject if phrase is not None and phrase.parsed else text
+    text = compose_query(text, *fields)          # условия полей и строки складываются (02.0)
     q = parse_query(text, regex=req.regex or None, doc=doc, clause=clause)
-    res = SearchResult(query=q, phrase=phrase.to_dict() if phrase else None)
+    res = SearchResult(query=q, phrase=phrase.to_dict() if phrase else None, searched=searched_text(q),
+                       words=compose_query(shown, *fields))
     if res.phrase is not None:          # для кнопки «Изменить» окна: документ из фразы → поле «Документ»
         res.phrase["doc_ids"] = (doc_ids_for(con, phrase.doc) or []) if phrase.parsed and phrase.doc else []
     if q.errors:
@@ -611,7 +623,8 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
         grade_hits(con, plan, concepts(plan, phrase) if plan is not None else [], rows, st.near)
         res.graded = plan is not None
     except sqlite3.OperationalError as e:
-        res.errors = [f"Запрос не разобран ({e}). Проверьте кавычки и знаки."]
+        res.errors = [f"Запрос не разобран ({e}). Проверьте кавычки и знаки или задайте то же полями «Ещё условия»: "
+                      "«Точная фраза», «Любое из слов», «Без слов»."]
         return res
     reg = read_registry(st) if reg is None else reg
     sec_of = {i: {"key": s["key"], "name": s["name"]} for s in sections for i in s["ids"]}
@@ -867,8 +880,9 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     else:
         parts.append("<div class='box'>Ничего не найдено. Попробуйте меньше слов, другое слово или "
                      "окончание со звёздочкой (молниезащит*).</div>")
-    if understood_text(res.phrase):
-        parts.append(f"<div class='box'>{html.escape(understood_text(res.phrase))}</div>")
+    for t in (understood_text(res.phrase), res.searched):
+        if t:
+            parts.append(f"<div class='box'>{html.escape(t)}</div>")
     if res.absent:
         parts.append(f"<div class='box'>{html.escape(absent_text(res.absent))}</div>")
     if res.expansions:
@@ -940,6 +954,14 @@ def doc_title(g) -> str:
     return g["label"] + (f" · {g['sub']}" if g["sub"] else "")
 
 
+def query_line(req: SearchRequest) -> str:
+    """Запрос одной строкой — для «Запрос:» в выгрузках окна: строка поиска с условиями полей «Ещё условия»
+    (знаками, как их набрать в терминале), шаблон, иначе пункт."""
+    words = compose_query(req.text, req.phrase, req.any_words, req.exclude, req.prefix)
+    line = " ".join(x for x in (words, f"re: {req.regex}" if req.regex else "") if x)
+    return (line or (f"п. {req.clause}" if req.clause else "")).strip()
+
+
 def places_subject(res: SearchResult, query_text: str) -> str:
     """Предмет поиска — для имени файла выгрузки: фраза без служебных слов, иначе запрос как есть."""
     ph = res.phrase or {}
@@ -974,8 +996,7 @@ def group_line(g, graded: bool) -> str:
 def places_text(res: SearchResult, query_text: str) -> str:
     """«Копировать список» (11.5): по документам — место, уровень и чем найдено, цитата; «сверить с оригиналом»."""
     lines = [f"Запрос: {query_text}"]
-    if understood_text(res.phrase):
-        lines.append(understood_text(res.phrase))
+    lines += [t for t in (understood_text(res.phrase), res.searched) if t]
     lines.append(found_text(res) + ".")
     if levels_text(res):
         lines.append(levels_text(res) + ".")
@@ -1020,6 +1041,7 @@ def places_xlsx(res: SearchResult, st, query_text: str) -> Path:
     ws.auto_filter.ref = ws.dimensions
     info = wb.create_sheet("О выгрузке")
     for row in (["Запрос", query_text], ["Как понята фраза", understood_text(res.phrase) or "—"],
+                ["Искал", res.searched[len("Искал: "):] if res.searched else "—"],
                 ["Найдено", found_text(res)], ["Уровни", levels_text(res)[len("Уровни: "):] or "—"],
                 ["Словарь поиска", expansions_text(res.expansions) if res.expansions else "—"], ["Дата", now_human()], ["Важно", PLACES_NOTE],
                 ["Уровни 3–4", f"{GRADE_NAMES[3]}, {GRADE_NAMES[4]}: {CHECK_NOTE}."]):
@@ -1049,8 +1071,8 @@ def build_places_html(res: SearchResult, query_text: str, st, with_images: bool 
                  f"документам.</b> {html.escape(PLACES_NOTE)} Места уровней 3–4 — "
                  f"{html.escape(CHECK_NOTE)}. Фрагменты с пометкой <b>OCR</b> распознаны с картинки и могут "
                  "содержать ошибки.</div>")
-    for t in (understood_text(res.phrase), found_text(res) + ". " + levels_text(res), absent_text(res.absent),
-              expansions_text(res.expansions)):
+    for t in (understood_text(res.phrase), res.searched, found_text(res) + ". " + levels_text(res),
+              absent_text(res.absent), expansions_text(res.expansions)):
         if t.strip(". "):
             parts.append(f"<div class='box'>{html.escape(t)}</div>")
     if res.groups:
@@ -1219,8 +1241,9 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
                                         all_words=bool(getattr(args, "all_words", False)),
                                         synonyms=not getattr(args, "no_synonyms", False),
                                         smart=not getattr(args, "no_smart", False), answer=answer), reg=reg)
-    if understood_text(res.phrase):
-        print(understood_text(res.phrase))
+    for t in (understood_text(res.phrase), res.searched):
+        if t:
+            print(t)
     for e in res.errors:
         print("! " + e)
     if res.errors:

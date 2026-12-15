@@ -41,6 +41,12 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     # «Все места по документам» — вид по умолчанию; «Лучшие совпадения» и «Только упоминания» (11.5)
     ("search_best", "#/search?ans=best&q=" + quote("склад резервуар зюзябра"), 1440),
     ("search_places_top", "#/search?q=" + quote("Найди все пункты, где упоминается склад нефтепродуктов"), 1440),
+    # «Ещё условия» и строка «Искал:» (спецификация 02, 02.0)
+    ("search_more", "#/search?q=" + quote("склад резервуар") + "&ex=" + quote("молнии"), 1440),
+    ("search_more_phrase", "#/search?ans=best&q=&ph=" + quote("противопожарные расстояния"), 1440),
+    ("search_more_typed", "#/search", 1440),   # поля заполнены в окне, поиск — клавишей Enter
+    ("search_start", "#/search", 1440),        # примеры: часть — с «Ещё условиями»
+    ("search_example", "#/search", 1440),      # нажат пример «склад или хранилище · без: жилой»
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -92,6 +98,15 @@ def main() -> int:
                     page.wait_for_timeout(1500)
                 if name == "search_help":
                     page.click("#helpBtn")
+                if name == "search_example":
+                    page.click(".chip >> text=без: жилой")
+                    page.wait_for_timeout(1500)
+                if name == "search_more_typed":
+                    page.click("#moreBtn")
+                    page.fill("#fany", "склад хранилище")
+                    page.fill("#fexcl", "жилой")
+                    page.press("#fexcl", "Enter")
+                    page.wait_for_timeout(1500)
                 if name == "search_places_top":
                     page.click("button[data-act=levels][data-v=top]")
                     page.wait_for_timeout(300)

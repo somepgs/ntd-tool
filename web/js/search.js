@@ -2,7 +2,9 @@
    Вкладка «Поиск»: поиск, повтор поиска, адрес страницы. */
 import { $, api, S, toast, view } from "./core.js";
 import { firstShown, renderHits, renderPreviewEmpty, select } from "./results.js";
-import { bindSearch, drawWhere, fillDocSelect, remember, searchHTML, setSeg } from "./search-form.js";
+import {
+  bindSearch, drawWhere, fillDocSelect, moreOf, moreWords, paintMore, readMore, remember, searchHTML, setSeg
+} from "./search-form.js";
 import {
   activeSections, jobRunning, paintSections, saveSectionChoice, sectionByKey, sectionsChanged,
   sectionsForHash, sectionsFromHash, setSections
@@ -26,6 +28,8 @@ export async function renderSearch(params, raw) {
     S.noSyn = params.get("syn") === "0";
     S.smart = params.get("smart") !== "0";
     S.answer = params.get("ans") === "best" ? "best" : "list";
+    S.more = moreOf({ ph: params.get("ph") || "", any: params.get("any") || "", ex: params.get("ex") || "",
+      pre: params.get("pre") === "1" });
     const fromHash = sectionsFromHash(raw);
     // В адресе — только разделы, которые уже есть в индексе. Пока индекс обновляется, ещё не прочитанные
     // разделы из выбора не выбрасываем: сравниваем с «прочитанной» частью выбора.
@@ -40,15 +44,16 @@ export async function renderSearch(params, raw) {
   drawWhere();
   $("#q").value = q !== null ? q : S.q;
   $("#fclause").value = S.clause;
-  $("#fall").checked = S.allWords;
+  paintMore();
   $("#fsyn").checked = S.noSyn;
   $("#fsmart").checked = S.smart;
   S.mode = q !== null ? mode : S.mode;
   setSeg("mode", S.mode);
   setSeg("kind", S.kind);
   await fillDocSelect();
-  const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched);
-  if (changed && (q || S.clause)) {
+  const changed = q !== null && (q !== S.lastQ.q || mode !== S.lastQ.mode || !S.searched ||
+    JSON.stringify(S.more) !== S.lastMore);
+  if (changed && (q || S.clause || moreWords())) {
     await doSearch(params.get("sel") ? Number(params.get("sel")) : null);
   } else if (S.searched && (S.stale || sectionsChanged())) {
     // Разделы поменяли на другой странице или индекс обновился после поиска — старые результаты устарели.
@@ -71,8 +76,9 @@ export async function doSearch(selIndex = null, again = null) {
   if (!again) {
     S.clause = $("#fclause").value.trim();
     S.docId = $("#fdoc").value;
+    readMore();
   }
-  if (!q && !S.clause) {
+  if (!q && !S.clause && !moreWords()) {
     $("#q").focus();
     toast("Введите, что найти");
     return;
@@ -80,6 +86,7 @@ export async function doSearch(selIndex = null, again = null) {
   if (!again) S.q = q;
   if (q !== S.lastQ.q || mode !== S.lastQ.mode) S.keep = [];   // «Вернуть слова» — только для той же фразы
   S.lastQ = { q, mode };
+  S.lastMore = JSON.stringify(S.more);
   const my = ++S.searchSeq;
   S.duringJob = jobRunning();
   S.stale = false;
@@ -111,6 +118,8 @@ export async function doSearch(selIndex = null, again = null) {
     S.expansions = [];
     S.phrase = null;
     S.groups = [];
+    S.searchedLine = "";
+    S.words = q;
   } else {
     S.errors = res.errors || [];
     S.note = res.note || "";
@@ -124,9 +133,11 @@ export async function doSearch(selIndex = null, again = null) {
     S.groups = res.groups || [];
     S.graded = !!res.graded;
     S.limit = res.limit || 0;
+    S.searchedLine = res.searched || "";
+    S.words = res.words !== undefined ? res.words : q;
   }
   S.sel = -1;
-  if (q && !S.errors.length && (!again || again.record)) remember(q, mode);
+  if ((q || moreWords()) && !S.errors.length && (!again || again.record)) remember(q, mode, S.more);
   if (!shown) return;               // покажем, когда вернутся на «Поиск» (адрес страницы не трогаем)
   renderHits();
   if (S.hits.length) {
@@ -142,7 +153,7 @@ function searchBody(q, mode, sections) {
   return {
     q, mode, kind: S.kind, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
     sections: sections || [], all_words: S.allWords, synonyms: !S.noSyn, smart: S.smart, keep: S.keep,
-    answer: S.answer,
+    answer: S.answer, phrase: S.more.ph, any: S.more.any, exclude: S.more.ex, prefix: S.more.pre,
   };
 }
 
@@ -155,7 +166,7 @@ export function lastSearchBody() {
 // не трогая набранное в форме; выбранный фрагмент остаётся выбранным; в «Недавние запросы» не пишется.
 export async function repeatSearch(selIndex = S.sel) {
   if (!$("#q")) return;
-  if (!S.lastQ.q && !S.clause) return clearResults();
+  if (!S.lastQ.q && !S.clause && !moreWords()) return clearResults();
   await doSearch(null, { q: S.lastQ.q, mode: S.lastQ.mode, prev: S.hits[selIndex] || null, record: false });
 }
 
@@ -171,6 +182,7 @@ export function clearResults() {
   S.searchSeq++;                     // ответ уже отправленного поиска тоже не нужен
   S.searched = false; S.hits = []; S.sel = -1; S.errors = []; S.note = ""; S.stale = false;
   S.soft = false; S.absent = []; S.expansions = []; S.phrase = null; S.keep = []; S.groups = [];
+  S.searchedLine = ""; S.words = "";
   S.lastQ = { q: "", mode: S.mode };
   renderHits();
   renderPreviewEmpty();
@@ -190,7 +202,8 @@ export async function searchEverywhere() {
 
 export function updateHash() {
   const p = new URLSearchParams();
-  if (S.lastQ.q) p.set("q", S.lastQ.q);
+  const more = moreWords();
+  if (S.lastQ.q || more) p.set("q", S.lastQ.q);
   if (S.lastQ.mode === "re") p.set("mode", "re");
   if (S.kind) p.set("kind", S.kind);
   if (S.docId) p.set("doc", S.docId);
@@ -199,9 +212,13 @@ export function updateHash() {
   if (S.noSyn) p.set("syn", "0");
   if (!S.smart) p.set("smart", "0");
   if (S.answer === "best") p.set("ans", "best");
+  if (S.more.ph) p.set("ph", S.more.ph);
+  if (S.more.any) p.set("any", S.more.any);
+  if (S.more.ex) p.set("ex", S.more.ex);
+  if (S.more.pre) p.set("pre", "1");
   if (S.sel >= 0 && S.sel !== firstShown()) p.set("sel", String(S.sel));
   let qs = p.toString();
-  const sec = S.lastQ.q || S.clause ? sectionsForHash() : "";
+  const sec = S.lastQ.q || S.clause || more ? sectionsForHash() : "";
   if (sec) qs += (qs ? "&" : "") + "sec=" + sec;
   history.replaceState(null, "", "#/search" + (qs ? "?" + qs : ""));
 }
