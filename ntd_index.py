@@ -27,6 +27,7 @@ ntd_index.py — индексация библиотеки НТД
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -39,8 +40,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
-                        now_human, ocr_plan, safe_filename, setup_console, stem_text, swap_mark_path, text_lang,
-                        vocab_words)
+                        now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
+                        text_lang, vocab_words)
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -797,11 +798,15 @@ def _single_file(db: Path) -> None:
 
 def replace_index(st, new: Path, tries: int = 20, pause: float = 0.5) -> None:
     """Новый индекс готов: заменить им прежний одной операцией (os.replace); прежний при этом удаляется.
-    На время замены ставится отметка (swap_mark_path): новые поиски ждут, а начатые успевают закончиться.
-    В Windows прежний файл может быть на долю секунды открыт окном программы — несколько попыток с паузой."""
+    В Windows файл, открытый хотя бы одним поиском, заменить нельзя, а окно открывает индекс на каждый запрос.
+    Поэтому на первые SWAP_WAIT секунд ставится отметка (swap_mark_path): новые поиски ждут, начатые успевают
+    закончиться. Не вышло — файл держит другая программа: отметка снимается (окно работает как обычно),
+    попытки с паузой продолжаются."""
     last = None
     mark = swap_mark_path(st)
-    mark.write_text(str(os.getpid()), encoding="utf-8")
+    with contextlib.suppress(OSError):                    # отметка — только помощь: без неё замена тоже пробует
+        mark.write_text(str(os.getpid()), encoding="utf-8")
+    until = time.monotonic() + SWAP_WAIT
     try:
         for _ in range(tries):
             try:
@@ -812,9 +817,13 @@ def replace_index(st, new: Path, tries: int = 20, pause: float = 0.5) -> None:
                 return
             except (OSError, sqlite3.Error) as e:
                 last = e
+                if time.monotonic() > until:
+                    with contextlib.suppress(OSError):
+                        mark.unlink(missing_ok=True)
                 time.sleep(pause)
     finally:
-        mark.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            mark.unlink(missing_ok=True)
     raise NtdError(f"Новый индекс готов, но заменить им прежний не удалось ({last}): файл индекса занят другой "
                    "программой (второе окно программы, поиск в терминале, антивирус, синхронизация OneDrive). "
                    "Подождите минуту и запустите «Пересоздать индекс» ещё раз — оно закончится сразу, без "

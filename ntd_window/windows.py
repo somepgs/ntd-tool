@@ -109,13 +109,13 @@ def make_shortcuts(config_arg: str | None = None, folders: list | None = None) -
     Ярлык пишет Shell.Application (ShellLinkObject), а не WScript.Shell: тот сохраняет ярлык по пути в старой
     кодировке Windows и не может, если в имени или папке есть буквы вне её («Unable to save shortcut» —
     например, казахские буквы в папке рабочего стола OneDrive). ShellLinkObject не создаёт файл с нуля —
-    сначала пустой файл, потом в нём ярлык."""
+    сначала пустой временный файл, в нём ярлык, и только потом он заменяет прежний ярлык (не вышло — прежний цел)."""
     if os.name != "nt":
         raise NtdError("Ярлыки создаются только в Windows.")
     args = f'"{TOOL_DIR / "ntd_web.py"}"'
     if config_arg:
         args += f' --config "{Path(config_arg).resolve()}"'
-    dirs = (", ".join(psq(Path(f)) for f in folders) if folders else
+    dirs = (", ".join(psq(Path(f)) for f in folders) if folders is not None else
             "[Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')")
     script = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -124,14 +124,22 @@ def make_shortcuts(config_arg: str | None = None, folders: list | None = None) -
         "  if (-not $dir) { continue }\n"
         f"  $name = {psq(APP_NAME + '.lnk')}\n"
         "  $p = Join-Path $dir $name\n"
-        "  [System.IO.File]::WriteAllBytes($p, [byte[]]@())\n"
-        "  $l = $sh.NameSpace($dir).ParseName($name).GetLink\n"
-        f"  $l.Path = {psq(windowed_python())}\n"
-        f"  $l.Arguments = {psq(args)}\n"
-        f"  $l.WorkingDirectory = {psq(TOOL_DIR)}\n"
-        f"  $l.SetIconLocation({psq(WEB_DIR / 'ntd.ico')}, 0)\n"
-        "  $l.Description = 'Поиск по нормативно-технической документации'\n"
-        "  $l.Save()\n"
+        "  $tmpName = '~ntd_' + [guid]::NewGuid().ToString('N') + '.lnk'\n"
+        "  $tmp = Join-Path $dir $tmpName\n"
+        "  try {\n"
+        "    [System.IO.File]::WriteAllBytes($tmp, [byte[]]@())\n"
+        "    $l = $sh.NameSpace($dir).ParseName($tmpName).GetLink\n"
+        f"    $l.Path = {psq(windowed_python())}\n"
+        f"    $l.Arguments = {psq(args)}\n"
+        f"    $l.WorkingDirectory = {psq(TOOL_DIR)}\n"
+        f"    $l.SetIconLocation({psq(WEB_DIR / 'ntd.ico')}, 0)\n"
+        "    $l.Description = 'Поиск по нормативно-технической документации'\n"
+        "    $l.Save()\n"
+        "    Move-Item -LiteralPath $tmp -Destination $p -Force\n"
+        "  } catch {\n"
+        "    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue\n"
+        "    throw\n"
+        "  }\n"
         "  $res += $p\n"
         "}\n" + PS_OUT.format("$res -join [char]10"))
     return [x for x in powershell(script, timeout=60).splitlines() if x.strip()]

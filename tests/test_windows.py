@@ -141,6 +141,14 @@ def find_edge() -> Path | None:
     return None
 
 
+def read_lock(lock: Path) -> dict | None:
+    """.ntd_web.json, когда он уже записан целиком (программа пишет его не одной операцией)."""
+    try:
+        return json.loads(lock.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def utf8_env() -> dict:
     return dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
 
@@ -222,6 +230,7 @@ def test_rebuild_from_the_window_while_searching_replaces_the_index(tmp_path):
         log = "\n".join(x["t"] for x in status["lines"])
         assert status["exit_code"] == 0, log
         assert not errors, errors
+        assert during and all(r in ({"a.txt"}, {"a.txt", "b.txt"}) for r in during), during  # искали всё время
         assert files() == {"a.txt", "b.txt"}                               # после — новый индекс
         assert not [p.name for p in work.iterdir() if "-new" in p.name]   # временного файла не осталось
     finally:
@@ -261,7 +270,7 @@ def test_folder_dialog_opens_and_cancel_changes_nothing(tmp_path):
                    lambda: new_windows(before))
     u32.PostMessageW(dlg[0], WM_CLOSE, 0, 0)                               # как кнопка «Отмена»
     t.join(60)
-    assert res.get("v") == ""
+    assert not t.is_alive() and res.get("v") == ""
 
 
 @windows_only
@@ -274,20 +283,23 @@ def test_window_opens_a_folder_in_explorer(tmp_path):
     a = start_server(cfg)
     try:
         assert jcall(a, "POST", "/api/open", {"what": "tables"})[0] == 200       # «Открыть папку с таблицами»
-        win = wait_for(lambda: next((w for w in windows() if w[0] not in theirs and w[2] == "CabinetWClass"
+        # Windows 11 может открыть папку вкладкой в уже открытом окне Проводника: тогда окно не новое, а заголовок —
+        # имя открытой папки. Чужое окно тест не закрывает.
+        win = wait_for(lambda: next((w for w in windows() if w[2] == "CabinetWClass"
                                      and w[1].split(" - ")[0] == "tables"), None), 60, "Проводник не открыл папку",
                    lambda: new_windows(theirs))
-        u32.PostMessageW(win[0], WM_CLOSE, 0, 0)
+        if win[0] not in theirs:
+            u32.PostMessageW(win[0], WM_CLOSE, 0, 0)
     finally:
         stop_server(a)
 
 
 def shortcut_props(lnk: Path) -> list:
-    """Что записано в ярлыке: [программа, аргументы, рабочая папка, значок]."""
+    """Что записано в ярлыке: [программа, аргументы, рабочая папка, значок, описание]."""
     from ntd_window.windows import PS_OUT, powershell, psq
     script = (f"$l = (New-Object -ComObject Shell.Application).NameSpace({psq(lnk.parent)}).ParseName({psq(lnk.name)})"
               ".GetLink\n$icon = ''\n$null = $l.GetIconLocation([ref]$icon)\n"
-              + PS_OUT.format("@($l.Path, $l.Arguments, $l.WorkingDirectory, $icon) -join [char]10"))
+              + PS_OUT.format("@($l.Path, $l.Arguments, $l.WorkingDirectory, $icon, $l.Description) -join [char]10"))
     return powershell(script).split("\n")
 
 
@@ -302,24 +314,25 @@ def test_shortcut_opens_the_edge_window_and_the_program_ends_after_it_is_closed(
     cfg = write_config(tmp_path / "config.ini", lib, work, ocr=False)
     desk = tmp_path / "Рабочий стол"
     desk.mkdir()
+    lnk = desk / f"{APP_TITLE}.lnk"
+    lnk.write_bytes(b"old")                                                # ярлык прежней версии — заменяется
     p = subprocess.run([sys.executable, "-c", "import sys; from ntd_window.windows import make_shortcuts; "
                         "print('\\n'.join(make_shortcuts(sys.argv[1], [sys.argv[2]])))", str(cfg), str(desk)],
                        cwd=prog, env=utf8_env(), capture_output=True, timeout=120)
     assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
-    lnk = desk / f"{APP_TITLE}.lnk"
-    assert p.stdout.decode("utf-8").split() and lnk.exists()
-    target, args, wdir, icon = shortcut_props(lnk)
+    assert p.stdout.decode("utf-8").split() and [f.name for f in desk.iterdir()] == [lnk.name]  # без временных
+    target, args, wdir, icon, note = shortcut_props(lnk)
     assert Path(target).name.lower() == "pythonw.exe" and Path(target).exists()      # без окна консоли
     assert f'"{prog / "ntd_web.py"}"' in args and f'--config "{cfg.resolve()}"' in args
     assert Path(wdir) == prog and Path(icon).name == "ntd.ico" and Path(icon).exists()
+    assert note == "Поиск по нормативно-технической документации"
 
     theirs = {w[0] for w in windows()}
     lock, logf = prog / ".ntd_web.json", prog / "ntd_web.log"
     os.startfile(str(lnk))                                                 # как двойной щелчок по ярлыку
     pid = None
     try:
-        wait_for(lock.exists, 90, "программа не запустилась (нет .ntd_web.json)")
-        info = json.loads(lock.read_text(encoding="utf-8"))
+        info = wait_for(lambda: read_lock(lock), 90, "программа не запустилась (нет .ntd_web.json)")
         pid, port = info["pid"], info["port"]
         assert process_name(pid) == "pythonw.exe"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

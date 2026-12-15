@@ -193,6 +193,25 @@ def test_searches_wait_while_the_index_is_being_replaced(tmp_path):
     assert got == [["a.txt"]]                                          # замена кончилась — поиск прошёл
 
 
+def test_when_another_program_holds_the_index_the_window_is_not_kept_waiting(tmp_path, monkeypatch):
+    """Файл держит не окно, а другая программа: через SWAP_WAIT секунд отметка снимается — поиски не ждут
+    все остальные попытки замены."""
+    cfg = make(tmp_path, ["a.txt"])
+    index(cfg)
+    (tmp_path / "lib" / "b.txt").write_text("Резервуары. Новый документ b.txt.", encoding="utf-8")
+    mark, seen = swap_mark_path(load_settings(cfg)), []
+
+    def busy(src, dst):
+        seen.append(mark.exists())
+        raise PermissionError("файл занят другим процессом")
+    monkeypatch.setattr(ntd_index.os, "replace", busy)
+    monkeypatch.setattr(ntd_index, "SWAP_WAIT", 0)
+    monkeypatch.setattr(ntd_index.time, "sleep", lambda s: None)
+    with pytest.raises(NtdError, match="заменить им прежний не удалось"):
+        index(cfg, "--force")
+    assert seen[0] and not any(seen[1:]) and not mark.exists()
+
+
 def test_mark_left_by_an_interrupted_replacement_is_not_waited_for(tmp_path):
     cfg = make(tmp_path, ["a.txt"])
     index(cfg)
