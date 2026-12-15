@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import html
 import json
 import math
@@ -36,12 +37,12 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, WORD_RE, NtdError, Query,
-                        compose_query, connect_db, doc_labels, highlight_ranges, list_sections, load_settings,
-                        make_snippet, match_sections, norm_token, now_human, now_stamp, open_file, parse_query,
-                        path_key, pdf_link, read_registry, safe_filename, searched_text, section_doc_ids,
-                        section_label, section_names, sentence_bounds, setup_console, spans_list, status_info,
-                        stem_text, token_matcher)
+from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, ANY, PHRASE, WORD_RE,
+                        NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges, list_sections,
+                        load_settings, make_snippet, match_sections, norm_token, normalize_text, now_human,
+                        now_stamp, open_file, parse_query, path_key, pdf_link, read_registry, safe_filename,
+                        searched_text, section_doc_ids, section_label, section_names, sentence_bounds,
+                        setup_console, spans_list, status_info, stem_text, token_matcher)
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
 from ntd_refs import IN_LIB, OTHER_EDITION, library_docs, match_designation, referring_docs
@@ -50,6 +51,10 @@ try:
     import pymupdf
 except ImportError:
     pymupdf = None
+try:                        # подсказки при опечатках (02.6); без библиотеки — difflib, медленнее
+    import rapidfuzz as _fuzz
+except ImportError:
+    _fuzz = None
 
 HELP_TEXT = """
 Как писать запрос:
@@ -436,6 +441,94 @@ def group_by_doc(hits: list, plan=None) -> list:
 
 
 # ---------------------------------------------------------------------------
+# Подсказки при опечатках (спецификация 02, часть 02.6)
+# ---------------------------------------------------------------------------
+SUGGEST_MIN = 4             # слова короче не проверяются: у коротких слишком много «соседей»
+SUGGEST_TOP = 3             # не больше стольких подсказок на слово
+
+
+def suggest_cutoff(word: str) -> int:
+    """Сколько опечаток допускается: 1 — в слове до 5 букв, 2 — до 10, 3 — в более длинном."""
+    return 1 if len(word) <= 5 else 2 if len(word) <= 10 else 3
+
+
+def _osa(a: str, b: str) -> int:
+    """Опечатки между словами: вставка, удаление, замена буквы, две соседние буквы местами — по одной."""
+    prev2, prev = None, list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] != b[j - 1]))
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+def _close_words(word: str, words: list, cut: int) -> list:
+    """[(слово, опечаток)] — слова не дальше cut опечаток от word."""
+    if _fuzz is not None:
+        return [(w, int(d)) for w, d, _i in _fuzz.process.extract(word, words, scorer=_fuzz.distance.OSA.distance,
+                                                                   score_cutoff=cut, limit=None)]
+    near = difflib.get_close_matches(word, words, n=50, cutoff=0.6)    # грубый отбор, затем точный счёт
+    return [(w, d) for w, d in ((w, _osa(word, w)) for w in near) if d <= cut]
+
+
+def suggest_words(con, words) -> dict:
+    """
+    {слово запроса: [похожие слова из текста документов]} — для слов, которых нет ни в одном документе.
+    Подсказки — настоящие слова текста (таблица vocab): сначала с меньшим числом опечаток, затем более частые;
+    от одного слова (одной основы) — одна подсказка. Подставляет подсказку только человек, нажатием.
+    """
+    out = {}
+    for word in words:
+        w = normalize_text(word).lower()
+        if len(w) < SUGGEST_MIN or not w.isalpha():
+            continue
+        cut = suggest_cutoff(w)
+        freq = dict(con.execute("SELECT word, n FROM vocab WHERE length(word) BETWEEN ? AND ?",
+                                (len(w) - cut, len(w) + cut)).fetchall())
+        own, seen, best = norm_token(w), set(), []
+        for c, _d in sorted(_close_words(w, list(freq), cut), key=lambda x: (x[1], -freq[x[0]], x[0])):
+            stem = norm_token(c)
+            if stem == own or stem in seen:
+                continue
+            seen.add(stem)
+            best.append(c)
+            if len(best) >= SUGGEST_TOP:
+                break
+        if best:
+            out[word] = best
+    return out
+
+
+def checked_terms(q) -> list:
+    """
+    Слова запроса со знаками или полями, которые проверяются на «нет ни в одном документе»: отдельные слова
+    и слова точных фраз. Слова «по началу» и «без слов» не проверяются.
+    """
+    terms = list(q.terms)
+    have = {stems for _w, stems in terms}
+    for kind, shown in q.parts:
+        for s in shown if kind in (PHRASE, ANY) else []:
+            if not s.startswith("«"):          # фраза показана в кавычках-ёлочках
+                continue
+            for w in WORD_RE.findall(s):
+                stems = (norm_token(w),)
+                if stems not in have:
+                    have.add(stems)
+                    terms.append((w, stems))
+    return terms
+
+
+def suggest_text(suggest: dict) -> str:
+    """«Возможно, вы имели в виду: противопожарные (вместо «противопожраные»).» — для терминала и отчёта."""
+    if not suggest:
+        return ""
+    return "Возможно, вы имели в виду: " + "; ".join(f"{', '.join(v)} (вместо «{w}»)" for w, v in suggest.items()) + "."
+
+
+# ---------------------------------------------------------------------------
 # Единый поиск: окно, терминал и эталон (спецификация 10)
 # ---------------------------------------------------------------------------
 SOURCE = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
@@ -494,6 +587,7 @@ class SearchResult:
     limited: bool = False                       # найдено не меньше limit — показаны лучшие
     soft: bool = False                          # были ярусы: запрос из простых слов без «Все слова обязательно»
     absent: list = field(default_factory=list)  # слова запроса, которых нет ни в одном документе
+    suggest: dict = field(default_factory=dict)  # подсказки к ним: {слово: [похожие слова текста]} (02.6)
     expansions: list = field(default_factory=list)  # добавлено словарём поиска (спецификация 11, 11.3)
     phrase: dict | None = None                  # разбор фразы для «Понял так» (11.1; Phrase.to_dict)
     groups: list = field(default_factory=list)  # места по документам (11.5)
@@ -648,6 +742,10 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
                               st.soft_share, weights, soft=len(q.terms) >= 2)
         elif plan is not None and not rows:
             res.absent = term_weights(con, q.terms, plan)[1]   # ничего не нашлось — каких слов нет совсем
+        elif plan is None and not rows and q.regex is None:  # запрос со знаками или полями (02.6)
+            res.absent = term_weights(con, checked_terms(q))[1]
+        if res.absent:
+            res.suggest = suggest_words(con, res.absent)       # подсказки при опечатках (02.6)
         # уровни мест (11.5): ярус, но слова понятия из нескольких слов далеко друг от друга — «не рядом»
         grade_hits(con, plan, concepts(plan, phrase) if plan is not None else [], rows, st.near)
         res.graded = plan is not None
@@ -914,7 +1012,8 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
         if t:
             parts.append(f"<div class='box'>{html.escape(t)}</div>")
     if res.absent:
-        parts.append(f"<div class='box'>{html.escape(absent_text(res.absent))}</div>")
+        parts.append(f"<div class='box'>{html.escape(absent_text(res.absent))} "
+                     f"{html.escape(suggest_text(res.suggest))}</div>")
     if res.expansions:
         parts.append(f"<div class='box'>{html.escape(expansions_text(res.expansions))} Найденное по частному "
                      "случаю и связанному слову — проверить применимость.</div>")
@@ -1102,7 +1201,7 @@ def build_places_html(res: SearchResult, query_text: str, st, with_images: bool 
                  f"{html.escape(CHECK_NOTE)}. Фрагменты с пометкой <b>OCR</b> распознаны с картинки и могут "
                  "содержать ошибки.</div>")
     for t in (understood_text(res.phrase), res.searched, found_text(res) + ". " + levels_text(res),
-              absent_text(res.absent), expansions_text(res.expansions)):
+              absent_text(res.absent), suggest_text(res.suggest), expansions_text(res.expansions)):
         if t.strip(". "):
             parts.append(f"<div class='box'>{html.escape(t)}</div>")
     if res.groups:
@@ -1312,6 +1411,8 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
         print("! " + res.note)
     if res.absent:
         print("! " + absent_text(res.absent))
+    if res.suggest:
+        print("? " + suggest_text(res.suggest))
     if res.expansions:
         print(expansions_text(res.expansions))
     if answer == LIST:                  # «Все места по документам» (спецификация 11, 11.5)

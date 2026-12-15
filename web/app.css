@@ -131,6 +131,8 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 .rsum .rplan { display: block; margin-bottom: 4px; color: var(--ink-2); }
 .rsum .rplan button.link { font-size: 13px; padding: 0 2px; }
 .rsum .rsearched { color: var(--ink); }
+.rsum .rsuggest { display: block; margin-top: 3px; color: var(--ink); }
+.rsum .rsuggest button.link { font-size: inherit; padding: 0 2px; text-decoration: underline; }
 .hits { list-style: none; margin: 0; padding: 0; }
 .hit {
   display: block; width: 100%; text-align: left; white-space: normal;

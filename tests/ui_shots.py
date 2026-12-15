@@ -48,6 +48,10 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_start", "#/search", 1440),        # примеры: часть — с «Ещё условиями»
     ("search_example", "#/search", 1440),      # нажат пример «склад или хранилище · без: жилой»
     ("search_refs", "#/search?ans=best&q=" + quote("использованы"), 1440),   # «Ссылки в пункте» (02.5)
+    # подсказки при опечатках (02.6): ярусы с подсказкой; ничего не нашлось; подсказка нажата
+    ("search_typo", "#/search?ans=best&q=" + quote("противопожраные расстояния"), 1440),
+    ("search_typo_none", "#/search?all=1&q=" + quote("склад резирвуаров"), 1440),
+    ("search_typo_clicked", "#/search?all=1&q=" + quote("склад резирвуаров"), 1440),
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -110,6 +114,9 @@ def main() -> int:
                     page.fill("#fany", "склад хранилище")
                     page.fill("#fexcl", "жилой")
                     page.press("#fexcl", "Enter")
+                    page.wait_for_timeout(1500)
+                if name == "search_typo_clicked":
+                    page.click("button[data-act=suggest]")
                     page.wait_for_timeout(1500)
                 if name == "search_places_top":
                     page.click("button[data-act=levels][data-v=top]")

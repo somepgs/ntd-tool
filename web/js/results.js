@@ -69,10 +69,38 @@ function searchedHTML() {
   return S.searchedLine ? `<span class="rplan rsearched">${esc(S.searchedLine)}</span>` : "";
 }
 
-// Кнопки строки «Понял так»: вернуть убранные слова; перенести разбор в поля и искать без разбора.
+// «Возможно, вы имели в виду: противопожарные» — подсказки к словам запроса, которых нет ни в одном документе
+// (спецификация 02, 02.6). Слово в запросе меняется только нажатием.
+function suggestHTML() {
+  const items = Object.entries(S.suggest || {});
+  if (!items.length) return "";
+  const parts = items.map(([w, list]) => list.map((s) =>
+    `<button type="button" class="link" data-act="suggest" data-w="${esc(w)}" data-s="${esc(s)}" ` +
+    `title="Заменить в запросе «${esc(w)}» на «${esc(s)}» и искать">${esc(s)}</button>`).join(", ") +
+    (items.length > 1 ? ` (вместо «${esc(w)}»)` : ""));
+  return `<span class="rsuggest">Возможно, вы имели в виду: ${parts.join("; ")}</span>`;
+}
+
+// Подсказка нажата: слово заменяется в строке поиска и в полях «Точная фраза», «Любое из слов» того поиска,
+// к которому подсказка, — и поиск повторяется.
+function useSuggestion(word, sug) {
+  const w = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![\\p{L}\\p{N}_])${w}(?![\\p{L}\\p{N}_])`, "giu");    // слово целиком
+  $("#q").value = S.lastQ.q.replace(re, sug);
+  S.more = { ...S.more, ph: S.more.ph.replace(re, sug), any: S.more.any.replace(re, sug) };
+  paintMore();
+  doSearch();
+}
+
+// Кнопки над результатами: «Понял так» (вернуть убранные слова; перенести разбор в поля и искать без разбора),
+// подсказки при опечатках, вид ответа, уровни мест, выгрузка.
 export function onSummaryAction(e) {
   const b = e.target.closest("button[data-act]");
   if (!b) return;
+  if (b.dataset.act === "suggest") {         // подсказка при опечатке (02.6)
+    useSuggestion(b.dataset.w, b.dataset.s);
+    return;
+  }
   if (b.dataset.act === "answer") {          // «Все места по документам» / «Лучшие совпадения»
     if (S.answer === b.dataset.v) return;
     S.answer = b.dataset.v === "best" ? "best" : "list";
@@ -136,7 +164,7 @@ export function renderHits() {
   if (!n) {
     rsum.innerHTML = planHTML() + searchedHTML() +
       esc((scoped ? `Ничего не найдено в выбранных разделах (${scoped}).` : "Ничего не найдено.") +
-      (S.note ? " " + S.note : "") + (absent ? " " + absent : ""));
+      (S.note ? " " + S.note : "") + (absent ? " " + absent : "")) + suggestHTML();
     ul.innerHTML = `<li class="nohits">Попробуйте меньше слов, «Слова по началу» в «Ещё условиях» или сбросьте фильтры.` +
       (scoped ? `<span class="nohits-all">Искали только в выбранных разделах. <button type="button" data-act="search-all">Искать во всей библиотеке</button></span>` : "") +
       `</li>`;
@@ -157,7 +185,7 @@ export function renderHits() {
   const more = [S.note, absent].filter(Boolean).join(" ");
   const exp = expansionsText(S.expansions || []);
   rsum.innerHTML = planHTML() + searchedHTML() + esc(found + (more ? (/[.!?]$/.test(found) ? " " : ". ") + more : "")) +
-    (exp ? `<span class="rexp">${esc(exp)}</span>` : "") + viewHTML();
+    suggestHTML() + (exp ? `<span class="rexp">${esc(exp)}</span>` : "") + viewHTML();
   const manySections = allSections().length > 1;
   ul.innerHTML = S.hits.map((h, i) => {
     const tags = [];
@@ -234,7 +262,7 @@ function renderGroups(ul, rsum, scoped, absent) {
     (S.limited ? `. Показаны первые ${S.limit || n} — уточните запрос, чтобы увидеть остальные` : "") + ".";
   const more = [S.note, absent].filter(Boolean).join(" ");
   const exp = expansionsText(S.expansions || []);
-  rsum.innerHTML = planHTML() + searchedHTML() + esc(found + (more ? " " + more : "")) +
+  rsum.innerHTML = planHTML() + searchedHTML() + esc(found + (more ? " " + more : "")) + suggestHTML() +
     (S.graded ? `<span class="rlevels">Уровни: ${esc(levelCounts(total))}</span>` : "") +
     (exp ? `<span class="rexp">${esc(exp)}</span>` : "") + viewHTML();
   const top = S.graded && S.levels === "top";

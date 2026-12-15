@@ -28,13 +28,15 @@ import sqlite3
 import sys
 import threading
 import webbrowser
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "6"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+SCHEMA_VERSION = "7"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
 #                        4 — сокращения «(далее – …)» из текста (11.3);
-#                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5)
+#                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5);
+#                        7 — слова текста для подсказок при опечатках, таблица vocab (02.6)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.3.0.dev0"
@@ -307,6 +309,14 @@ def stem_text(text: str) -> str:
     return " ".join(norm_token(m.group()) for m in WORD_RE.finditer(normalize_text(text)))
 
 
+def vocab_words(text: str) -> Counter:
+    """
+    Слова текста для подсказок при опечатках (спецификация 02, 02.6; таблица vocab): настоящие слова, а не основы —
+    строчными, с исправленными буквами-двойниками, только из букв, от 3 до 40 букв.
+    """
+    return Counter(w for w in WORD_RE.findall(normalize_text(text or "").lower()) if 3 <= len(w) <= 40 and w.isalpha())
+
+
 # Формы слова (спецификация 02, часть 02.2): словарь pymorphy3. У некоторых форм одного слова основы Snowball
 # разные — «люди» и «человек», «молниезащита» и «молниезащите», «материалов» и «материала». Слово запроса ищется
 # и по основам других своих форм. Нет библиотеки — поиск только по основе, как раньше.
@@ -404,6 +414,8 @@ CREATE TABLE IF NOT EXISTS refs(             -- обозначения доку�
     doc_id INTEGER NOT NULL, chunk_id INTEGER NOT NULL, desig TEXT, kind TEXT, flag TEXT);
 CREATE INDEX IF NOT EXISTS ix_refs_chunk ON refs(chunk_id);
 CREATE INDEX IF NOT EXISTS ix_refs_doc ON refs(doc_id);
+CREATE TABLE IF NOT EXISTS vocab(            -- слова текста и сколько раз встречаются: подсказки при опечатках (02.6)
+    word TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
 """
 FTS_SQL = ("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
            "stems, tokenize = 'unicode61 remove_diacritics 0')")
@@ -481,6 +493,11 @@ def connect_db(st: Settings, create: bool = False, db: Path | None = None) -> sq
 
 
 def delete_doc(con: sqlite3.Connection, doc_id: int) -> None:
+    gone = Counter()                    # слова документа уходят и из словаря подсказок (02.6)
+    for r in con.execute("SELECT text FROM chunks WHERE doc_id=?", (doc_id,)):
+        gone.update(vocab_words(r[0]))
+    con.executemany("UPDATE vocab SET n = n - ? WHERE word=?", [(n, w) for w, n in gone.items()])
+    con.executemany("DELETE FROM vocab WHERE word=? AND n <= 0", [(w,) for w in gone])
     for t in ("chunks_fts", "chunks_ctx"):
         con.execute(f"DELETE FROM {t} WHERE rowid IN (SELECT id FROM chunks WHERE doc_id=?)", (doc_id,))
     for t in ("chunks", "pages", "images", "definitions", "refs"):

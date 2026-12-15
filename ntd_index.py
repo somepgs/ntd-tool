@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
-                        now_human, ocr_plan, safe_filename, setup_console, stem_text)
+                        now_human, ocr_plan, safe_filename, setup_console, stem_text, vocab_words)
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
 from ntd_registry import path_key, update_fingerprints, update_registry
@@ -685,7 +685,9 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
          now_human(), "\n".join(res["warnings"])))
     doc_id = cur.lastrowid
     assign_places(res["chunks"])            # заголовки над пунктом и полное место (спецификация 11, 11.2)
+    words = Counter()                       # слова текста — для подсказок при опечатках (02.6)
     for ch in res["chunks"]:
+        words.update(vocab_words(ch["text"]))
         c = con.execute("INSERT INTO chunks(doc_id, seq, page, page_end, clause, kind, text, spans, place, heads) "
                         "VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (doc_id, ch["seq"], ch["page"], ch["page_end"], ch["clause"], ch["kind"],
@@ -701,6 +703,8 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
         con.executemany("INSERT INTO refs(doc_id, chunk_id, desig, kind, flag) VALUES(?,?,?,?,?)",
                         [(doc_id, c.lastrowid, d, k, f) for d, k, f in
                          dict.fromkeys((d, k, f) for d, k, f, _a, _b in find_designations(ch["text"]))])
+    con.executemany("INSERT INTO vocab(word, n) VALUES(?, ?) ON CONFLICT(word) DO UPDATE SET n = n + excluded.n",
+                    words.items())
     con.executemany("INSERT OR REPLACE INTO pages(doc_id, page, chars, ocr, images, images_no_text, tables) "
                     "VALUES(?,?,?,?,?,?,?)",
                     [(doc_id, p["page"], p["chars"], p["ocr"], p["images"], p["images_no_text"], p["tables"])

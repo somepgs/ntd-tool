@@ -129,7 +129,7 @@ def api_search(req, b):
                     "grade": h["grade"], "grade_name": grade_name(h), "grade_note": grade_note(h), "apart": h["apart"],
                     "how": h["how"], "quote": _cut_hl(t, rng, sa, sz), "refs": h["refs"]})
     return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note, "soft": res.soft,
-                      "absent": res.absent, "expansions": res.expansions, "phrase": res.phrase,
+                      "absent": res.absent, "suggest": res.suggest, "expansions": res.expansions, "phrase": res.phrase,
                       "answer": answer, "graded": res.graded, "limit": LIST_LIMIT if answer == LIST else r.limit,
                       "searched": res.searched, "words": res.words,
                       "groups": [{k: g[k] for k in ("doc_id", "label", "sub", "relpath", "level", "status", "counts",
