@@ -37,6 +37,7 @@ from test_registry_safety import clock, docs, leftovers, settings  # noqa: F401 
 from test_web import app, jcall, start_server, stop_server  # noqa: F401 — фикстура окна
 
 import ntd_query as nq
+import ntd_web
 from ntd_common import version_label
 from ntd_registry import backup_dir, update_registry
 
@@ -366,7 +367,7 @@ def test_shortcut_opens_the_edge_window_the_program_ends_after_it_is_closed_and_
                         lambda: new_windows(seen))
         time.sleep(3)                                                      # второе окно успело прислать сигнал
         u32.PostMessageW(win2[0], WM_CLOSE, 0, 0)
-        time.sleep(10)                                                     # дольше, чем ждёт закрытое окно
+        time.sleep(ntd_web.BYE_DELAY + 4)                                  # дольше, чем ждёт закрытое окно
         assert alive(pid2) and (read_lock(lock) or {}).get("pid") == pid2
         with opener.open(f"http://127.0.0.1:{port2}/api/ping", timeout=10) as r:
             assert json.load(r)["app"] == "ntd"                            # оставшееся окно — с работающей программой
