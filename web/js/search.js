@@ -115,6 +115,7 @@ export async function doSearch(selIndex = null, again = null) {
     S.errors = [res.error];
     S.note = "";
     S.hits = [];
+    S.suggest = {};
     S.expansions = [];
     S.phrase = null;
     S.groups = [];
@@ -128,6 +129,7 @@ export async function doSearch(selIndex = null, again = null) {
     S.limited = !!res.limited;
     S.soft = !!res.soft;
     S.absent = res.absent || [];
+    S.suggest = res.suggest || {};
     S.expansions = res.expansions || [];
     S.phrase = res.phrase || null;
     S.groups = res.groups || [];
@@ -181,7 +183,7 @@ function sameHit(prev) {
 export function clearResults() {
   S.searchSeq++;                     // ответ уже отправленного поиска тоже не нужен
   S.searched = false; S.hits = []; S.sel = -1; S.errors = []; S.note = ""; S.stale = false;
-  S.soft = false; S.absent = []; S.expansions = []; S.phrase = null; S.keep = []; S.groups = [];
+  S.soft = false; S.absent = []; S.suggest = {}; S.expansions = []; S.phrase = null; S.keep = []; S.groups = [];
   S.searchedLine = ""; S.words = "";
   S.lastQ = { q: "", mode: S.mode };
   renderHits();
