@@ -275,7 +275,7 @@ def test_window_opens_a_folder_in_explorer(tmp_path):
     try:
         assert jcall(a, "POST", "/api/open", {"what": "tables"})[0] == 200       # «Открыть папку с таблицами»
         win = wait_for(lambda: next((w for w in windows() if w[0] not in theirs and w[2] == "CabinetWClass"
-                                     and w[1].endswith("tables")), None), 60, "Проводник не открыл папку",
+                                     and w[1].split(" - ")[0] == "tables"), None), 60, "Проводник не открыл папку",
                    lambda: new_windows(theirs))
         u32.PostMessageW(win[0], WM_CLOSE, 0, 0)
     finally:
@@ -283,9 +283,11 @@ def test_window_opens_a_folder_in_explorer(tmp_path):
 
 
 def shortcut_props(lnk: Path) -> list:
+    """Что записано в ярлыке: [программа, аргументы, рабочая папка, значок]."""
     from ntd_window.windows import PS_OUT, powershell, psq
-    script = (f"$l = (New-Object -ComObject WScript.Shell).CreateShortcut({psq(lnk)})\n"
-              + PS_OUT.format("@($l.TargetPath, $l.Arguments, $l.WorkingDirectory, $l.IconLocation) -join [char]10"))
+    script = (f"$l = (New-Object -ComObject Shell.Application).NameSpace({psq(lnk.parent)}).ParseName({psq(lnk.name)})"
+              ".GetLink\n$icon = ''\n$null = $l.GetIconLocation([ref]$icon)\n"
+              + PS_OUT.format("@($l.Path, $l.Arguments, $l.WorkingDirectory, $icon) -join [char]10"))
     return powershell(script).split("\n")
 
 
@@ -309,7 +311,7 @@ def test_shortcut_opens_the_edge_window_and_the_program_ends_after_it_is_closed(
     target, args, wdir, icon = shortcut_props(lnk)
     assert Path(target).name.lower() == "pythonw.exe" and Path(target).exists()      # без окна консоли
     assert f'"{prog / "ntd_web.py"}"' in args and f'--config "{cfg.resolve()}"' in args
-    assert Path(wdir) == prog and Path(icon.rsplit(",", 1)[0]).exists()
+    assert Path(wdir) == prog and Path(icon).name == "ntd.ico" and Path(icon).exists()
 
     theirs = {w[0] for w in windows()}
     lock, logf = prog / ".ntd_web.json", prog / "ntd_web.log"

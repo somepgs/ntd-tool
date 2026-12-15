@@ -104,7 +104,12 @@ def pick_path(kind: str, title: str, initial: str = "") -> str:
 
 def make_shortcuts(config_arg: str | None = None, folders: list | None = None) -> list:
     """Ярлыки «Поиск по НТД» на рабочем столе и в меню «Пуск» (folders — другие папки, для автотестов).
-    Возвращает пути созданных ярлыков."""
+    Возвращает пути созданных ярлыков.
+
+    Ярлык пишет Shell.Application (ShellLinkObject), а не WScript.Shell: тот сохраняет ярлык по пути в старой
+    кодировке Windows и не может, если в имени или папке есть буквы вне её («Unable to save shortcut» —
+    например, казахские буквы в папке рабочего стола OneDrive). ShellLinkObject не создаёт файл с нуля —
+    сначала пустой файл, потом в нём ярлык."""
     if os.name != "nt":
         raise NtdError("Ярлыки создаются только в Windows.")
     args = f'"{TOOL_DIR / "ntd_web.py"}"'
@@ -114,15 +119,17 @@ def make_shortcuts(config_arg: str | None = None, folders: list | None = None) -
             "[Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')")
     script = (
         "$ErrorActionPreference = 'Stop'\n"
-        "$ws = New-Object -ComObject WScript.Shell\n$res = @()\n"
+        "$sh = New-Object -ComObject Shell.Application\n$res = @()\n"
         f"foreach ($dir in @({dirs})) {{\n"
         "  if (-not $dir) { continue }\n"
-        f"  $p = Join-Path $dir {psq(APP_NAME + '.lnk')}\n"
-        "  $l = $ws.CreateShortcut($p)\n"
-        f"  $l.TargetPath = {psq(windowed_python())}\n"
+        f"  $name = {psq(APP_NAME + '.lnk')}\n"
+        "  $p = Join-Path $dir $name\n"
+        "  [System.IO.File]::WriteAllBytes($p, [byte[]]@())\n"
+        "  $l = $sh.NameSpace($dir).ParseName($name).GetLink\n"
+        f"  $l.Path = {psq(windowed_python())}\n"
         f"  $l.Arguments = {psq(args)}\n"
         f"  $l.WorkingDirectory = {psq(TOOL_DIR)}\n"
-        f"  $l.IconLocation = {psq(str(WEB_DIR / 'ntd.ico') + ',0')}\n"
+        f"  $l.SetIconLocation({psq(WEB_DIR / 'ntd.ico')}, 0)\n"
         "  $l.Description = 'Поиск по нормативно-технической документации'\n"
         "  $l.Save()\n"
         "  $res += $p\n"
