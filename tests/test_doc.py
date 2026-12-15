@@ -7,6 +7,7 @@ Word в автотестах нет: здесь его подменяет tests/
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -229,7 +230,12 @@ def test_word_script_settings():
     assert ".Documents.Open((UnB64 $parts[0]), $false, $true, $false, $pw, $pw, $false," in script
     assert "ConvertNumbersToText()" in script and "SaveAs2((UnB64 $parts[1]), 12)" in script
     assert script.index("ConvertNumbersToText") < script.index("SaveAs2")
-    assert "$doc.Close(0)" in script and "$word.Quit(0)" in script
+    # Рабочий ПК, 15.12.2026: в Windows PowerShell 5.1 Close и Quit настоящего Word принимают аргумент только
+    # по ссылке ([ref]); Word держит сохранённую копию, пока документ открыт, — ответ «готово» только после Close
+    assert "NoSave $doc 'Close'" in script and "NoSave $word 'Quit'" in script and "$what([ref]0)" in script
+    loop = script[script.index("while ($true)"):]
+    assert loop.index("NoSave $doc 'Close'") < loop.index("Say $answer")
+    assert "Say 'OK'" not in script
 
 
 def test_installation_check_says_whether_word_is_there(tmp_path, monkeypatch):
@@ -293,3 +299,58 @@ def test_doc_session_error_without_word_process_is_explained(tmp_path, monkeypat
     with pytest.raises(NtdError, match="Word не смог открыть или сохранить файл"):
         s.convert(tmp_path / "а.doc", tmp_path / "а.docx")
     assert s.proc is None
+
+
+def _copy_busy(monkeypatch, times: int) -> dict:
+    """os.replace временной копии .docx падает, как в Windows, пока файл держит Word: [WinError 32]."""
+    real, seen = os.replace, {"n": 0}
+
+    def replace(a, b, *args, **kw):
+        if str(a).endswith(".tmp.docx") and seen["n"] < times:
+            seen["n"] += 1
+            raise PermissionError(13, "Процесс не может получить доступ к файлу, так как этот файл занят другим "
+                                      "процессом", str(a))
+        return real(a, b, *args, **kw)
+    monkeypatch.setattr(ntd_formats.os, "replace", replace)
+    return seen
+
+
+def test_copy_still_held_by_word_for_a_moment_is_waited_for(tmp_path, fake_word, monkeypatch):
+    """Рабочий ПК, 15.12.2026: копия .docx не вставала на место — Word отпускал её чуть позже ([WinError 32]),
+    и .doc попадал в «Не прочитаны». Файл, занятый на мгновение, программа дожидается."""
+    lib, work, cfg = _doc_lib(tmp_path)
+    seen = _copy_busy(monkeypatch, 3)
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    assert [d["name"] for d in _docs(cfg)] == ["ТЕСТ старый Word.doc"] and seen["n"] == 3
+    assert not list((work / "копии_для_чтения").glob("*.tmp.docx"))
+
+
+def test_copy_busy_for_long_gives_advice_not_a_windows_error(tmp_path, fake_word, monkeypatch):
+    lib, work, cfg = _doc_lib(tmp_path)
+    _copy_busy(monkeypatch, 10 ** 6)
+    monkeypatch.setattr(ntd_formats, "COPY_BUSY_WAIT", 0.5)
+    assert ntd_index.main(["--config", str(cfg)]) == 2
+    con = connect_db(load_settings(cfg))
+    try:
+        (x,) = unread_files(con)
+    finally:
+        con.close()
+    assert x["reason"].startswith("копию .docx не удалось поставить на место: файл занят другой программой")
+    assert "WinError" not in x["reason"] and "Errno" not in x["reason"]
+
+
+def test_each_conversion_has_its_own_temporary_file(tmp_path, monkeypatch):
+    """Рабочий ПК: после первой неудачи одинаковые .doc падали уже на удалении временного файла — имя было
+    тем же, а файл ещё занят. Теперь у каждого перевода своё имя."""
+    names = []
+
+    class Session:
+        def convert(self, src, dst):
+            names.append(Path(dst).name)
+            Path(dst).write_bytes(b"docx")
+    monkeypatch.setattr(ntd_formats, "_word_session", lambda timeout: Session())
+    src = tmp_path / "а.doc"
+    src.write_bytes(b"doc")
+    for _ in range(2):
+        ntd_formats.doc_to_docx(src, tmp_path / "копии" / "abc.docx")
+    assert len(set(names)) == 2 and all(n.endswith(".tmp.docx") for n in names)
