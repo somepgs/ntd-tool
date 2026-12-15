@@ -1500,7 +1500,7 @@ def cli_args(argv=None):
                     "(вместе с --unit; величины находятся автоматически — сверяйте с оригиналом)")
     ap.add_argument("--num-to", metavar="ЧИСЛО", help="число в тексте не больше этого (вместе с --unit)")
     ap.add_argument("--unit", choices=UNIT_CHOICES, metavar="ЕДИНИЦА",
-                    help="единица числа: " + ", ".join(UNIT_CHOICES) + " (мм и м, МПа и кгс/см² "
+                    help="единица числа: " + ", ".join(UNIT_CHOICES).replace("%", "%%") + " (мм и м, МПа и кгс/см² "
                          "и т. п. пересчитываются друг в друга)")
     ap.add_argument("-s", "--section", action="append", metavar="РАЗДЕЛЫ",
                     help="искать только в этих разделах библиотеки (папках), через запятую: general,oil")

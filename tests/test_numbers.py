@@ -143,6 +143,13 @@ def test_terminal_number_filter(ws):
     assert "число: от 45 до 60 м" in out and "не менее 50 м" in out
 
 
+def test_terminal_help_lists_units():
+    """«%» среди единиц не ломает справку терминала (Python 3.14 проверяет её при запуске)."""
+    rc, out = run_tool("ntd_search.py", "--help")
+    assert rc == 0, out
+    assert "--num-from" in out and "кгс/см²" in out and "%," in out
+
+
 def test_window_unit_list_matches_program():
     js = (ROOT / "web" / "js" / "search-form.js").read_text(encoding="utf-8")
     m = re.search(r"const UNITS = \[([^\]]*)\]", js)
