@@ -178,7 +178,8 @@ def test_word_that_hangs_at_start_is_given_up_once_per_run(tmp_path, fake_word, 
 
 
 def test_powershell_that_ends_before_answering_needs_program():
-    s = WordSession(5, [sys.executable, "-c", "import sys; sys.stderr.write('AppLocker: запуск запрещён')"])
+    s = WordSession(5, [sys.executable, "-c",                    # байты UTF-8 — как бы ни была настроена консоль
+                        "import sys; sys.stderr.buffer.write('AppLocker: запуск запрещён'.encode('utf-8'))"])
     with pytest.raises(NeedProgram, match=r"^Microsoft Word не запустился \(AppLocker: запуск запрещён\)"):
         s.start()
 
