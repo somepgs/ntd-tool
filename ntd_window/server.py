@@ -6,7 +6,6 @@ import hmac
 import json
 import re
 import subprocess
-import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -124,8 +123,8 @@ class Handler(BaseHTTPRequestHandler):
             path = urllib.parse.unquote(u.path)
             if path == "/api/ping":
                 if self._token_ok(qs):
-                    self.app.touch()
-                return self.reply({"app": "ntd", "ok": True})
+                    self.app.touch((qs.get("w") or [""])[0][:64])     # w — id окна
+                return self.reply({"app": "ntd", "ok": True, "closing": self.app.closing()})
             if path in ("/", "/index.html"):
                 html_ = (WEB_DIR / "index.html").read_text(encoding="utf-8").replace("__NTD_TOKEN__", self.app.token)
                 return self.reply_bytes(200, html_.encode("utf-8"), "text/html; charset=utf-8",
@@ -162,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply_error(403, "Нет доступа. Закройте окно и запустите программу заново.")
             path = u.path
             if path == "/api/bye":                 # окно закрывается (или страница обновляется)
-                self.app.bye_at = time.time()
+                self.app.bye((qs.get("w") or [""])[0][:64])
                 return self.reply({"ok": True})
             self.app.touch()
             if path in POST_ROUTES:

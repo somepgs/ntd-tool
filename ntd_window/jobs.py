@@ -102,7 +102,8 @@ class Job:
         finally:
             code = proc.wait()
             with self.lock:
-                self.exit_code, self.running, self.finished, self.progress = code, False, time.time(), ""
+                # finished — раньше running: watchdog, увидев running=False, уже видит и время конца
+                self.exit_code, self.finished, self.progress, self.running = code, time.time(), "", False
             self.app.clear_caches()
             log.info("Индексация завершена, код %s", code)
 

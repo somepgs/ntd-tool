@@ -57,6 +57,9 @@ LOG_FILE = TOOL_DIR / "ntd_web.log"
 IDLE_LIMIT = 15 * 60      # от окна 15 минут нет сигналов — завершаемся
 FIRST_LIMIT = 10 * 60     # окно так и не открылось за 10 минут — завершаемся
 BYE_DELAY = 6             # окно закрыто: ждём 6 с (вдруг страницу просто обновили)
+CLOSING_WAIT = 20         # с: запуск ярлыком, а прежняя копия как раз завершается — столько ждём её конца
+WINDOW_SEEN = 5 * 60      # с: окно без сигнала дольше (закрылось, не попрощавшись) не держит программу; свёрнутое
+                          # окно Edge шлёт сигнал реже (раз в минуту), поэтому с запасом
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +88,8 @@ class App:
         self.server = None
         self.job = Job(self)
         self.started, self.last_ping, self.bye_at = time.time(), None, None
+        self.windows: dict = {}                      # открытые окна: id → время сигнала (ярлык при открытой
+        self._windows_lock = threading.Lock()        # программе открывает к ней второе окно)
         self.stopping = False
         self.render_lock = threading.Lock()          # PyMuPDF нельзя вызывать из нескольких потоков сразу
         self.docs = collections.OrderedDict()        # открытые PDF (последние 4)
@@ -94,8 +99,39 @@ class App:
     def cli_args(self) -> list:
         return ["--config", str(Path(self.config_arg).resolve())] if self.config_arg else []
 
-    def touch(self) -> None:
-        self.last_ping, self.bye_at = time.time(), None
+    def touch(self, window: str = "") -> None:
+        now = time.time()
+        with self._windows_lock:
+            self.last_ping, self.bye_at = now, None
+            if window:
+                self.windows[window] = now
+
+    def bye(self, window: str = "") -> None:
+        """Окно закрыто (или страница обновляется). Программа завершится (watchdog), только если других
+        открытых окон нет: иначе второе окно осталось бы без сервера."""
+        now = time.time()
+        with self._windows_lock:
+            self.windows.pop(window, None)
+            self.windows = {w: t for w, t in self.windows.items() if now - t < WINDOW_SEEN}
+            if not self.windows:
+                self.bye_at = now
+
+    def closing(self) -> bool:
+        """Окно закрыли, и программа вот-вот завершится (watchdog): новое окно к ней открывать нельзя —
+        оно осталось бы без сервера. Во время индексации программа не завершается."""
+        return self.stopping or (self.bye_at is not None and not self.job.running)
+
+    def why_stop(self, now: float) -> str | None:
+        """Пора ли программе завершиться (спрашивает watchdog): причина или None."""
+        if self.job.running:                      # во время индексации программа не завершается
+            return None
+        # окно закрыли во время индексации — после её конца ещё BYE_DELAY: вдруг к программе уже открыли новое окно
+        if self.bye_at and now - max(self.bye_at, self.job.finished or 0) > BYE_DELAY:
+            return "окно закрыто"
+        last = self.last_ping or self.started
+        if now - last > (IDLE_LIMIT if self.last_ping else FIRST_LIMIT):
+            return "нет связи с окном программы"
+        return None
 
     def registry(self) -> dict:
         """Статусы документов по реестру. Перечитываются, когда изменился реестр или индекс (строка документа
@@ -154,15 +190,9 @@ class App:
 def watchdog(app: App) -> None:
     while not app.stopping:
         time.sleep(2)
-        if app.job.running:
-            continue
-        now = time.time()
-        if app.bye_at and now - app.bye_at > BYE_DELAY:
-            app.shutdown("окно закрыто")
-            return
-        last = app.last_ping or app.started
-        if now - last > (IDLE_LIMIT if app.last_ping else FIRST_LIMIT):
-            app.shutdown("нет связи с окном программы")
+        why = app.why_stop(time.time())
+        if why:
+            app.shutdown(why)
             return
 
 
@@ -184,20 +214,36 @@ def bind_server(port0: int):
     raise NtdError(f"Не удалось занять порт {port0}–{port0 + 20}: {last}")
 
 
-def running_instance():
-    try:
-        d = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
-        port = int(d["port"])
-    except Exception:
-        return None
-    try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/api/ping", timeout=1.5) as r:
-            if json.load(r).get("app") == "ntd":
-                return port
-    except Exception:
-        return None
-    return None
+def running_instance(lock: Path | None = None, wait: float | None = None):
+    """Порт уже запущенной копии программы или None. Если её окно только что закрыли и она вот-вот завершится,
+    она не считается запущенной: новое окно к ней осталось бы без сервера («сервер не отвечает» после запуска
+    ярлыком сразу после закрытия окна). Тогда ждём её конца (до CLOSING_WAIT с) — и запускаемся заново."""
+    lock = lock or LOCK_FILE
+    end = time.monotonic() + (CLOSING_WAIT if wait is None else wait)
+    port = None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while True:
+        try:
+            p = int(json.loads(lock.read_text(encoding="utf-8"))["port"])
+            with opener.open(f"http://127.0.0.1:{p}/api/ping", timeout=1.5) as r:
+                reply = json.load(r)
+        except Exception:
+            # прежняя копия уже не отвечает; ждали её — дождаться, пока она уберёт свой .ntd_web.json
+            # (она стирает его, только если он ещё её, но проверка и удаление — не одно действие)
+            if port is not None and lock.exists() and time.monotonic() < end:
+                time.sleep(0.3)
+                continue
+            return None
+        if not isinstance(reply, dict) or reply.get("app") != "ntd":    # порт занят чужой программой
+            return None
+        if not reply.get("closing"):
+            return p
+        if time.monotonic() > end:
+            return None
+        if port is None:
+            port = p
+            log.info("Прежняя копия программы (порт %s) завершается — жду её конца", port)
+        time.sleep(0.3)
 
 
 def main(argv=None) -> int:
