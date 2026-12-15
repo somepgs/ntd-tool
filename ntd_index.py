@@ -39,7 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
-                        now_human, ocr_plan, safe_filename, setup_console, stem_text, text_lang, vocab_words)
+                        now_human, ocr_plan, safe_filename, setup_console, stem_text, swap_mark_path, text_lang,
+                        vocab_words)
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -796,18 +797,24 @@ def _single_file(db: Path) -> None:
 
 def replace_index(st, new: Path, tries: int = 20, pause: float = 0.5) -> None:
     """Новый индекс готов: заменить им прежний одной операцией (os.replace); прежний при этом удаляется.
+    На время замены ставится отметка (swap_mark_path): новые поиски ждут, а начатые успевают закончиться.
     В Windows прежний файл может быть на долю секунды открыт окном программы — несколько попыток с паузой."""
     last = None
-    for _ in range(tries):
-        try:
-            _single_file(new)
-            if st.index_db.exists():
-                _single_file(st.index_db)
-            os.replace(new, st.index_db)
-            return
-        except (OSError, sqlite3.Error) as e:
-            last = e
-            time.sleep(pause)
+    mark = swap_mark_path(st)
+    mark.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        for _ in range(tries):
+            try:
+                _single_file(new)
+                if st.index_db.exists():
+                    _single_file(st.index_db)
+                os.replace(new, st.index_db)
+                return
+            except (OSError, sqlite3.Error) as e:
+                last = e
+                time.sleep(pause)
+    finally:
+        mark.unlink(missing_ok=True)
     raise NtdError(f"Новый индекс готов, но заменить им прежний не удалось ({last}): файл индекса занят другой "
                    "программой (второе окно программы, поиск в терминале, антивирус, синхронизация OneDrive). "
                    "Подождите минуту и запустите «Пересоздать индекс» ещё раз — оно закончится сразу, без "

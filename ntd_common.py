@@ -27,6 +27,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import time
 import webbrowser
 from collections import Counter
 from dataclasses import dataclass, field
@@ -485,12 +486,37 @@ def new_index_path(st: Settings) -> Path:
     return st.index_db.with_name(st.index_db.name + "-new")
 
 
+SWAP_WAIT = 15.0          # с: столько новое подключение к индексу ждёт, пока «Пересоздать индекс» меняет файл
+SWAP_STALE = 60.0         # с: отметка старше — осталась от прерванной замены, её не ждём
+
+
+def swap_mark_path(st: Settings) -> Path:
+    """Отметка «индекс сейчас заменяется новым» (спецификация 08). Пока она есть, программа не открывает индекс
+    заново: в Windows файл, открытый хотя бы одним поиском, заменить нельзя, а окно открывает индекс на каждый
+    запрос — при частых поисках замена иначе могла не успеть."""
+    return st.index_db.with_name(st.index_db.name + "-swap")
+
+
+def wait_for_index_swap(st: Settings) -> None:
+    mark, end = swap_mark_path(st), time.monotonic() + SWAP_WAIT
+    while time.monotonic() < end:
+        try:
+            if time.time() - mark.stat().st_mtime > SWAP_STALE:
+                return
+        except OSError:
+            return                                        # отметки нет — индекс не заменяется
+        time.sleep(0.1)
+
+
 def connect_db(st: Settings, create: bool = False, db: Path | None = None) -> sqlite3.Connection:
     """
     Открыть индекс (db — другой файл индекса, например новый при пересоздании). create — создать, если нет.
     Номер схемы проверяется при любом открытии: индекс другой версии — понятное сообщение (NtdError).
+    Пока индекс заменяется новым (swap_mark_path), открытие ждёт до SWAP_WAIT секунд.
     """
     db = db or st.index_db
+    if db == st.index_db:
+        wait_for_index_swap(st)
     if not create and not db.exists():
         raise NtdError("Индекс ещё не создан. Сначала запустите индексацию: python ntd_index.py")
     if not fts5_available():

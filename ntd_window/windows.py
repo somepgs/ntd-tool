@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Действия, которые работают только в Windows (в облаке не проверяются — проверить на рабочем ПК)."""
+"""Действия, которые работают только в Windows (проверяет tests/test_windows.py на машине Windows автотестов)."""
 from __future__ import annotations
 
 import base64
+import html
 import os
+import re
 import subprocess
 import webbrowser
 from pathlib import Path
@@ -38,6 +40,15 @@ def _decode_any(b: bytes) -> str:
     return b.decode("utf-8", "replace")
 
 
+def ps_error(err: str) -> str:
+    """Первая строка ошибки PowerShell. Когда вывод перехвачен программой, PowerShell пишет ошибки не текстом,
+    а в виде CLIXML («#< CLIXML» и XML, где перевод строки — «_x000D__x000A_»): достаём из него сам текст."""
+    if err.lstrip().startswith("#< CLIXML"):
+        text = "".join(re.findall(r'<S S="Error">(.*?)</S>', err, re.S))
+        err = html.unescape(re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text))
+    return next((ln.strip() for ln in err.splitlines() if ln.strip()), "")
+
+
 PS_OUT = "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(({0}))))\n"
 
 
@@ -51,8 +62,8 @@ def powershell(script: str, timeout: int = 1800) -> str:
     p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", enc],
                        capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
     if p.returncode != 0:
-        err = _decode_any(p.stderr).strip()
-        raise NtdError("Не удалось выполнить действие Windows: " + (err.splitlines()[0] if err else f"код {p.returncode}"))
+        err = ps_error(_decode_any(p.stderr))
+        raise NtdError("Не удалось выполнить действие Windows: " + (err or f"код {p.returncode}"))
     out = p.stdout.decode("ascii", "ignore").strip()
     try:
         return base64.b64decode(out).decode("utf-8") if out else ""

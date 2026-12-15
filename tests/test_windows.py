@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Проверки только для Windows — то, что раньше проверял человек на рабочем ПК (список «Проверить на рабочем ПК»
-в docs/roadmap.md). Идут на машинах Windows автотестов GitHub; в Linux пропускаются.
+в docs/roadmap.md). Идут на машинах Windows автотестов GitHub; в Linux пропускаются (кроме разбора ошибки PowerShell).
 
 Что здесь:
 - файл, открытый «как в Excel» другой программой: реестр и словарь поиска не тронуты, сообщение «закройте файл»
@@ -40,7 +40,7 @@ import ntd_query as nq
 from ntd_common import version_label
 from ntd_registry import backup_dir, update_registry
 
-pytestmark = pytest.mark.skipif(os.name != "nt", reason="только Windows")
+windows_only = pytest.mark.skipif(os.name != "nt", reason="только Windows")
 
 if os.name == "nt":
     import ctypes
@@ -119,14 +119,19 @@ def windows() -> list:
     return found
 
 
-def wait_for(cond, seconds: float, what: str):
+def wait_for(cond, seconds: float, what: str, details=None):
     end = time.time() + seconds
     while time.time() < end:
         got = cond()
         if got:
             return got
         time.sleep(0.5)
-    pytest.fail(f"{what} (ждали {seconds:.0f} с)")
+    pytest.fail(f"{what} (ждали {seconds:.0f} с)" + (f"\n{details()}" if details else ""))
+
+
+def new_windows(theirs: set) -> str:
+    """Для сообщения об ошибке: какие окна появились за время теста."""
+    return "Новые окна: " + repr([w[1:] for w in windows() if w[0] not in theirs])
 
 
 def find_edge() -> Path | None:
@@ -152,6 +157,7 @@ def installed_copy(dest: Path) -> Path:
 
 
 # --- файл открыт в Excel (спецификации 07 и 11.3) ----------------------------------------------------------
+@windows_only
 def test_registry_held_open_like_excel_is_not_touched_and_updates_after(tmp_path, clock):  # noqa: F811
     st = settings(tmp_path)
     update_registry(st, docs("a.pdf"))
@@ -165,6 +171,7 @@ def test_registry_held_open_like_excel_is_not_touched_and_updates_after(tmp_path
     assert len(list(backup_dir(st).iterdir())) == 1                       # и перед записью сделана копия
 
 
+@windows_only
 def test_dictionary_held_open_like_excel_keeps_search_working(dst, ddb, tmp_path):  # noqa: F811
     st2 = dataclasses.replace(dst, registry=tmp_path / "реестр_НТД.xlsx")
     nq.ensure_dictionary(st2)
@@ -179,6 +186,7 @@ def test_dictionary_held_open_like_excel_keeps_search_working(dst, ddb, tmp_path
 
 
 # --- «Пересоздать индекс» из окна, поиск в это время (спецификация 08) --------------------------------------
+@windows_only
 def test_rebuild_from_the_window_while_searching_replaces_the_index(tmp_path):
     lib, work = tmp_path / "lib", tmp_path / "work"
     lib.mkdir()
@@ -221,12 +229,26 @@ def test_rebuild_from_the_window_while_searching_replaces_the_index(tmp_path):
 
 
 # --- PowerShell, окно выбора папки, ярлыки (спецификация 06) ------------------------------------------------
+@windows_only
 def test_powershell_passes_russian_paths_both_ways():
     from ntd_window.windows import PS_OUT, powershell, psq
     s = r"C:\Нормы\Пожарная безопасность\СН РК 2.02-03-2023 «Склады» (ред. 2026) — Қазақша.pdf"
     assert powershell(PS_OUT.format(psq(s))) == s
 
 
+def test_powershell_error_is_shown_as_text_not_xml():
+    """PowerShell, чей вывод перехвачен, пишет ошибку в виде CLIXML — человеку показывается сам текст ошибки."""
+    from ntd_window.windows import ps_error
+    clixml = ('#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+              '<Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules for first use.</AV></PR></MS>'
+              '</Obj><S S="Error">Exception calling "Save": "Нет доступа к &lt;Рабочий стол&gt;"_x000D__x000A_</S>'
+              '<S S="Error">At line:12 char:3_x000D__x000A_</S></Objs>')
+    assert ps_error(clixml) == 'Exception calling "Save": "Нет доступа к <Рабочий стол>"'
+    assert ps_error("Отказано в доступе.\r\nстрока 2") == "Отказано в доступе."
+    assert ps_error("") == ""
+
+
+@windows_only
 def test_folder_dialog_opens_and_cancel_changes_nothing(tmp_path):
     from ntd_window.windows import pick_path
     before = {w[0] for w in windows()}
@@ -235,12 +257,14 @@ def test_folder_dialog_opens_and_cancel_changes_nothing(tmp_path):
                          daemon=True)
     t.start()
     dlg = wait_for(lambda: next((w for w in windows() if w[0] not in before and w[2] == "#32770"
-                                 and w[3] == "powershell.exe"), None), 60, "окно выбора папки не появилось")
+                                 and w[3] == "powershell.exe"), None), 60, "окно выбора папки не появилось",
+                   lambda: new_windows(before))
     u32.PostMessageW(dlg[0], WM_CLOSE, 0, 0)                               # как кнопка «Отмена»
     t.join(60)
     assert res.get("v") == ""
 
 
+@windows_only
 def test_window_opens_a_folder_in_explorer(tmp_path):
     lib, work = tmp_path / "Нормы", tmp_path / "Рабочая папка"
     lib.mkdir()
@@ -251,7 +275,8 @@ def test_window_opens_a_folder_in_explorer(tmp_path):
     try:
         assert jcall(a, "POST", "/api/open", {"what": "tables"})[0] == 200       # «Открыть папку с таблицами»
         win = wait_for(lambda: next((w for w in windows() if w[0] not in theirs and w[2] == "CabinetWClass"
-                                     and w[1].endswith("tables")), None), 60, "Проводник не открыл папку")
+                                     and w[1].endswith("tables")), None), 60, "Проводник не открыл папку",
+                   lambda: new_windows(theirs))
         u32.PostMessageW(win[0], WM_CLOSE, 0, 0)
     finally:
         stop_server(a)
@@ -264,6 +289,7 @@ def shortcut_props(lnk: Path) -> list:
     return powershell(script).split("\n")
 
 
+@windows_only
 def test_shortcut_opens_the_edge_window_and_the_program_ends_after_it_is_closed(tmp_path):
     assert find_edge(), "Microsoft Edge не найден"
     prog = installed_copy(tmp_path / "NTD_tool")
@@ -298,7 +324,8 @@ def test_shortcut_opens_the_edge_window_and_the_program_ends_after_it_is_closed(
         with opener.open(f"http://127.0.0.1:{port}/api/ping", timeout=10) as r:
             assert json.load(r)["app"] == "ntd"
         win = wait_for(lambda: next((w for w in windows() if w[0] not in theirs and w[1] == APP_TITLE
-                                     and w[3] == "msedge.exe"), None), 90, "окно Edge не открылось")
+                                     and w[3] == "msedge.exe"), None), 90, "окно Edge не открылось",
+                   lambda: new_windows(theirs))
         assert win[2].startswith("Chrome_WidgetWin")
         time.sleep(3)                                                      # окно успело прислать «я открыто»
         u32.PostMessageW(win[0], WM_CLOSE, 0, 0)                           # пользователь закрыл окно
@@ -321,6 +348,7 @@ def edge_dom(edge: Path, url: str, profile: Path) -> str:
     return p.stdout.decode("utf-8", "replace")
 
 
+@windows_only
 def test_edge_draws_the_search_and_settings_pages(app, tmp_path):  # noqa: F811
     edge = find_edge()
     assert edge, "Microsoft Edge не найден"
@@ -363,6 +391,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
 '''
 
 
+@windows_only
 def test_console_shows_russian_text_without_garbage(ws, tmp_path):
     helper, out = tmp_path / "console_helper.py", tmp_path / "console.txt"
     helper.write_text(CONSOLE_HELPER, encoding="utf-8")
