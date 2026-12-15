@@ -59,7 +59,8 @@ def api_docs(req, qs):
                     "ocr_pages": r["ocr_pages"] or 0, "images": r["images_no_text"] or 0,
                     "indexed_at": r["indexed_at"] or "", "warnings": r["warnings"] or "",
                     "status": {"level": lvl, "label": label}, "section": sec_of.get(r["id"], ""),
-                    "pdf": bool(pdf_file(r)), "copy": bool(r["copy"])})   # copy — PDF-копия DjVu (спец. 12)
+                    "pdf": bool(pdf_file(r)),
+                    "copy": bool(r["copy"]) and pdf_file(r) == r["copy"]})   # copy — PDF-копия DjVu (спец. 12)
     unread = [{"name": x["name"], "relpath": x["relpath"], "reason": x["reason"], "kind": x["kind"],
                "section": f"{x['root']}::{section_folder(x['relpath'])}" if x["root"] else ""}
               for x in unread_files(con, req.app.st.library)]                # «Не прочитаны» (спецификация 12)
@@ -128,7 +129,8 @@ def api_search(req, b):
         entry = h["entry"]
         spans = spans_list(h["spans"]) if pdf_file(h) else []
         out.append({"id": h["id"], "doc_id": h["doc_id"], "label": h["label"], "sub": h["sub"],
-                    "relpath": h["relpath"], "ext": h["ext"], "pdf": bool(pdf_file(h)), "copy": bool(h.get("copy")),
+                    "relpath": h["relpath"], "ext": h["ext"], "pdf": bool(pdf_file(h)),
+                    "copy": bool(h.get("copy")) and pdf_file(h) == h["copy"],
                     "page": h["page"] or 0, "page_end": h["page_end"] or 0,
                     "clause": h["clause"] or "", "loc": h["loc"], "kind": h["kind"], "lang": h["lang"] or RU,
                     "source": h["source"],

@@ -10,9 +10,10 @@
 - PowerShell с русскими путями, окно выбора папки, папка в Проводнике, ярлыки (спецификация 06);
 - запуск ярлыком: окно Edge в режиме приложения, программа завершается после закрытия окна (спецификация 06);
 - окно рисуется в Edge, номер версии в «Настройках» (спецификации 06 и 09);
-- русский текст в консоли Windows без «кракозябр» (спецификация 11.5).
+- русский текст в консоли Windows без «кракозябр» (спецификация 11.5);
+- чтение старого Word .doc: сценарий PowerShell с подменой Word, Word не ответил, Word нет (спецификация 12).
 
-Чего здесь нет (нужен рабочий ПК): Excel (открыть файл, фильтры, списки), буфер обмена и вставка в Word,
+Чего здесь нет (нужен рабочий ПК): Excel (открыть файл, фильтры, списки), настоящий Word (.doc), буфер обмена и вставка в Word,
 программы по умолчанию (PDF на нужной странице), Python из Microsoft Store (pymanager).
 Ни один тест не трогает рабочий стол, меню «Пуск» и папку программы: всё — во временных папках.
 """
@@ -256,6 +257,99 @@ def test_powershell_error_is_shown_as_text_not_xml():
     assert ps_error(clixml) == 'Exception calling "Save": "Нет доступа к <Рабочий стол>"'
     assert ps_error("Отказано в доступе.\r\nстрока 2") == "Отказано в доступе."
     assert ps_error("") == ""
+
+
+# --- Старый Word .doc (спецификация 12, раздел В): сценарий PowerShell с подменой Word ------------------------
+# Подмена Word: те же свойства и методы, что вызывает сценарий; пишет вызовы в файл FAKE_WORD_LOG, «копия .docx» —
+# копия исходного файла. «пароль» в имени — ошибка пароля, «завис» — Word не отвечает.
+FAKE_WORD_PS = r"""& {
+  function global:Log([string]$s) { Add-Content -LiteralPath $env:FAKE_WORD_LOG -Value $s -Encoding UTF8 }
+  $docs = New-Object PSObject -Property @{ Count = 0 }
+  $docs | Add-Member ScriptMethod Open {
+    param($f, $cc, $ro, $recent, $pw1, $pw2, $rev)
+    Log ('OPEN|' + $f + '|' + $cc + '|' + $ro + '|' + $recent + '|' + $pw1)
+    if ($f -like '*пароль*') { throw 'Неверный пароль. Word не может открыть документ.' }
+    if ($f -like '*завис*') { Start-Sleep -Seconds 600 }
+    $d = New-Object PSObject -Property @{ Src = $f }
+    $d | Add-Member ScriptMethod ConvertNumbersToText { Log 'NUMBERS' }
+    $d | Add-Member ScriptMethod SaveAs2 { param($p, $fmt) Log ('SAVE|' + $p + '|' + $fmt); Copy-Item -LiteralPath $this.Src -Destination $p }
+    $d | Add-Member ScriptMethod Close { param($x) Log ('CLOSE|' + $x) }
+    $d
+  }
+  $w = New-Object PSObject -Property @{ Visible = $true; DisplayAlerts = -1; AutomationSecurity = 1 }
+  $w | Add-Member NoteProperty Documents $docs
+  $w | Add-Member ScriptMethod Quit { param($x) Log ('QUIT|' + $x + '|' + $this.Visible + '|' + $this.DisplayAlerts + '|' + $this.AutomationSecurity) }
+  $w
+}"""
+
+
+@windows_only
+def test_word_script_converts_with_stand_in_for_word(tmp_path, monkeypatch):
+    """Настоящий PowerShell, сценарий программы, Word — подмена: русские и казахские пути туда и обратно, только
+    чтение без списка последних файлов, неверный пароль вместо окна, автонумерация — текстом до сохранения
+    в .docx (12), макросы и окна выключены, свой Word закрывается без сохранения."""
+    import make_test_docs as mtd
+
+    from ntd_common import NtdError
+    from ntd_formats import DOC_PASSWORD, WordSession
+    log = tmp_path / "word.log"
+    monkeypatch.setenv("FAKE_WORD_LOG", str(log))
+    folder = tmp_path / "Нормы — Қазақ тілі"
+    folder.mkdir()
+    src, out = folder / "СН РК старый «Склады».doc", folder / "копия.docx"
+    mtd.build_docx(src)
+    s = WordSession(60, factory=FAKE_WORD_PS)
+    s.start()
+    try:
+        s.convert(src, out)
+        assert out.read_bytes() == src.read_bytes()
+        with pytest.raises(NtdError) as e:
+            s.convert(folder / "с паролем.doc", folder / "п.docx")
+        assert str(e.value) == DOC_PASSWORD
+    finally:
+        s.close()
+    lines = log.read_text(encoding="utf-8-sig").splitlines()
+    assert lines[:4] == [f"OPEN|{src}|False|True|False|ntd-tool: no password", "NUMBERS", f"SAVE|{out}|12", "CLOSE|0"]
+    assert lines[-1] == "QUIT|0|False|0|3"
+
+
+@windows_only
+def test_word_script_gives_up_on_word_that_hangs(tmp_path, monkeypatch):
+    from ntd_common import NtdError
+    from ntd_formats import WordSession
+    monkeypatch.setenv("FAKE_WORD_LOG", str(tmp_path / "word.log"))
+    s = WordSession(5, factory=FAKE_WORD_PS)
+    s.start()
+    proc = s.proc
+    t0 = time.time()
+    with pytest.raises(NtdError, match="Word не ответил за 5 с"):
+        s.convert(tmp_path / "завис.doc", tmp_path / "з.docx")
+    assert time.time() - t0 < 60 and s.proc is None and proc.poll() is not None    # сценарий закрыт
+
+
+@windows_only
+def test_word_script_gives_up_on_word_that_hangs_at_start():
+    """Word завис при запуске (окно активации, первый запуск): «Microsoft Word не запустился», без зависания."""
+    from ntd_formats import NeedProgram, WordSession
+    s = WordSession(5, factory="& { Start-Sleep -Seconds 600 }")
+    t0 = time.time()
+    with pytest.raises(NeedProgram, match=r"^Microsoft Word не запустился \(не ответил за 5 с\)"):
+        s.start()
+    assert time.time() - t0 < 90 and s.proc is None
+
+
+@windows_only
+def test_word_absent_on_this_machine_is_explained():
+    """На машине автотестов GitHub Word нет: программа говорит об этом, а сценарий с настоящим Word.Application
+    выполняется в PowerShell без ошибок синтаксиса и без зависания."""
+    from ntd_formats import NO_WORD, NeedProgram, WordSession, find_word
+    if find_word() == "":
+        pytest.skip("на этой машине есть Word")
+    assert find_word() == NO_WORD
+    s = WordSession(120)
+    with pytest.raises(NeedProgram, match=r"^Microsoft Word не запустился \("):
+        s.start()
+    assert s.proc is None
 
 
 @windows_only

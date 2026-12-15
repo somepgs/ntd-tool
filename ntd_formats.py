@@ -8,6 +8,9 @@ Excel (.xlsx, .xlsm — openpyxl; .xls — xlrd): фрагмент — стро�
 и шапка столбцов (шапку программа определяет сама — авто). Макросы не выполняются: читаются только значения
 ячеек; у формулы — значение, которое Excel записал в файл при последнем сохранении.
 
+Старый Word (.doc — установленный Microsoft Word): Word без окон, только для чтения и с выключенными макросами
+сохраняет копию .docx (номера автонумерации — текстом), дальше — обычный разбор DOCX. Копия — там же, где у DjVu.
+
 DjVu (.djvu, .djv — программа DjVuLibre): PDF-копия для чтения (страница — картинка, текстовый слой DjVu, если
 он есть, — невидимым текстом с координатами), дальше — обычный разбор PDF: пункты, OCR страниц без текста,
 подсветка и картинка участка страницы. Копия — в папке «копии_для_чтения» рядом с индексом, имя — по отпечатку
@@ -83,6 +86,13 @@ def format_lines(st) -> list:
         tools, problem = find_djvulibre(getattr(st, "djvulibre", "") or "")
         out.append(("ok", f"DjVu: читается — программа DjVuLibre: {tools}") if tools else
                    ("warn", f"DjVu: не читается — {problem}. Пока её нет, файлы DjVu — в списке «Не прочитаны»"))
+    if ".doc" not in exts:
+        out.append(("warn", "Word .doc (старый): не включён в настройках ([index] extensions) — такие файлы не ищутся"))
+    else:
+        problem = find_word()
+        out.append(("ok", "Word .doc (старый): читается — через установленный Microsoft Word") if not problem else
+                   ("warn", f"Word .doc (старый): не читается — {problem}. Пока Word нет, файлы .doc — в списке "
+                            "«Не прочитаны»"))
     out.append(("ok", "не читаются: " + ", ".join(SIMILAR) + " — такие файлы видны во вкладке «Документы» "
                       "в списке «Не прочитаны» с советом"))
     return out
@@ -818,3 +828,359 @@ def extract_djvu(path: Path, opts, progress=None, extract_pdf=None) -> dict:
     res["copy"] = str(copy)
     res["warnings"] = [DJVU_COPY_NOTE] + notes + res["warnings"]
     return res
+
+
+# ---------------------------------------------------------------------------
+# Старый Word (.doc): установленный Microsoft Word сохраняет копию .docx (спецификация 12, раздел В)
+# ---------------------------------------------------------------------------
+DOC_EXTS = (".doc",)
+DOC_SOURCE = "документ .doc, прочитан через Word: номера автонумерации — авто, сверить с оригиналом"
+WORD_TIMEOUT = 120           # с на один файл — значение [formats] word_timeout по умолчанию
+_AS_DOCX = "откройте файл в Word, сохраните как .docx, а .doc уберите из папки библиотеки"
+NO_WORD = f"нужен Microsoft Word — на этом компьютере его нет. Или {_AS_DOCX}"
+WORD_POLICY = ("Word не запустить из программы: PowerShell на этом компьютере ограничен политикой ({mode}) — "
+               f"{_AS_DOCX}")
+WORD_START = f"Microsoft Word не запустился ({{detail}}) — проверьте, что Word открывается сам; или {_AS_DOCX}"
+DOC_PASSWORD = ("документ Word защищён паролем — снимите пароль в Word (Файл → Сведения → Защита документа) "
+                "или сохраните копию без пароля")
+DOC_TIMEOUT = ("Word не ответил за {sec} с — файл пропущен (документы, которые вы открыли в Word сами, не тронуты). "
+               "Откройте файл в Word: не задаёт ли он вопросов? Время ожидания — [formats] word_timeout")
+DOC_FAILED = f"Word не смог открыть или сохранить файл ({{detail}}) — {_AS_DOCX}"
+DOC_COPY_NOTE = ("документ .doc прочитан через Word: копия .docx — в папке «копии_для_чтения» рядом с индексом, "
+                 "номера автонумерации превращены в текст (авто) — сверить с оригиналом")
+_WRONG_PASSWORD = "ntd-tool: no password"     # заведомо неверный пароль: файл с паролем не откроется без окна
+WORD_FACTORY = "New-Object -ComObject Word.Application"
+
+# Сценарий PowerShell: свой экземпляр Word на всю индексацию. Строки запроса и ответа — латиницей (Base64 UTF-8):
+# русские и казахские пути не зависят от кодировки консоли. Запрос: «откуда<TAB>куда»; пустая строка — конец.
+# Ответ: BEFORE <номера процессов Word для программ до запуска своего>, затем READY <номера своего Word> |
+# NOWORD <Base64 причины> | POLICY <режим>; на файл — OK | ERR <код> <Base64>.
+WORD_SCRIPT = r"""
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+  'POLICY ' + $ExecutionContext.SessionState.LanguageMode; exit
+}
+$ErrorActionPreference = 'Stop'
+function Say([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
+function B64([string]$s) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }
+function UnB64([string]$s) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
+# Word, запущенный программой (COM), — с ключом /Automation; Word, который открыл человек, — без него
+function Words { @(Get-CimInstance Win32_Process -Filter "Name='WINWORD.EXE'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match '/Automation' } | ForEach-Object { [int]$_.ProcessId }) }
+$before = Words
+Say ('BEFORE ' + ($before -join ','))
+try {
+  $word = __FACTORY__
+  $word.Visible = $false
+  $word.DisplayAlerts = 0              # wdAlertsNone: никаких окон с вопросами
+  $word.AutomationSecurity = 3         # msoAutomationSecurityForceDisable: макросы выключены
+} catch {
+  Say ('NOWORD ' + (B64 $_.Exception.Message))
+  if ($word -ne $null) { try { $word.Quit(0) } catch { } }
+  exit
+}
+$mine = @(Words | Where-Object { $before -notcontains $_ })
+Say ('READY ' + ($mine -join ','))
+$m = [Type]::Missing
+$pw = '__PASSWORD__'
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ([string]::IsNullOrEmpty($line)) { break }
+  $parts = $line.Split("`t")
+  $doc = $null
+  try {
+    # Open(FileName, ConfirmConversions, ReadOnly, AddToRecentFiles, PasswordDocument, PasswordTemplate, Revert,
+    #      WritePasswordDocument, WritePasswordTemplate, Format, Encoding, Visible)
+    $doc = $word.Documents.Open((UnB64 $parts[0]), $false, $true, $false, $pw, $pw, $false, $m, $m, $m, $m, $false)
+    [void]$doc.ConvertNumbersToText()  # номера автонумерации — текстом (меняется только копия)
+    $doc.SaveAs2((UnB64 $parts[1]), 12)  # wdFormatXMLDocument (.docx)
+    Say 'OK'
+  } catch {
+    $e = $_.Exception
+    while ($e.InnerException -ne $null) { $e = $e.InnerException }
+    Say ('ERR ' + $e.HResult + ' ' + (B64 $e.Message))
+  } finally {
+    if ($doc -ne $null) { try { $doc.Close(0) } catch { } }
+  }
+}
+# Документ, который человек открыл двойным щелчком, мог попасть в этот Word: тогда Word не закрываем, а показываем
+try { if ($word.Documents.Count -eq 0) { $word.Quit(0) } else { $word.Visible = $true } } catch { }
+"""
+
+
+_PASSWORD_HRESULT = -2146822880       # 0x800A1520 — ошибка Word 5408 «пароль неверный» (сверить на рабочем ПК)
+KILL_NEW_WORD = r"""
+$before = @(__BEFORE__)
+Get-CimInstance Win32_Process -Filter "Name='WINWORD.EXE'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match '/Automation' -and $before -notcontains [int]$_.ProcessId } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+"""
+
+
+def _kill_new_automation_word(before: list) -> None:
+    """Word не ответил при запуске (окно активации, первый запуск): закрыть Word, который запущен для программ
+    (/Automation) после снимка before, — то есть свой. Word, который открыл человек, не трогается."""
+    if os.name != "nt":
+        return
+    from ntd_window.windows import powershell
+    try:
+        powershell(KILL_NEW_WORD.replace("__BEFORE__", ",".join(str(int(x)) for x in before) or ""), timeout=60)
+    except Exception:
+        pass
+
+
+def find_word() -> str:
+    """"" — Microsoft Word есть (зарегистрирован в Windows для запуска из программ); иначе — что сделать."""
+    if os.name != "nt":
+        return NO_WORD
+    import winreg
+    try:
+        winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Word.Application\CLSID").Close()
+        return ""
+    except OSError:
+        return NO_WORD
+
+
+def word_script(factory: str = WORD_FACTORY) -> str:
+    """Сценарий PowerShell для Word; factory — как получить Word (в автотестах Windows — подмена без Word)."""
+    return WORD_SCRIPT.replace("__FACTORY__", factory).replace("__PASSWORD__", _WRONG_PASSWORD)
+
+
+def _b64(s: str) -> bytes:
+    import base64
+    return base64.b64encode(s.encode("utf-8"))
+
+
+def _unb64(s: str) -> str:
+    import base64
+    try:
+        return base64.b64decode(s).decode("utf-8", "replace")
+    except ValueError:
+        return s
+
+
+class WordSession:
+    """Свой экземпляр Word на всю индексацию (один сценарий PowerShell на пачку .doc). Не ответил за timeout
+    секунд — сценарий и свой Word закрываются принудительно, следующий файл запускает Word заново."""
+
+    def __init__(self, timeout: int = WORD_TIMEOUT, cmd: list | None = None, factory: str = WORD_FACTORY):
+        self.timeout, self.cmd, self.factory = max(1, int(timeout)), cmd, factory
+        self.proc, self.pids, self.err = None, [], []
+
+    def _command(self) -> list:
+        if self.cmd:
+            return self.cmd
+        import base64
+        enc = base64.b64encode(word_script(self.factory).encode("utf-16-le")).decode("ascii")
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", enc]
+
+    def start(self) -> None:
+        import queue
+        import threading
+        try:
+            self.proc = subprocess.Popen(self._command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+        except OSError as e:
+            raise NeedProgram(WORD_START.format(detail=f"PowerShell не запустился: {e}"))
+        self.lines = queue.Queue()
+
+        def pump(stream, put, text):
+            for raw in iter(stream.readline, b""):
+                put(raw.decode("ascii", "replace").strip() if text else raw)
+            put(None)
+        threading.Thread(target=pump, args=(self.proc.stdout, self.lines.put, True), daemon=True).start()
+        threading.Thread(target=pump, args=(self.proc.stderr, self.err.append, False), daemon=True).start()
+        before = None
+        try:
+            word, _, rest = self._answer().partition(" ")
+            if word == "BEFORE":
+                before = [int(x) for x in rest.split(",") if x.strip().isdigit()]
+                word, _, rest = self._answer().partition(" ")
+        except NtdError as e:               # PowerShell не ответил или завершился до ответа — Word «не запустился»
+            hung = str(e).startswith("Word не ответил")
+            if hung and before is not None:
+                _kill_new_automation_word(before)
+            raise NeedProgram(WORD_START.format(detail=f"не ответил за {self.timeout} с" if hung else self._why()))
+        if word == "READY":
+            self.pids = [int(x) for x in rest.split(",") if x.strip().isdigit()]
+            return
+        self.close()
+        if word == "POLICY":
+            raise NeedProgram(WORD_POLICY.format(mode=rest or "?"))
+        raise NeedProgram(WORD_START.format(detail=_unb64(rest)[:200] if word == "NOWORD" else self._why()))
+
+    def _why(self) -> str:
+        import time
+        from ntd_window.windows import _decode_any, ps_error
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for _ in range(50):                        # поток чтения ошибок дочитывает их после завершения процесса
+            if None in self.err:
+                break
+            time.sleep(0.02)
+        raw = b"".join(x for x in self.err if x)
+        return ps_error(_decode_any(raw)) or "PowerShell завершился без ответа"
+
+    def _answer(self) -> str:
+        import queue
+        try:
+            line = self.lines.get(timeout=self.timeout)
+        except queue.Empty:
+            self.kill()
+            raise NtdError(DOC_TIMEOUT.format(sec=self.timeout))
+        if line is None:                                       # PowerShell завершился
+            self.kill()
+            raise NtdError(DOC_FAILED.format(detail=self._why()))
+        return line
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def convert(self, src: Path, dst: Path) -> None:
+        """src (.doc) → dst (.docx). Ошибка Word — NtdError с причиной и советом."""
+        try:
+            self.proc.stdin.write(_b64(str(src)) + b"\t" + _b64(str(dst)) + b"\n")
+            self.proc.stdin.flush()
+        except OSError:
+            self.kill()
+            raise NtdError(DOC_FAILED.format(detail=self._why()))
+        word, _, rest = self._answer().partition(" ")
+        if word == "OK":
+            return
+        code, _, msg = rest.partition(" ")
+        msg = _unb64(msg).strip()
+        low = msg.lower()
+        if code.strip() == str(_PASSWORD_HRESULT) or "парол" in low or "password" in low:
+            raise NtdError(DOC_PASSWORD)
+        raise NtdError(DOC_FAILED.format(detail=(msg or rest)[:200]))
+
+    def close(self) -> None:
+        """Обычное завершение: Word закрывается сам (без сохранения — файлы библиотеки не меняются)."""
+        if self.proc is None:
+            return
+        try:
+            self.proc.stdin.write(b"\n")
+            self.proc.stdin.close()
+            self.proc.wait(timeout=60)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            self.kill()
+        self.proc = None
+
+    def kill(self) -> None:
+        """Принудительно: сценарий и только свой Word (по номерам процессов, которые появились при его запуске)."""
+        import signal
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for pid in self.pids:
+            try:
+                os.kill(pid, signal.SIGTERM)                   # в Windows — TerminateProcess
+            except OSError:
+                pass
+        self.proc, self.pids = None, []
+
+
+_WORD: WordSession | None = None
+_WORD_BROKEN: list = []       # Word не запустился в этой индексации: остальные .doc — сразу в «Не прочитаны»
+_AT_EXIT: list = []
+
+
+def _word_session(timeout: int) -> WordSession:
+    global _WORD
+    if _WORD_BROKEN:
+        raise NeedProgram(_WORD_BROKEN[0])
+    if _WORD is None or not _WORD.alive():
+        if not _AT_EXIT:
+            import atexit
+            _AT_EXIT.append(atexit.register(close_word))
+        _WORD = None
+        session = WordSession(timeout)
+        try:
+            session.start()
+        except NeedProgram as e:
+            _WORD_BROKEN.append(str(e))
+            raise
+        _WORD = session
+    return _WORD
+
+
+def close_word() -> None:
+    """Закрыть свой Word после индексации (ntd_index вызывает в конце; при выходе — ещё раз, на всякий случай)."""
+    global _WORD
+    _WORD_BROKEN.clear()
+    if _WORD is not None:
+        _WORD.close()
+        _WORD = None
+
+
+def doc_to_docx(path: Path, out: Path, timeout: int = WORD_TIMEOUT) -> None:
+    """Копия .docx через Word: во временный файл рядом, затем на место целиком."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.{os.getpid()}.tmp.docx")     # своё имя: индексация и сравнение — не мешают
+    tmp.unlink(missing_ok=True)
+    try:
+        _word_session(timeout).convert(path.resolve(), tmp.resolve())
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def extract_doc(path: Path, opts, progress=None, extract_docx=None) -> dict:
+    """.doc → копия .docx (по отпечатку файла; готовая берётся как есть, Word не нужен) → extract_docx."""
+    from ntd_registry import file_sha256
+    try:
+        sha = file_sha256(path)
+    except OSError as e:
+        raise NtdError(NO_ACCESS + _detail(e))
+    folder = Path(getattr(opts, "copies", "") or (Path(tempfile.gettempdir()) / f"ntd_{COPIES_DIR}"))
+    copy = folder / f"{sha}.docx"
+    if not copy.is_file():
+        problem = find_word()
+        if problem:
+            raise NeedProgram(problem)
+        doc_to_docx(path, copy, getattr(opts, "word_timeout", WORD_TIMEOUT) or WORD_TIMEOUT)
+    try:
+        res = extract_docx(copy, opts, progress)
+    except Exception as e:
+        copy.unlink(missing_ok=True)                 # испорченную копию — заново в следующий раз
+        raise NtdError(DOC_FAILED.format(detail=f"копия .docx не читается: {str(e)[:200]}"))
+    res["copy"] = str(copy)
+    # номера автонумерации Word превратил в текст; где осталась автонумерация (например, в надписях), — предупреждение
+    # DOCX «автонумерация не извлекается» остаётся
+    keep = _has_auto_numbers(copy)
+    res["warnings"] = [DOC_COPY_NOTE] + [w for w in res["warnings"] if keep or not w.startswith("DOCX: автонумерация")]
+    return res
+
+
+_NUM_ID_RE = re.compile(rb'<w:numId w:val="(\d+)"')
+_STYLE_RE = re.compile(rb'<w:style\b[^>]*w:styleId="([^"]+)"[^>]*>(.*?)</w:style>', re.S)
+_PARA_RE = re.compile(rb"<w:p\b.*?</w:p>", re.S)
+_PSTYLE_RE = re.compile(rb'<w:pStyle w:val="([^"]+)"')
+
+
+def _has_auto_numbers(docx_path: Path) -> bool:
+    """Есть ли в .docx абзацы с автонумерацией: свой номер списка (numId ≠ 0) или стиль с нумерацией без отмены.
+    Не прочитался — считаем, что есть (предупреждение лишним не бывает)."""
+    try:
+        with zipfile.ZipFile(docx_path) as z:
+            body = z.read("word/document.xml")
+            styles = z.read("word/styles.xml") if "word/styles.xml" in z.namelist() else b""
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return True
+    numbered = {m.group(1) for m in _STYLE_RE.finditer(styles)
+                if any(n != b"0" for n in _NUM_ID_RE.findall(m.group(2)))}
+    for p in _PARA_RE.finditer(body):
+        ids = _NUM_ID_RE.findall(p.group(0))
+        if ids:
+            if any(n != b"0" for n in ids):
+                return True
+            continue
+        st = _PSTYLE_RE.search(p.group(0))
+        if st and st.group(1) in numbered:
+            return True
+    return False

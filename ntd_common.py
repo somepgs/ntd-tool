@@ -94,6 +94,7 @@ class Settings:
     soft_share: float = 0.3     # мягкое совпадение: доля «веса» слов запроса в пункте (спецификация 11, 11.4)
     near: int = 3               # «упоминается»: не больше стольких слов между словами понятия (11.5)
     djvulibre: str = ""         # папка программы DjVuLibre; пусто — искать в обычных местах (спецификация 12)
+    word_timeout: int = 120     # с: сколько ждать Word на один файл .doc (спецификация 12, требование 21)
 
 
 def resolve_path(p: str) -> Path:
@@ -104,7 +105,7 @@ def resolve_path(p: str) -> Path:
 
 
 CONFIG_EXAMPLE = "config.example.ini"
-DEFAULT_EXTENSIONS = "pdf, docx, txt, xlsx, xlsm, xls, djvu, djv"   # [index] extensions по умолчанию (спец. 12)
+DEFAULT_EXTENSIONS = "pdf, docx, doc, txt, xlsx, xlsm, xls, djvu, djv"   # [index] extensions по умолчанию (спец. 12)
 
 
 def ensure_config(path: Path) -> Path:
@@ -185,6 +186,7 @@ def load_settings(config_path=None) -> Settings:
         soft_share=max(0.0, min(1.0, gf("search", "soft_share", 0.3))),
         near=max(0, min(50, gi("search", "near", 3))),
         djvulibre=g("formats", "djvulibre", ""),
+        word_timeout=max(10, min(3600, gi("formats", "word_timeout", 120))),
     )
 
 
@@ -585,7 +587,7 @@ def pdf_file(row) -> str:
     (DjVu → PDF, спецификация 12); нет такого — "". row — строка docs (или результат поиска) с path, ext, copy."""
     keys = row.keys() if hasattr(row, "keys") else ()
     copy = row["copy"] if "copy" in keys else ""
-    if copy:
+    if copy and str(copy).lower().endswith(".pdf"):     # копия .doc — это .docx, не PDF
         return copy
     return row["path"] if row["ext"] == ".pdf" else ""
 
