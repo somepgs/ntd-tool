@@ -4,9 +4,10 @@
 сценарий PowerShell из ntd_formats.WORD_SCRIPT (строки латиницей, пути — Base64 UTF-8), но вместо Word копирует
 файл: тестовый «.doc» — это .docx из генератора, «копия .docx» — он же.
 
-Поведение — по имени файла: «пароль» — ошибка «пароль неверный», «завис» — Word не отвечает, «сбой» — другая
-ошибка Word. Переменные окружения: FAKE_WORD=absent — Word нет, FAKE_WORD=policy — PowerShell ограничен политикой;
-FAKE_WORD_LOG — файл, куда пишется START / OPEN <имя> / QUIT.
+Поведение — по имени файла: «пароль» — ошибка «пароль неверный», «құпия» — та же ошибка Word (код 5408) словами
+казахского Word, «завис» — Word не отвечает, «сбой» — другая ошибка Word. Переменные окружения: FAKE_WORD=absent —
+Word нет, FAKE_WORD=policy — PowerShell ограничен политикой, FAKE_WORD=hangstart — Word завис при запуске;
+FAKE_WORD_LOG — файл, куда пишется LAUNCH / START / OPEN <имя> / QUIT.
 """
 import base64
 import os
@@ -39,6 +40,10 @@ def main() -> None:
     if mode == "absent":
         say("NOWORD " + b64("Класс не зарегистрирован (Exception from HRESULT: 0x80040154)"))
         return
+    log("LAUNCH")
+    say("BEFORE ")
+    if mode == "hangstart":
+        time.sleep(600)
     log("START")
     say("READY ")
     for line in sys.stdin.buffer:
@@ -52,6 +57,8 @@ def main() -> None:
             time.sleep(600)
         if "пароль" in name:
             say("ERR -2146822880 " + b64("Неверный пароль. Word не может открыть документ."))
+        elif "құпия" in name:
+            say("ERR -2146822880 " + b64("Құпиясөз қате. Word құжатты аша алмайды."))
         elif "сбой" in name:
             say("ERR -2146821993 " + b64("Документ повреждён: Word не может его открыть."))
         else:

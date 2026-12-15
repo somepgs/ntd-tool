@@ -128,7 +128,7 @@ def test_word_that_hangs_or_refuses_does_not_stop_indexing(tmp_path, fake_word):
     """Word не ответил — свой Word закрыт принудительно, файл — в «Не прочитаны», следующий файл читает новый
     Word. Файл с паролем — понятная причина вместо окна ввода пароля."""
     fake_word.timeout["sec"] = 2
-    lib, work, cfg = _doc_lib(tmp_path, ("а завис.doc", "б пароль.doc", "в сбой.doc", "г норма.doc"))
+    lib, work, cfg = _doc_lib(tmp_path, ("а завис.doc", "б пароль.doc", "в сбой.doc", "г норма.doc", "д құпия.doc"))
     assert ntd_index.main(["--config", str(cfg)]) == 2
     assert [d["name"] for d in _docs(cfg)] == ["г норма.doc"]
     con = connect_db(load_settings(cfg))
@@ -138,6 +138,7 @@ def test_word_that_hangs_or_refuses_does_not_stop_indexing(tmp_path, fake_word):
         con.close()
     assert why["а завис.doc"].startswith("Word не ответил за 2 с")
     assert why["б пароль.doc"] == DOC_PASSWORD
+    assert why["д құпия.doc"] == DOC_PASSWORD                     # казахский Word: по коду ошибки, не по словам
     assert why["в сбой.doc"].startswith("Word не смог открыть или сохранить файл (Документ повреждён")
     assert fake_word.events().count("START") == 2                 # после зависшего — новый Word
     assert not list((work / "копии_для_чтения").glob("*.tmp.docx"))
@@ -153,6 +154,63 @@ def test_word_that_cannot_start_needs_program(tmp_path, monkeypatch, mode, start
         s.start()
     assert str(e.value).startswith(start) and "сохраните как .docx" in str(e.value)
     assert s.proc is None
+
+
+def test_word_that_hangs_at_start_is_given_up_once_per_run(tmp_path, fake_word, monkeypatch, capsys):
+    """Word завис при запуске (окно активации, первый запуск): .doc — в «Не прочитаны» (прочитаются при следующем
+    обновлении), Word не запускается заново для каждого файла."""
+    monkeypatch.setenv("FAKE_WORD", "hangstart")
+    fake_word.timeout["sec"] = 2
+    lib, work, cfg = _doc_lib(tmp_path, ("а.doc", "б.doc", "в.doc"))
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    assert "нужна программа или библиотека: 3" in capsys.readouterr().out
+    assert fake_word.events().count("LAUNCH") == 1 and "START" not in fake_word.events()
+    con = connect_db(load_settings(cfg))
+    try:
+        reasons = {x["reason"] for x in unread_files(con) if x["kind"] == UNREAD_PROGRAM}
+    finally:
+        con.close()
+    assert reasons == {"Microsoft Word не запустился (не ответил за 2 с) — проверьте, что Word открывается сам; или "
+                       "откройте файл в Word, сохраните как .docx, а .doc уберите из папки библиотеки"}
+    monkeypatch.delenv("FAKE_WORD")                                 # Word починили — обычное «Обновить индекс»
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    assert len(_docs(cfg)) == 3
+
+
+def test_powershell_that_ends_before_answering_needs_program():
+    s = WordSession(5, [sys.executable, "-c", "import sys; sys.stderr.write('AppLocker: запуск запрещён')"])
+    with pytest.raises(NeedProgram, match=r"^Microsoft Word не запустился \(AppLocker: запуск запрещён\)"):
+        s.start()
+
+
+def test_autonumbering_left_in_copy_keeps_the_warning(tmp_path, fake_word):
+    """Word превращает автонумерацию в текст; где она осталась (подмена Word её не трогает), предупреждение DOCX
+    «автонумерация не извлекается» остаётся."""
+    import docx
+    lib, work, cfg = _doc_lib(tmp_path)
+    d = docx.Document()
+    d.add_paragraph("Пункт со списком", style="List Number")
+    d.save(str(lib / "со списком.doc"))
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    w = {x["name"]: x["warnings"] for x in _docs(cfg)}
+    assert "автонумерация Word не извлекается" in w["со списком.doc"]
+    assert "автонумерация Word не извлекается" not in w["ТЕСТ старый Word.doc"]
+
+
+def test_missing_doc_copy_does_not_need_word(tmp_path, fake_word, monkeypatch):
+    """Копия .docx нужна только для чтения: если её нет (папку индекса перенесли), документ не перечитывается."""
+    lib, work, cfg = _doc_lib(tmp_path)
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    for f in (work / "копии_для_чтения").glob("*.docx"):
+        f.unlink()
+    monkeypatch.setattr(ntd_formats, "find_word", lambda: NO_WORD)
+    assert ntd_index.main(["--config", str(cfg)]) == 0
+    assert len(_docs(cfg)) == 1
+    con = connect_db(load_settings(cfg))
+    try:
+        assert unread_files(con) == []
+    finally:
+        con.close()
 
 
 def test_powershell_missing_needs_program(tmp_path):
