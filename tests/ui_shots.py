@@ -55,6 +55,10 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     # язык фрагмента (02.7): метка «каз» в списке и язык в карточке; фильтр «каз»
     ("search_lang", "#/search?ans=best&q=" + quote("IEC 62305"), 1440),
     ("search_lang_kk", "#/search?ans=best&lang=kk&q=" + quote("IEC 62305"), 1440),
+    # «Число: от … до … [единица]» (02.8): со словами; одно число; вписано в окне в миллиметрах
+    ("search_number", "#/search?ans=best&q=" + quote("резервуар") + "&nf=45&nt=60&nu=" + quote("м"), 1440),
+    ("search_number_only", "#/search?ans=best&q=&nf=1&nt=2&nu=" + quote("м"), 1440),
+    ("search_number_typed", "#/search", 1440),
     ("docs", "#/docs", 1440),
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -120,6 +124,14 @@ def main() -> int:
                     page.fill("#fany", "склад хранилище")
                     page.fill("#fexcl", "жилой")
                     page.press("#fexcl", "Enter")
+                    page.wait_for_timeout(1500)
+                if name == "search_number_typed":
+                    page.fill("#q", "резервуар")
+                    page.click("#moreBtn")
+                    page.fill("#fnfrom", "45000")
+                    page.fill("#fnto", "60000")
+                    page.select_option("#fnunit", "мм")
+                    page.press("#fnto", "Enter")
                     page.wait_for_timeout(1500)
                 if name == "search_typo_clicked":
                     page.click("button[data-act=suggest]")

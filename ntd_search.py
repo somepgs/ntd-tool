@@ -38,11 +38,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, ANY, KK, LANG_NAMES,
-                        PHRASE, WORD_RE, NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges,
+                        NUMBER, PHRASE, WORD_RE, NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges,
                         list_sections, load_settings, make_snippet, match_sections, norm_token, normalize_text,
                         now_human, now_stamp, open_file, parse_query, path_key, pdf_link, read_registry,
                         safe_filename, searched_text, section_doc_ids, section_label, section_names,
                         sentence_bounds, setup_console, spans_list, status_info, stem_text, token_matcher)
+from ntd_measures import NUMBER_NOTE, UNIT_CHOICES, number_filter
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
 from ntd_refs import IN_LIB, OTHER_EDITION, library_docs, match_designation, referring_docs
@@ -113,6 +114,10 @@ def _filters(con, q, kind: str | None, ids, lang: str | None = None):
     if lang:
         where.append("c.lang = ?")
         params.append(lang)
+    if q.number is not None:                # «Число: от … до …» (02.8)
+        sql, p = q.number.sql()
+        where.append(sql)
+        params += p
     if q.clause:
         where.append("(c.clause = ? OR c.clause LIKE ? OR c.clause LIKE ?)")
         params += [q.clause, q.clause + ".%", q.clause + " /%"]
@@ -566,6 +571,10 @@ class SearchRequest:
     any_words: str = ""                 # «Любое из слов» — как ИЛИ
     exclude: str = ""                   # «Без слов» — как -слово
     prefix: bool = False                # «Слова по началу» — как слово* у слов строки и поля «Любое из слов»
+    # «Число: от … до … [единица]» (спецификация 02, 02.8): числа или строки («0,5»); обе границы пусты — без фильтра
+    num_from: float | str | None = None
+    num_to: float | str | None = None
+    unit: str = ""
 
 
 @dataclass
@@ -699,6 +708,12 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
     shown = phrase.subject if phrase is not None and phrase.parsed else text
     text = compose_query(text, *fields)          # условия полей и строки складываются (02.0)
     q = parse_query(text, regex=req.regex or None, doc=doc, clause=clause)
+    try:
+        q.number = number_filter(req.num_from, req.num_to, req.unit)
+    except ValueError as e:
+        q.errors.append(str(e))
+    if q.number is not None:
+        q.parts.append((NUMBER, [q.number.shown()]))
     res = SearchResult(query=q, phrase=phrase.to_dict() if phrase else None, searched=searched_text(q),
                        words=compose_query(shown, *fields))
     if res.phrase is not None:          # для кнопки «Изменить» окна: документ из фразы → поле «Документ»
@@ -709,13 +724,15 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
     if q.is_empty():
         res.empty = True
         return res
+    if q.number is not None:
+        res.note = NUMBER_NOTE
     sec_ids, unknown = section_doc_ids(con, wanted, sections)
     res.missing = list(dict.fromkeys(section_label(x) for x in unknown))
     if sec_ids is not None and not sec_ids:
         res.errors = [missing_sections_text(res.missing, indexing, searched=False)]
         return res
     if sec_ids is not None and res.missing:
-        res.note = missing_sections_text(res.missing, indexing, searched=True)
+        res.note = " ".join(x for x in [missing_sections_text(res.missing, indexing, searched=True), res.note] if x)
     ids = req.doc_ids
     if sec_ids is not None:
         ids = sec_ids if ids is None else [i for i in ids if i in set(sec_ids)]
@@ -729,6 +746,7 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
         if phrase is not None and phrase.parsed and phrase.required != phrase.subject:
             # слабые слова («требования») — ищутся, но не обязательны: сначала пункты и с ними
             wq = parse_query(phrase.subject, doc=doc, clause=clause)
+            wq.number = q.number
             wplan = _use_plan(wq, d)
             q.stems |= wq.stems
             seen = {(x["word"], x["text"], x["kind"]) for x in res.expansions}
@@ -1018,7 +1036,7 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
     else:
         parts.append("<div class='box'>Ничего не найдено. Попробуйте меньше слов, другое слово или "
                      "окончание со звёздочкой (молниезащит*).</div>")
-    for t in (understood_text(res.phrase), res.searched):
+    for t in (understood_text(res.phrase), res.searched, number_note(res)):
         if t:
             parts.append(f"<div class='box'>{html.escape(t)}</div>")
     if res.absent:
@@ -1098,7 +1116,23 @@ def query_line(req: SearchRequest) -> str:
     (знаками, как их набрать в терминале), шаблон, иначе пункт."""
     words = compose_query(req.text, req.phrase, req.any_words, req.exclude, req.prefix)
     line = " ".join(x for x in (words, f"re: {req.regex}" if req.regex else "") if x)
+    num = query_line_number(req)
+    line = f"{line}  [{num}]" if line and num else line or num
     return (line or (f"п. {req.clause}" if req.clause else "")).strip()
+
+
+def number_note(res: SearchResult) -> str:
+    """Пояснение для выгрузок, если искали с «Числом» (02.8): величины найдены автоматически."""
+    return NUMBER_NOTE if res.query is not None and res.query.number is not None else ""
+
+
+def query_line_number(req: SearchRequest) -> str:
+    """«число: от 40 до 60 м» для «Запрос:» выгрузок; пусто — «Числа» нет или оно с ошибкой."""
+    try:
+        f = number_filter(req.num_from, req.num_to, req.unit)
+    except ValueError:
+        return ""
+    return f"число: {f.shown()}" if f is not None else ""
 
 
 def places_subject(res: SearchResult, query_text: str) -> str:
@@ -1135,7 +1169,7 @@ def group_line(g, graded: bool) -> str:
 def places_text(res: SearchResult, query_text: str) -> str:
     """«Копировать список» (11.5): по документам — место, уровень и чем найдено, цитата; «сверить с оригиналом»."""
     lines = [f"Запрос: {query_text}"]
-    lines += [t for t in (understood_text(res.phrase), res.searched) if t]
+    lines += [t for t in (understood_text(res.phrase), res.searched, number_note(res)) if t]
     lines.append(found_text(res) + ".")
     if levels_text(res):
         lines.append(levels_text(res) + ".")
@@ -1182,7 +1216,8 @@ def places_xlsx(res: SearchResult, st, query_text: str) -> Path:
     for row in (["Запрос", query_text], ["Как понята фраза", understood_text(res.phrase) or "—"],
                 ["Искал", res.searched[len("Искал: "):] if res.searched else "—"],
                 ["Найдено", found_text(res)], ["Уровни", levels_text(res)[len("Уровни: "):] or "—"],
-                ["Словарь поиска", expansions_text(res.expansions) if res.expansions else "—"], ["Дата", now_human()], ["Важно", PLACES_NOTE],
+                ["Словарь поиска", expansions_text(res.expansions) if res.expansions else "—"], ["Дата", now_human()],
+                ["Важно", " ".join(x for x in (PLACES_NOTE, number_note(res)) if x)],
                 ["Уровни 3–4", f"{GRADE_NAMES[3]}, {GRADE_NAMES[4]}: {CHECK_NOTE}."]):
         info.append(row)
     info.column_dimensions["A"].width = 20
@@ -1210,7 +1245,7 @@ def build_places_html(res: SearchResult, query_text: str, st, with_images: bool 
                  f"документам.</b> {html.escape(PLACES_NOTE)} Места уровней 3–4 — "
                  f"{html.escape(CHECK_NOTE)}. Фрагменты с пометкой <b>OCR</b> распознаны с картинки и могут "
                  "содержать ошибки.</div>")
-    for t in (understood_text(res.phrase), res.searched, found_text(res) + ". " + levels_text(res),
+    for t in (understood_text(res.phrase), res.searched, number_note(res), found_text(res) + ". " + levels_text(res),
               absent_text(res.absent), suggest_text(res.suggest), expansions_text(res.expansions)):
         if t.strip(". "):
             parts.append(f"<div class='box'>{html.escape(t)}</div>")
@@ -1398,6 +1433,9 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
     res = search(con, st, SearchRequest(text=text, regex=args.regex, doc=args.doc, clause=args.clause,
                                         sections=list(sections or []), kind=args.kind,
                                         lang=getattr(args, "lang", None), limit=limit,
+                                        num_from=getattr(args, "num_from", None),
+                                        num_to=getattr(args, "num_to", None),
+                                        unit=getattr(args, "unit", "") or "",
                                         all_words=bool(getattr(args, "all_words", False)),
                                         synonyms=not getattr(args, "no_synonyms", False),
                                         smart=not getattr(args, "no_smart", False), answer=answer), reg=reg)
@@ -1419,6 +1457,8 @@ def do_search(con, st, text: str, args, reg, sections=None) -> None:
         shown += f"  [п. {q.clause}]"
     if getattr(args, "section_names", ""):
         shown += f"  [разделы: {args.section_names}]"
+    if q.number is not None:
+        shown += f"  [число: {q.number.shown()}]"
     if res.note:
         print("! " + res.note)
     if res.absent:
@@ -1456,6 +1496,12 @@ def cli_args(argv=None):
     ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"], help="только такие фрагменты")
     ap.add_argument("--lang", choices=["ru", "kk"], help="только фрагменты на этом языке: ru — русский, "
                     "kk — казахский (определяется автоматически, по казахским буквам)")
+    ap.add_argument("--num-from", metavar="ЧИСЛО", help="число в тексте не меньше этого, например 40 или 0,5 "
+                    "(вместе с --unit; величины находятся автоматически — сверяйте с оригиналом)")
+    ap.add_argument("--num-to", metavar="ЧИСЛО", help="число в тексте не больше этого (вместе с --unit)")
+    ap.add_argument("--unit", choices=UNIT_CHOICES, metavar="ЕДИНИЦА",
+                    help="единица числа: " + ", ".join(UNIT_CHOICES) + " (мм и м, МПа и кгс/см² "
+                         "и т. п. пересчитываются друг в друга)")
     ap.add_argument("-s", "--section", action="append", metavar="РАЗДЕЛЫ",
                     help="искать только в этих разделах библиотеки (папках), через запятую: general,oil")
     ap.add_argument("-n", "--limit", type=int, help="сколько результатов (по умолчанию из config.ini)")

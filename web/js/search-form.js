@@ -13,11 +13,26 @@ export const EXAMPLES = [
   { q: "", mode: "words", m: { ph: "категория помещения" } },
   { q: "молниезащит заземлени", mode: "words", m: { pre: true } },
   { q: "", mode: "words", m: { any: "склад хранилище", ex: "жилой" } },
+  { q: "расстояние резервуар", mode: "words", m: { nf: "20", nt: "50", nu: "м" } },
   { q: "не менее\\s+\\d+(,\\d+)?\\s*м\\b", mode: "re" },
 ];
 
-const NO_MORE = { ph: "", any: "", ex: "", pre: false };
-export function moreOf(x) { return { ...NO_MORE, ...(x || {}) }; }
+// Единицы поля «Число» (спецификация 02, 02.8) — тот же список, что ntd_measures.UNIT_CHOICES (проверяет тест)
+export const UNITS = ["м", "мм", "см", "км", "м²", "га", "м³", "л", "кг", "т", "МПа", "кПа", "Па", "кгс/см²", "°С", "%",
+  "кВ", "В", "кВт", "МВт", "кВ·А", "МВ·А", "А", "кА", "мА", "Ом", "МОм", "Гц", "кН", "ч", "мин", "с", "сут", "л/с",
+  "м³/ч", "м/с", "км/ч"];
+
+// nf, nt, nu — «Число: от … до … [единица]» (02.8)
+const NO_MORE = { ph: "", any: "", ex: "", pre: false, nf: "", nt: "", nu: "м" };
+export function moreOf(x) {
+  const m = { ...NO_MORE, ...(x || {}) };
+  if (!UNITS.includes(m.nu)) m.nu = NO_MORE.nu;
+  return m;
+}
+// Задано ли «Число» (хотя бы одна граница)
+export function hasNumber(m = S.more) {
+  return !!((m.nf || "").trim() || (m.nt || "").trim());
+}
 
 // Подпись примера или недавнего запроса: строка поиска и условия «Ещё условия» словами
 export function queryLabel(x) {
@@ -29,6 +44,7 @@ export function queryLabel(x) {
   if (m.ph) parts.push(`«${words(m.ph).join(" ")}»`);
   if (m.any) parts.push(words(m.any).map((w) => w + (m.pre ? "…" : "")).join(" или "));
   if (m.ex) parts.push("без: " + words(m.ex).join(", "));
+  if (hasNumber(m)) parts.push("число " + (m.nf && m.nt ? `${m.nf}–${m.nt}` : m.nf ? `от ${m.nf}` : `до ${m.nt}`) + " " + m.nu);
   return parts.join(" · ") || x.q;
 }
 
@@ -46,20 +62,22 @@ export function remember(q, mode, m) {
 }
 
 // ---------- «Ещё условия» (спецификация 02, 02.0) ----------
-// Сколько условий задано (на кнопке «Ещё условия»): поля, «Слова по началу», «Все слова обязательно»
+// Сколько условий задано (на кнопке «Ещё условия»): поля, «Число», «Слова по началу», «Все слова обязательно»
 export function moreCount(m = S.more) {
-  return [m.ph, m.any, m.ex].filter((v) => v && v.trim()).length + (m.pre ? 1 : 0) + (S.allWords ? 1 : 0);
+  return [m.ph, m.any, m.ex].filter((v) => v && v.trim()).length + (hasNumber(m) ? 1 : 0) + (m.pre ? 1 : 0) +
+    (S.allWords ? 1 : 0);
 }
-// Есть ли в «Ещё условиях» слова: тогда искать можно и с пустой строкой поиска (одни «Без слов» — программа
-// объяснит, что нужно добавить искомые слова)
+// Есть ли в «Ещё условиях» что искать (слова или «Число»): тогда искать можно и с пустой строкой поиска
+// (одни «Без слов» — программа объяснит, что нужно добавить искомые слова)
 export function moreWords(m = S.more) {
-  return [m.ph, m.any, m.ex].some((v) => v && v.trim());
+  return [m.ph, m.any, m.ex].some((v) => v && v.trim()) || hasNumber(m);
 }
 
 // Поля → S.more (при поиске)
 export function readMore() {
   const m = formMore();
-  S.more = { ph: m.ph.trim(), any: m.any.trim(), ex: m.ex.trim(), pre: m.pre };
+  S.more = { ph: m.ph.trim(), any: m.any.trim(), ex: m.ex.trim(), pre: m.pre, nf: m.nf.trim(), nt: m.nt.trim(),
+    nu: m.nu };
 }
 
 // S.more → поля и кнопка; блок открыт, если в нём что-то задано (open — открыть в любом случае)
@@ -67,12 +85,14 @@ export function paintMore(open = false) {
   if (!$("#more")) return;
   $("#fphrase").value = S.more.ph; $("#fany").value = S.more.any; $("#fexcl").value = S.more.ex;
   $("#fpre").checked = S.more.pre; $("#fall").checked = S.allWords;
+  $("#fnfrom").value = S.more.nf; $("#fnto").value = S.more.nt; $("#fnunit").value = S.more.nu;
   countMore();
   if (open || moreCount() || moreWords(formMore())) showMore(true);
 }
 
 function formMore() {
-  return { ph: $("#fphrase").value, any: $("#fany").value, ex: $("#fexcl").value, pre: $("#fpre").checked };
+  return { ph: $("#fphrase").value, any: $("#fany").value, ex: $("#fexcl").value, pre: $("#fpre").checked,
+    nf: $("#fnfrom").value, nt: $("#fnto").value, nu: $("#fnunit").value };
 }
 
 // Число на кнопке — по тому, что сейчас в полях
@@ -99,13 +119,18 @@ export function searchHTML() {
       <button type="button" role="radio" data-v="re" aria-checked="false" title="Регулярное выражение: числа, размеры, шаблоны">Шаблон</button>
     </div>
     <button class="primary" type="submit">Найти</button>
-    <button type="button" id="moreBtn" aria-expanded="false" aria-controls="more" title="Точная фраза, любое из слов, без слов, слова по началу — без знаков">Ещё условия</button>
+    <button type="button" id="moreBtn" aria-expanded="false" aria-controls="more" title="Точная фраза, любое из слов, без слов, число с единицей, слова по началу — без знаков">Ещё условия</button>
     <button type="button" id="helpBtn" aria-expanded="false" aria-controls="help">Как искать</button>
   </form>
   <div class="more" id="more" hidden>
     <label>Точная фраза <input id="fphrase" spellcheck="false" placeholder="например: категория помещения" title="Слова подряд, именно в таком порядке"></label>
     <label>Любое из слов <input id="fany" spellcheck="false" placeholder="например: склад хранилище" title="Достаточно одного из этих слов"></label>
     <label>Без слов <input id="fexcl" spellcheck="false" placeholder="например: жилой" title="Не показывать пункты, где есть хотя бы одно из этих слов"></label>
+    <span class="more-num" title="Пункты, где в тексте есть величина в этих пределах: «от 40 до 60 м» найдёт «не менее 50 м» и «45 000 мм». Величины программа находит сама (авто) — сверяйте с оригиналом">
+      <label>Число от <input id="fnfrom" inputmode="decimal" spellcheck="false" placeholder="40"></label>
+      <label>до <input id="fnto" inputmode="decimal" spellcheck="false" placeholder="60"></label>
+      <select id="fnunit" aria-label="Единица числа">${UNITS.map((u) => `<option>${esc(u)}</option>`).join("")}</select>
+    </span>
     <label title="Слова строки поиска и поля «Любое из слов» — как начало слова: «молниезащит» найдёт «молниезащита», «молниезащитный»"><input type="checkbox" id="fpre"> Слова по началу</label>
     <label title="Без пунктов, где есть не все слова запроса"><input type="checkbox" id="fall"> Все слова обязательно</label>
     <span class="more-note">Условия складываются со строкой поиска: найденный пункт подходит ко всем. Enter — искать.</span>
@@ -135,6 +160,7 @@ export function searchHTML() {
       <tr><td><code>найди нормы, где упоминается склад ГСМ в ПУЭ</code></td><td>фраза (галочка «Понимать фразу»): «найди», «нормы», «где упоминается» не ищутся; «в ПУЭ», «п. 7.4», «в разделе …» — фильтры; «требования», «правила» — желательно, но не обязательно. Как поняла программа — в строке «Понял так»</td></tr>
       <tr><td>Все места по документам</td><td>найденное по документам; у места — уровень: «упоминается» (предмет в тексте пункта, слова понятия рядом), «в заголовке» (часть слов — в заголовке над пунктом), «по связанному слову» (из словаря поиска), «не все слова или не рядом»; уровни 3–4 — проверить, касается ли вашего вопроса. «Только упоминания» — уровни 1–2. «Лучшие совпадения» — список по убыванию оценки</td></tr>
       <tr><td>Ещё условия</td><td>«Точная фраза» — слова подряд; «Любое из слов» — достаточно одного; «Без слов» — без пунктов с этими словами; «Слова по началу» — «молниезащит» найдёт «молниезащита» и «молниезащитный». Условия складываются со строкой поиска; над результатами — строка «Искал:», как программа поняла условия</td></tr>
+      <tr><td>Число (в «Ещё условиях»)</td><td>пункты, где есть величина в этих пределах: «от 40 до 60 м» найдёт «не менее 50 м» и «45 000 мм» — миллиметры и метры, кгс/см² и МПа пересчитываются друг в друга. Величины программа находит в тексте сама (авто): величину, записанную необычно (в таблице, формуле, на скане, со степенью), может пропустить или прочитать неверно — сверяйте с оригиналом</td></tr>
       <tr><td>Пункт</td><td>пункт с этим номером и его подпункты</td></tr>
     </table>
     <p class="help-h">Для опытных — то же знаками в строке поиска (и в терминале)</p>
@@ -145,7 +171,7 @@ export function searchHTML() {
       <tr><td><code>молниезащит*</code></td><td>слова, которые так начинаются</td></tr>
       <tr><td><code>п:4.2.3</code></td><td>пункт с этим номером и его подпункты</td></tr>
     </table>
-    <p>Режим «Шаблон» — регулярное выражение для чисел и размеров: <code>не менее\\s+\\d+(,\\d+)?\\s*м\\b</code> найдёт «не менее 50 м» и «не менее 1,5 м». <code>\\d</code> — цифра, <code>\\s</code> — пробел, <code>+</code> — один раз или больше, <code>?</code> — может не быть, <code>(а|б)</code> — или.</p>
+    <p>Режим «Шаблон» — регулярное выражение для чисел и размеров (проще — поле «Число» в «Ещё условиях»): <code>не менее\\s+\\d+(,\\d+)?\\s*м\\b</code> найдёт «не менее 50 м» и «не менее 1,5 м». <code>\\d</code> — цифра, <code>\\s</code> — пробел, <code>+</code> — один раз или больше, <code>?</code> — может не быть, <code>(а|б)</code> — или.</p>
     <p>«Где искать» — разделы библиотеки (папки первого уровня в папке с нормативами): отметьте нужные, «Все» — вся библиотека. Выбор запоминается и действует на все виды поиска.</p>
     <p>Клавиши: <kbd>/</kbd> — к строке поиска, <kbd>↑</kbd> <kbd>↓</kbd> — по найденному.</p>
   </div>

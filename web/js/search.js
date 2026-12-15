@@ -3,7 +3,8 @@
 import { $, api, S, toast, view } from "./core.js";
 import { firstShown, renderHits, renderPreviewEmpty, select } from "./results.js";
 import {
-  bindSearch, drawWhere, fillDocSelect, moreOf, moreWords, paintMore, readMore, remember, searchHTML, setSeg
+  bindSearch, drawWhere, fillDocSelect, hasNumber, moreOf, moreWords, paintMore, readMore, remember, searchHTML,
+  setSeg
 } from "./search-form.js";
 import {
   activeSections, jobRunning, paintSections, saveSectionChoice, sectionByKey, sectionsChanged,
@@ -30,7 +31,8 @@ export async function renderSearch(params, raw) {
     S.smart = params.get("smart") !== "0";
     S.answer = params.get("ans") === "best" ? "best" : "list";
     S.more = moreOf({ ph: params.get("ph") || "", any: params.get("any") || "", ex: params.get("ex") || "",
-      pre: params.get("pre") === "1" });
+      pre: params.get("pre") === "1", nf: params.get("nf") || "", nt: params.get("nt") || "",
+      nu: params.get("nu") || "" });
     const fromHash = sectionsFromHash(raw);
     // В адресе — только разделы, которые уже есть в индексе. Пока индекс обновляется, ещё не прочитанные
     // разделы из выбора не выбрасываем: сравниваем с «прочитанной» частью выбора.
@@ -158,6 +160,7 @@ function searchBody(q, mode, sections) {
     q, mode, kind: S.kind, lang: S.lang, clause: S.clause, doc_ids: S.docId ? [Number(S.docId)] : null,
     sections: sections || [], all_words: S.allWords, synonyms: !S.noSyn, smart: S.smart, keep: S.keep,
     answer: S.answer, phrase: S.more.ph, any: S.more.any, exclude: S.more.ex, prefix: S.more.pre,
+    num_from: S.more.nf, num_to: S.more.nt, unit: S.more.nu,
   };
 }
 
@@ -221,6 +224,11 @@ export function updateHash() {
   if (S.more.any) p.set("any", S.more.any);
   if (S.more.ex) p.set("ex", S.more.ex);
   if (S.more.pre) p.set("pre", "1");
+  if (hasNumber()) {
+    if (S.more.nf) p.set("nf", S.more.nf);
+    if (S.more.nt) p.set("nt", S.more.nt);
+    p.set("nu", S.more.nu);
+  }
   if (S.sel >= 0 && S.sel !== firstShown()) p.set("sel", String(S.sel));
   let qs = p.toString();
   const sec = S.lastQ.q || S.clause || more ? sectionsForHash() : "";

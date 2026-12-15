@@ -40,6 +40,7 @@ from pathlib import Path
 
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, text_lang, vocab_words)
+from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
 from ntd_registry import path_key, update_fingerprints, update_registry
@@ -703,6 +704,11 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
         con.executemany("INSERT INTO refs(doc_id, chunk_id, desig, kind, flag) VALUES(?,?,?,?,?)",
                         [(doc_id, c.lastrowid, d, k, f) for d, k, f in
                          dict.fromkeys((d, k, f) for d, k, f, _a, _b in find_designations(ch["text"]))])
+        # величины: «не менее 50 м» — для фильтра «Число» (02.8)
+        con.executemany("INSERT INTO measures(doc_id, chunk_id, value, unit, qty, base, cond, start, stop) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        [(doc_id, c.lastrowid, m.value, m.unit, m.qty, m.base, m.cond, m.start, m.end)
+                         for m in find_measures(ch["text"])])
     con.executemany("INSERT INTO vocab(word, n) VALUES(?, ?) ON CONFLICT(word) DO UPDATE SET n = n + excluded.n",
                     words.items())
     con.executemany("INSERT OR REPLACE INTO pages(doc_id, page, chars, ocr, images, images_no_text, tables) "

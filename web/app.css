@@ -96,6 +96,8 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 }
 .more label { display: inline-flex; align-items: center; gap: 8px; }
 .more input:not([type="checkbox"]) { width: 18em; padding: 5px 8px; }
+.more-num { display: inline-flex; align-items: center; gap: 8px; }
+.more .more-num input { width: 6em; }
 .more-note { flex-basis: 100%; font-size: 13px; color: var(--ink-3); }
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-top: 12px; font-size: 14px; color: var(--ink-2); }
 .filters label { display: inline-flex; align-items: center; gap: 8px; }
