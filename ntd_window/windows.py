@@ -91,17 +91,20 @@ def pick_path(kind: str, title: str, initial: str = "") -> str:
     return powershell(head + body + tail)
 
 
-def make_shortcuts(config_arg: str | None = None) -> list:
-    """Ярлыки «Поиск по НТД» на рабочем столе и в меню «Пуск». Возвращает пути созданных ярлыков."""
+def make_shortcuts(config_arg: str | None = None, folders: list | None = None) -> list:
+    """Ярлыки «Поиск по НТД» на рабочем столе и в меню «Пуск» (folders — другие папки, для автотестов).
+    Возвращает пути созданных ярлыков."""
     if os.name != "nt":
         raise NtdError("Ярлыки создаются только в Windows.")
     args = f'"{TOOL_DIR / "ntd_web.py"}"'
     if config_arg:
         args += f' --config "{Path(config_arg).resolve()}"'
+    dirs = (", ".join(psq(Path(f)) for f in folders) if folders else
+            "[Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')")
     script = (
         "$ErrorActionPreference = 'Stop'\n"
         "$ws = New-Object -ComObject WScript.Shell\n$res = @()\n"
-        "foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {\n"
+        f"foreach ($dir in @({dirs})) {{\n"
         "  if (-not $dir) { continue }\n"
         f"  $p = Join-Path $dir {psq(APP_NAME + '.lnk')}\n"
         "  $l = $ws.CreateShortcut($p)\n"
