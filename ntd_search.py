@@ -43,7 +43,7 @@ from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI
                         now_human, now_stamp, open_file, parse_query, path_key, pdf_file, pdf_link, read_registry,
                         safe_filename, searched_text, section_doc_ids, section_label, section_names,
                         sentence_bounds, setup_console, spans_list, status_info, stem_text, token_matcher)
-from ntd_formats import DJVU_EXTS, DJVU_SOURCE, EXCEL_EXTS, EXCEL_SOURCE
+from ntd_formats import DJVU_EXTS, DJVU_SOURCE, DOC_EXTS, DOC_SOURCE, EXCEL_EXTS, EXCEL_SOURCE
 from ntd_measures import NUMBER_NOTE, UNIT_CHOICES, number_filter
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
@@ -549,7 +549,8 @@ SOURCE = {"ocr": "распознано с картинки (OCR) — свери�
           "table": "таблица, извлечена автоматически — сверить"}
 EXT_SOURCE = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX",
               **{e: EXCEL_SOURCE for e in EXCEL_EXTS},       # Excel — спецификация 12
-              **{e: DJVU_SOURCE for e in DJVU_EXTS}}         # DjVu — спецификация 12
+              **{e: DJVU_SOURCE for e in DJVU_EXTS},         # DjVu — спецификация 12
+              **{e: DOC_SOURCE for e in DOC_EXTS}}           # старый Word .doc — спецификация 12
 
 
 @dataclass
@@ -1092,7 +1093,7 @@ def _hit_body(h, i: int, q, st, cache, with_images: bool, a: int, b: int, quoted
                f"<button id='btn{i}' onclick='copyCite({i})'>Копировать цитату</button>")
     if with_images and i <= st.report_images:
         for pno, b64 in render_snapshots(h, token_matcher(q, text), cache):
-            src = "Копия для чтения из DjVu" if h.get("copy") else "Оригинал"
+            src = "Копия для чтения из DjVu" if h["ext"] in DJVU_EXTS else "Оригинал"
             out.append(f"<div class='snap'><div>{src}, стр. {pno}:</div>"
                        f"<img src='data:image/png;base64,{b64}' alt='стр. {pno}'></div>")
     return out

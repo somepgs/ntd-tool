@@ -31,7 +31,7 @@ from pathlib import Path
 
 from ntd_common import (NtdError, load_settings, now_human, now_stamp, ocr_plan, open_file, safe_filename,
                         setup_console)
-from ntd_formats import copies_dir
+from ntd_formats import close_word, copies_dir
 from ntd_index import ExtractOptions, extract_document
 from ntd_search import html_page
 
@@ -96,8 +96,8 @@ def similarity(a: str, b: str) -> float:
 def main(argv=None) -> int:
     setup_console()
     ap = argparse.ArgumentParser(description="Сравнение двух редакций документа по пунктам.")
-    ap.add_argument("old", help="старая редакция (PDF, DOCX, TXT, Excel, DjVu)")
-    ap.add_argument("new", help="новая редакция (PDF, DOCX, TXT, Excel, DjVu)")
+    ap.add_argument("old", help="старая редакция (PDF, DOCX, DOC, TXT, Excel, DjVu)")
+    ap.add_argument("new", help="новая редакция (PDF, DOCX, DOC, TXT, Excel, DjVu)")
     ap.add_argument("--no-ocr", action="store_true", help="не распознавать сканы")
     ap.add_argument("--no-open", action="store_true", help="не открывать отчёт автоматически")
     ap.add_argument("--config", help="другой файл настроек вместо config.ini")
@@ -111,11 +111,13 @@ def main(argv=None) -> int:
     ocr_on, langs, tessdata, note = ocr_plan(st)
     opts = ExtractOptions(ocr=ocr_on and not args.no_ocr, langs=langs or "eng", tessdata=tessdata,
                           dpi=st.ocr_dpi, ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled,
-                          djvulibre=st.djvulibre, copies=str(copies_dir(st)))   # DjVu: копия — рядом с индексом
+                          djvulibre=st.djvulibre, copies=str(copies_dir(st)),   # DjVu, DOC: копия — рядом с индексом
+                          word_timeout=st.word_timeout)
     maps = []
     for label, p in zip(("старую", "новую"), paths):
         print(f"Читаю {label} редакцию: {p.name}")
         maps.append(clause_map(extract_document(p, opts)["chunks"]))
+    close_word()                                  # свой Word (если запускался для .doc) — закрыть
     old, new = maps
 
     same, changed = [], []

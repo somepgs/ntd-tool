@@ -40,8 +40,8 @@ def test_explicit_config_file_is_never_created(tmp_path):
 def test_example_config_is_valid():
     st = load_settings(ROOT / "config.example.ini")
     assert len(st.library) == 1
-    assert st.extensions == (".pdf", ".docx", ".txt", ".xlsx", ".xlsm", ".xls", ".djvu", ".djv")
-    assert st.djvulibre == ""                                 # пусто — программа ищет DjVuLibre сама
+    assert st.extensions == (".pdf", ".docx", ".doc", ".txt", ".xlsx", ".xlsm", ".xls", ".djvu", ".djv")
+    assert st.djvulibre == "" and st.word_timeout == 120     # пусто — программа ищет DjVuLibre сама
     # без строки extensions — то же самое (load_settings, спецификация 12)
     assert load_settings(ROOT / "нет такого файла.ini").extensions == st.extensions
     assert st.ocr_enabled and st.ocr_languages == "rus+kaz+eng"

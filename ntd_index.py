@@ -47,8 +47,9 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
-from ntd_formats import (COPIES_DIR, DJVU_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM, NeedProgram,
-                         copies_dir, extract_djvu, extract_excel, similar_reason)
+from ntd_formats import (COPIES_DIR, DJVU_EXTS, DOC_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM,
+                         NeedProgram, close_word, copies_dir, extract_djvu, extract_doc, extract_excel,
+                         similar_reason)
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -94,7 +95,8 @@ class ExtractOptions:
     tables: bool = True
     ocr_all: bool = False       # распознавать все страницы заново (для PDF с плохим текстовым слоем)
     djvulibre: str = ""         # папка DjVuLibre из настройки [formats] djvulibre (пусто — искать самой)
-    copies: str = ""            # папка копий для чтения: DjVu → PDF (спецификация 12)
+    copies: str = ""            # папка копий для чтения: DjVu → PDF, DOC → DOCX (спецификация 12)
+    word_timeout: int = 120     # с: сколько ждать Word на один файл .doc (спецификация 12)
     page_is_scan: bool = False  # PDF-копия DjVu: каждая страница — картинка во всю страницу (спецификация 12)
 
 
@@ -599,6 +601,8 @@ def extract_document(path: Path, opts: ExtractOptions, progress=None) -> dict:
         res = extract_txt(path, opts, progress)
     elif ext in EXCEL_EXTS:
         res = extract_excel(path, opts, progress, detect=detect_clause)
+    elif ext in DOC_EXTS:
+        res = extract_doc(path, opts, progress, extract_docx=extract_docx)
     elif ext in DJVU_EXTS:
         if pymupdf is None:
             raise NtdError("не установлена библиотека pymupdf (pip install -r requirements.txt)")
@@ -922,7 +926,8 @@ def main(argv=None) -> int:
         raise NtdError("--ocr-all невозможен: OCR недоступен (" + ocr_note + ")")
     opts = ExtractOptions(ocr=ocr_on, langs=langs or "eng", tessdata=tessdata, dpi=st.ocr_dpi,
                           ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled and not args.no_tables,
-                          ocr_all=args.ocr_all, djvulibre=st.djvulibre, copies=str(copies_dir(st)))
+                          ocr_all=args.ocr_all, djvulibre=st.djvulibre, copies=str(copies_dir(st)),
+                          word_timeout=st.word_timeout)
 
     # --force без --only пересоздаёт индекс целиком — в новом файле, поиск до конца идёт по прежнему
     # (спецификация 08); --force с --only — переиндексирует только выбранные файлы
@@ -1073,6 +1078,7 @@ def main(argv=None) -> int:
             clear_mark(con)
             con.commit()
 
+    close_word()                                  # свой Word (если запускался для .doc) — закрыть
     if done:
         con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
         con.execute("INSERT INTO chunks_ctx(chunks_ctx) VALUES('optimize')")
