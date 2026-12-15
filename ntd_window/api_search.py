@@ -11,7 +11,7 @@ from pathlib import Path
 from ntd_common import (TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet, ocr_plan,
                         parse_query, path_key, spans_list, status_info, token_matcher, version_label)
 from ntd_search import (BEST, LIST, LIST_LIMIT, SearchRequest, build_places_html, esc_hl, grade_name, grade_note,
-                        places_text, places_xlsx, render_region, search)
+                        places_text, places_xlsx, query_line, render_region, search)
 
 try:
     import pymupdf
@@ -78,8 +78,17 @@ def _request(req, b) -> SearchRequest:
         all_words=b.get("all_words") is True, synonyms=b.get("synonyms") is not False,
         smart=b.get("smart") is not False,
         keep=[str(x) for x in b.get("keep") if str(x).strip()][:50] if isinstance(b.get("keep"), list) else [],
-        answer=answer)
+        answer=answer,
+        # «Ещё условия» (спецификация 02, 02.0): из полей берутся только слова (compose_query)
+        phrase=_field(b, "phrase"), any_words=_field(b, "any"), exclude=_field(b, "exclude"),
+        prefix=b.get("prefix") is True)
     return r
+
+
+def _field(b, name: str) -> str:
+    """Поле «Ещё условия» из JSON окна: строка, не длиннее 500 знаков."""
+    v = b.get(name)
+    return v.strip()[:500] if isinstance(v, str) else ""
 
 
 def _search(req, r: SearchRequest):
@@ -122,6 +131,7 @@ def api_search(req, b):
     return req.reply({"hits": out, "limited": res.limited, "docs": res.docs, "note": res.note, "soft": res.soft,
                       "absent": res.absent, "expansions": res.expansions, "phrase": res.phrase,
                       "answer": answer, "graded": res.graded, "limit": LIST_LIMIT if answer == LIST else r.limit,
+                      "searched": res.searched, "words": res.words,
                       "groups": [{k: g[k] for k in ("doc_id", "label", "sub", "relpath", "level", "status", "counts",
                                                     "whole_doc", "hits")} for g in res.groups]})
 
@@ -139,7 +149,8 @@ def api_snapshot(req, qs):
     i = int((qs.get("i") or ["0"])[0])
     text = (qs.get("q") or [""])[0]
     mode = (qs.get("mode") or ["words"])[0]
-    key = (cid, i, text, mode)
+    words = (qs.get("w") or [""])[0]         # в режиме «Шаблон» — слова «Ещё условий» (02.0), их тоже выделить
+    key = (cid, i, text, mode, words)
     with req.app.render_lock:
         png = req.app.pngs.pop(key, None)
         if png is None:
@@ -152,7 +163,7 @@ def api_snapshot(req, qs):
             spans = spans_list(row["spans"])
             if i >= len(spans):
                 return req.reply_error(404, "Нет такого участка.")
-            q = parse_query("" if mode == "re" else text, regex=text if mode == "re" else None)
+            q = parse_query(words if mode == "re" else text, regex=text if mode == "re" else None)
             try:
                 doc = req.app.open_pdf(row["path"])
             except Exception:
@@ -188,7 +199,7 @@ def api_places(req, b):
     res = _search(req, r)
     if res.empty or res.errors or not res.hits:
         raise NtdError(" ".join(res.errors) or "Нечего выгружать: ничего не найдено.")
-    shown = (r.text or (f"re: {r.regex}" if r.regex else "") or f"п. {r.clause}").strip()
+    shown = query_line(r)
     if fmt == "text":
         return req.reply({"text": places_text(res, shown)})
     st = req.app.st

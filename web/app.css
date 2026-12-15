@@ -87,6 +87,16 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
   flex: 1; min-width: 0; font-size: 17px; padding: 10px 14px;
   border: 1.5px solid var(--ink-3); border-radius: 4px;
 }
+/* «Ещё условия» (спецификация 02, 02.0): точная фраза, любое из слов, без слов, слова по началу */
+#moreBtn.on { border-color: var(--blue); background: var(--blue-wash); color: var(--blue-ink); }
+.more {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-top: 12px; max-width: 1240px;
+  padding: 10px 14px; border: 1px solid var(--rule-2); border-left: 3px solid var(--blue); border-radius: 4px;
+  background: var(--paper); font-size: 14px; color: var(--ink-2);
+}
+.more label { display: inline-flex; align-items: center; gap: 8px; }
+.more input:not([type="checkbox"]) { width: 18em; padding: 5px 8px; }
+.more-note { flex-basis: 100%; font-size: 13px; color: var(--ink-3); }
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-top: 12px; font-size: 14px; color: var(--ink-2); }
 .filters label { display: inline-flex; align-items: center; gap: 8px; }
 .filters select { max-width: 340px; }
@@ -111,6 +121,7 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 .help td { padding: 3px 18px 3px 0; vertical-align: top; }
 .help td:first-child { white-space: nowrap; }
 .help p { margin: 10px 0 0; max-width: 90ch; }
+.help .help-h { margin: 14px 0 4px; font-weight: 600; color: var(--ink); }
 
 .work { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(360px, 5fr) minmax(440px, 7fr); }
 .results { overflow: auto; border-right: 1px solid var(--rule); }
@@ -119,6 +130,7 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 .rsum .rexp { display: block; margin-top: 3px; font-size: 13px; color: var(--ink-3); }
 .rsum .rplan { display: block; margin-bottom: 4px; color: var(--ink-2); }
 .rsum .rplan button.link { font-size: 13px; padding: 0 2px; }
+.rsum .rsearched { color: var(--ink); }
 .hits { list-style: none; margin: 0; padding: 0; }
 .hit {
   display: block; width: 100%; text-align: left; white-space: normal;
