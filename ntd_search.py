@@ -40,10 +40,10 @@ from pathlib import Path
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, ANY, KK, LANG_NAMES,
                         NUMBER, PHRASE, WORD_RE, NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges,
                         list_sections, load_settings, make_snippet, match_sections, norm_token, normalize_text,
-                        now_human, now_stamp, open_file, parse_query, path_key, pdf_link, read_registry,
+                        now_human, now_stamp, open_file, parse_query, path_key, pdf_file, pdf_link, read_registry,
                         safe_filename, searched_text, section_doc_ids, section_label, section_names,
                         sentence_bounds, setup_console, spans_list, status_info, stem_text, token_matcher)
-from ntd_formats import EXCEL_EXTS, EXCEL_SOURCE
+from ntd_formats import DJVU_EXTS, DJVU_SOURCE, EXCEL_EXTS, EXCEL_SOURCE
 from ntd_measures import NUMBER_NOTE, UNIT_CHOICES, number_filter
 from ntd_query import (FORM, HEAD, REL, SAME, TEXT, Span, key_fts, load_dictionary, match, parse_phrase, plan_query,
                        understood_text)
@@ -92,7 +92,7 @@ def doc_ids_for(con, filt: str):
 
 
 COLS = ("c.id, c.doc_id, c.seq, c.page, c.page_end, c.clause, c.kind, c.lang, c.text, c.spans, c.place, c.heads, c.note, "
-        "d.path, d.relpath, d.name, d.title, d.ext")
+        "d.path, d.relpath, d.name, d.title, d.ext, d.copy")
 
 
 def _filters(con, q, kind: str | None, ids, lang: str | None = None):
@@ -548,7 +548,8 @@ def suggest_text(suggest: dict) -> str:
 SOURCE = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
           "table": "таблица, извлечена автоматически — сверить"}
 EXT_SOURCE = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX",
-              **{e: EXCEL_SOURCE for e in EXCEL_EXTS}}      # Excel — спецификация 12
+              **{e: EXCEL_SOURCE for e in EXCEL_EXTS},       # Excel — спецификация 12
+              **{e: DJVU_SOURCE for e in DJVU_EXTS}}         # DjVu — спецификация 12
 
 
 @dataclass
@@ -994,18 +995,19 @@ def render_region(doc, pno: int, bbox, matcher=None, dpi: int = 100):
 
 def render_snapshots(h, matcher, cache, max_regions: int = 2, dpi: int = 100):
     """Картинки участков страницы оригинала с подсветкой найденных слов (base64 для HTML)."""
-    if pymupdf is None or h["ext"] != ".pdf":
+    pdf = pdf_file(h)                       # PDF или PDF-копия DjVu (спецификация 12)
+    if pymupdf is None or not pdf:
         return []
     spans = spans_list(h["spans"])
     if not spans:
         return []
-    doc = cache.get(h["path"])
+    doc = cache.get(pdf)
     if doc is None:
         try:
-            doc = pymupdf.open(h["path"])
+            doc = pymupdf.open(pdf)
         except Exception:
             return []
-        cache[h["path"]] = doc
+        cache[pdf] = doc
     out = []
     for pno, bbox in spans[:max_regions]:
         png = render_region(doc, pno, bbox, matcher, dpi)
@@ -1055,7 +1057,7 @@ def build_html(res: SearchResult, query_text: str, st, with_images: bool = True)
             parts.append(f"<div class='tier'>{html.escape(tier_line(hits, i - 1))}</div>")
         a, b = make_snippet(h["text"], h["ranges"], 700)
         lvl, label, title, sub, loc = h["level"], h["status"], h["label"], h["sub"], h["loc"]
-        link = pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
+        link = pdf_link(pdf_file(h) or h["path"], h["page"] if pdf_file(h) else None)
         kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
                 if h["kind"] in KIND_LABEL else "") + (LANG_BADGE if h.get("lang") == KK else "")
         parts.append(f"<div class='hit' id='h{i}'><div class='meta'><b>{i}.</b> "
@@ -1090,7 +1092,8 @@ def _hit_body(h, i: int, q, st, cache, with_images: bool, a: int, b: int, quoted
                f"<button id='btn{i}' onclick='copyCite({i})'>Копировать цитату</button>")
     if with_images and i <= st.report_images:
         for pno, b64 in render_snapshots(h, token_matcher(q, text), cache):
-            out.append(f"<div class='snap'><div>Оригинал, стр. {pno}:</div>"
+            src = "Копия для чтения из DjVu" if h.get("copy") else "Оригинал"
+            out.append(f"<div class='snap'><div>{src}, стр. {pno}:</div>"
                        f"<img src='data:image/png;base64,{b64}' alt='стр. {pno}'></div>")
     return out
 
@@ -1270,7 +1273,7 @@ def build_places_html(res: SearchResult, query_text: str, st, with_images: bool 
         for i in g["hits"]:
             n += 1
             h = hits[i]
-            href = link(h) if link else pdf_link(h["path"], h["page"] if h["ext"] == ".pdf" else None)
+            href = link(h) if link else pdf_link(pdf_file(h) or h["path"], h["page"] if pdf_file(h) else None)
             kind = (f"<span class='badge b-{h['kind']}'>{KIND_LABEL[h['kind']]}</span>"
                     if h["kind"] in KIND_LABEL else "") + (LANG_BADGE if h.get("lang") == KK else "")
             a, b = h["sentence"]
@@ -1393,10 +1396,10 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
         if imgs:
             parts.append(f"<div class='box'><b>Картинки без распознанного текста</b> (формулы, рисунки, схемы) — "
                          f"их содержание есть только в оригинале: {len(imgs)}</div>")
-            if with_images and pymupdf is not None and d["ext"] == ".pdf":
+            if with_images and pymupdf is not None and pdf_file(d):
                 try:
-                    pdf = cache.get(d["path"]) or pymupdf.open(d["path"])
-                    cache[d["path"]] = pdf
+                    pdf = cache.get(pdf_file(d)) or pymupdf.open(pdf_file(d))
+                    cache[pdf_file(d)] = pdf
                     for im in imgs[:60]:
                         page = pdf[im["page"] - 1]
                         r = pymupdf.Rect(im["x0"] - 6, im["y0"] - 6, im["x1"] + 6, im["y1"] + 6) & page.rect

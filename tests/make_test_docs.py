@@ -421,6 +421,95 @@ def build_password_xlsx(path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# DjVu (спецификация 12): страницы-картинки и текстовый слой. Настоящий .djvu делает DjVuLibre (cjb2, djvused,
+# djvm — пакет djvulibre-bin в автотесте Linux); без неё тесты берут страницы-картинки и вывод djvutxt отсюда же.
+# ---------------------------------------------------------------------------
+DJVU_LINES = [
+    ["4.2.3 Расстояние от склада вымышленных изделий до бытовки 25 м",
+     "4.2.4 Ширина проезда вдоль навеса для тележек 3,5 м"],
+    [],                                                       # страница без текстового слоя (скан)
+    ["Қазақша жол: қойманың ауданы 120 м2"],
+]
+DJVU_DPI = 150
+
+
+def djvu_page_pdf(lines_by_page=None, dpi: int = DJVU_DPI):
+    """Страницы будущего DjVu: PDF, страница — картинка с текстом (как скан), и рамки строк для текстового слоя
+    в точках картинки от левого нижнего угла, как их пишет DjVu: [(ширина, высота, [(x0, y0, x1, y1, текст)]) | None]."""
+    lines_by_page = DJVU_LINES if lines_by_page is None else lines_by_page
+    font = pymupdf.Font("helv")
+    out, layer = pymupdf.open(), []
+    for lines in lines_by_page:
+        src = pymupdf.open()
+        page = src.new_page(width=595, height=842)
+        k = dpi / 72
+        rects = []
+        tw = pymupdf.TextWriter(page.rect)
+        for i, text in enumerate(lines or ["(рисунок без текста)"]):
+            y = 100 + i * 30
+            tw.append((60, y), text, font=font, fontsize=12)
+            rects.append((60, y - 11, 60 + font.text_length(text, 12), y + 3, text))
+        tw.write_text(page)
+        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+        dst = out.new_page(width=pix.width / k, height=pix.height / k)
+        dst.insert_image(dst.rect, pixmap=pix)
+        W, H = pix.width, pix.height
+        layer.append((W, H, [(round(x0 * k), round(H - y1 * k), round(x1 * k), round(H - y0 * k), t)
+                             for x0, y0, x1, y1, t in rects]) if lines else None)
+    return out, layer
+
+
+def djvutxt_output(layer) -> bytes:
+    """Вывод `djvutxt --detail=line` для текстового слоя (как его печатает DjVuLibre)."""
+    parts = []
+    for p in layer:
+        if not p:
+            parts.append("()")
+            continue
+        w, h, lines = p
+        body = "".join(f'\n  (line {x0} {y0} {x1} {y1} \n    "{t}" )' for x0, y0, x1, y1, t in lines)
+        parts.append(f"(page 0 0 {w} {h} {body} )")
+    return ("\n".join(parts) + "\n").encode("utf-8")
+
+
+def djvulibre_tools() -> bool:
+    """Есть ли программы DjVuLibre для настоящих тестовых .djvu (cjb2, djvused, djvm, djvutxt, ddjvu)."""
+    import shutil
+    return all(shutil.which(t) for t in ("cjb2", "djvused", "djvm", "djvutxt", "ddjvu"))
+
+
+def build_djvu(path: Path, lines_by_page=None, indirect: bool = False) -> None:
+    """Настоящий вымышленный DjVu (нужна DjVuLibre): страницы — чёрно-белые картинки (cjb2), текстовый слой —
+    djvused set-txt. indirect — многофайловый: главный файл и файл на каждую страницу рядом."""
+    import subprocess
+    import tempfile
+    pdf, layer = djvu_page_pdf(lines_by_page)
+    tmp = Path(tempfile.mkdtemp())
+    names = []
+    for i, page in enumerate(pdf):
+        pix = page.get_pixmap(dpi=DJVU_DPI, colorspace=pymupdf.csGRAY)
+        pgm = tmp / f"p{i + 1}.pgm"
+        pix.save(str(pgm))
+        name = f"p{i + 1}.djvu"
+        subprocess.run(["cjb2", "-dpi", str(DJVU_DPI), pgm.name, name], cwd=tmp, check=True, capture_output=True)
+        if layer[i]:
+            w, h, lines = layer[i]
+            body = "".join(f'\n (line {x0} {y0} {x1} {y1} "{t}")' for x0, y0, x1, y1, t in lines)
+            (tmp / f"p{i + 1}.dsed").write_text(f"select 1\nset-txt\n(page 0 0 {w} {h}{body})\n.\n",
+                                                encoding="utf-8")
+            subprocess.run(["djvused", name, "-f", f"p{i + 1}.dsed", "-s"], cwd=tmp, check=True, capture_output=True)
+        names.append(name)
+    if indirect:
+        out_dir = path.parent
+        subprocess.run(["djvm", "-c", "book.djvu", *names], cwd=tmp, check=True, capture_output=True)
+        subprocess.run(["djvmcvt", "-i", "book.djvu", str(out_dir), path.name], cwd=tmp, check=True,
+                       capture_output=True)
+    else:
+        subprocess.run(["djvm", "-c", "book.djvu", *names], cwd=tmp, check=True, capture_output=True)
+        path.write_bytes((tmp / "book.djvu").read_bytes())
+
+
+# ---------------------------------------------------------------------------
 # Вся тестовая библиотека
 # ---------------------------------------------------------------------------
 def build_library(root: Path) -> dict:

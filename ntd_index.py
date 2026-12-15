@@ -35,6 +35,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -46,8 +47,8 @@ from pathlib import Path
 from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
-from ntd_formats import (EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM, NeedProgram, extract_excel,
-                         similar_reason)
+from ntd_formats import (COPIES_DIR, DJVU_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM, NeedProgram,
+                         copies_dir, extract_djvu, extract_excel, similar_reason)
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -92,6 +93,9 @@ class ExtractOptions:
     ocr_bad: bool = True
     tables: bool = True
     ocr_all: bool = False       # распознавать все страницы заново (для PDF с плохим текстовым слоем)
+    djvulibre: str = ""         # папка DjVuLibre из настройки [formats] djvulibre (пусто — искать самой)
+    copies: str = ""            # папка копий для чтения: DjVu → PDF (спецификация 12)
+    page_is_scan: bool = False  # PDF-копия DjVu: каждая страница — картинка во всю страницу (спецификация 12)
 
 
 class Line:
@@ -426,6 +430,9 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
                     full = ""
+            if opts.page_is_scan and not full and chars >= 25:
+                # PDF-копия DjVu: картинка во всю страницу под текстовым слоем — сама страница, а не вставка
+                imgs = [r for r in imgs if r.width * r.height < 0.9 * W * H]
             pages.append({"lines": lines, "imgs": imgs, "ocr": full})
         # Колонтитулы ищем по всем страницам, включая распознанные
         hf = find_running_lines([p["lines"] for p in pages], [p.rect.height for p in doc])
@@ -592,6 +599,10 @@ def extract_document(path: Path, opts: ExtractOptions, progress=None) -> dict:
         res = extract_txt(path, opts, progress)
     elif ext in EXCEL_EXTS:
         res = extract_excel(path, opts, progress, detect=detect_clause)
+    elif ext in DJVU_EXTS:
+        if pymupdf is None:
+            raise NtdError("не установлена библиотека pymupdf (pip install -r requirements.txt)")
+        res = extract_djvu(path, opts, progress, extract_pdf=extract_pdf)
     else:
         raise NtdError(f"формат {ext} не поддерживается")
     res["title"] = guess_title(path, res.get("first_text", ""))
@@ -668,7 +679,8 @@ def collect_files(st, only: str | None = None, unsupported: list | None = None):
     for root in sorted(st.library, key=lambda r: len(r.parts)):
         if not root.is_dir():
             continue
-        for dirpath, _dirs, names in os.walk(root, onerror=lambda e: None):
+        for dirpath, dirs, names in os.walk(root, onerror=lambda e: None):
+            dirs[:] = [d for d in dirs if d != COPIES_DIR]   # копии для чтения (индекс внутри библиотеки) — не документы
             for nm in names:
                 p = Path(dirpath) / nm
                 if nm.startswith(("~$", ".")):
@@ -696,10 +708,10 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
     no_text = sum(1 for im in res["images"] if im[5] != "ocr")
     cur = con.execute(
         "INSERT INTO docs(path, root, relpath, name, title, ext, size, mtime, pages, chunks, tables, "
-        "ocr_pages, images_no_text, indexed_at, warnings) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "ocr_pages, images_no_text, indexed_at, warnings, copy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (str(path), str(root), str(path.relative_to(root)), path.name, res["title"], path.suffix.lower(),
          size, mtime, res["pages"], len(res["chunks"]), len(res["tables"]), ocr_pages, no_text,
-         now_human(), "\n".join(res["warnings"])))
+         now_human(), "\n".join(res["warnings"]), res.get("copy") or None))
     doc_id = cur.lastrowid
     if not res.get("placed"):               # у Excel место и заголовки уже есть (спецификация 12)
         assign_places(res["chunks"])        # заголовки над пунктом и полное место (спецификация 11, 11.2)
@@ -736,6 +748,24 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
     con.executemany("INSERT INTO images(doc_id, page, x0, y0, x1, y1, status) VALUES(?,?,?,?,?,?,?)",
                     [(doc_id, *im) for im in res["images"]])
     return doc_id
+
+
+def prune_copies(folder: Path, keep: set) -> int:
+    """Убрать копии для чтения, на которые не ссылается ни один документ индекса, и временные папки
+    прерванного перевода DjVu → PDF. Возвращает, сколько файлов убрано."""
+    n = 0
+    if not folder.is_dir():
+        return 0
+    for f in folder.iterdir():
+        try:
+            if f.is_dir() and f.name.startswith("djvu_"):
+                shutil.rmtree(f, ignore_errors=True)
+            elif f.is_file() and f.name not in keep:
+                f.unlink()
+                n += 1
+        except OSError:
+            pass                                    # копия занята (открыта в окне) — уберётся в следующий раз
+    return n
 
 
 def record_similar(con, similar: list) -> int:
@@ -892,7 +922,7 @@ def main(argv=None) -> int:
         raise NtdError("--ocr-all невозможен: OCR недоступен (" + ocr_note + ")")
     opts = ExtractOptions(ocr=ocr_on, langs=langs or "eng", tessdata=tessdata, dpi=st.ocr_dpi,
                           ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled and not args.no_tables,
-                          ocr_all=args.ocr_all)
+                          ocr_all=args.ocr_all, djvulibre=st.djvulibre, copies=str(copies_dir(st)))
 
     # --force без --only пересоздаёт индекс целиком — в новом файле, поиск до конца идёт по прежнему
     # (спецификация 08); --force с --only — переиндексирует только выбранные файлы
@@ -911,7 +941,8 @@ def main(argv=None) -> int:
         print(f"  ! {crashed}: {CRASH_NOTE.format(name=Path(crashed).name)}")
     # Отпечатки файлов (SHA-256) — ключ строки реестра (ADR 0011): только у новых и изменённых файлов
     fp_done, fp_errors = update_fingerprints(con, files, prune=not args.only)
-    known = {path_key(r["path"]): r for r in con.execute("SELECT id, path, root, relpath, size, mtime FROM docs")}
+    known = {path_key(r["path"]): r
+             for r in con.execute("SELECT id, path, root, relpath, size, mtime, copy FROM docs")}
     failed = {path_key(r["path"]): r for r in con.execute("SELECT path, size, mtime, error FROM failed")}
     todo, skipped_failed, moved = [], [], 0
     for root, p in files:
@@ -925,7 +956,8 @@ def main(argv=None) -> int:
         if f and f["size"] == s.st_size and f["mtime"] == int(s.st_mtime) and not (force or args.only):
             skipped_failed.append(f"{p}: {f['error']}")     # файл с ошибкой не менялся — не мучаем его снова
         elif (force or args.ocr_all or k is None or k["size"] != s.st_size
-              or k["mtime"] != int(s.st_mtime)):
+              or k["mtime"] != int(s.st_mtime)
+              or (k["copy"] and not Path(k["copy"]).is_file())):   # копии для чтения нет (папку индекса перенесли)
             todo.append((root, p, s.st_size, int(s.st_mtime)))
         if k is not None and (k["path"], k["root"], k["relpath"]) != (str(p), str(root), rel):
             moved += (path_key(k["root"]), k["relpath"].lower()) != (path_key(root), rel.lower())
@@ -1048,7 +1080,10 @@ def main(argv=None) -> int:
     docs = [dict(r) for r in con.execute("SELECT d.path, d.relpath, d.title, IFNULL(f.sha256, '') AS sha256 "
                                          "FROM docs d LEFT JOIN fingerprints f ON f.path = d.path")]
     total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    copies_in_use = {Path(r[0]).name for r in con.execute("SELECT copy FROM docs WHERE IFNULL(copy, '') != ''")}
     con.close()
+    if not stopped and not args.only:
+        prune_copies(copies_dir(st), copies_in_use)      # копия удалённого документа удаляется (спецификация 12)
     if rebuild and stopped:
         print("Пересоздание остановлено. Поиск работает по прежнему индексу; «Пересоздать индекс» продолжит "
               "с места остановки.")

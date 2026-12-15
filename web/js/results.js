@@ -300,9 +300,9 @@ function placeHTML(i) {
   if (h.lang === "kk") tags.push(LANG_TAG);
   const lvl = S.graded ? `<span class="lvl lvl-${h.grade}">${esc(h.grade_name)}</span>` : "";
   const note = S.graded && h.grade_note ? `<span class="hit-miss">${esc(h.grade_note)}</span>` : "";
-  const open = h.ext === ".pdf" && h.page
+  const open = h.pdf && h.page
     ? `<a class="hit-open" target="_blank" rel="noopener" href="${esc(withToken(`/file/${h.doc_id}#page=${h.page}`))}" ` +
-      `title="Открыть PDF на этой странице">Открыть на стр. ${h.page}</a>` : "";
+      `title="${h.copy ? "Открыть PDF-копию DjVu на этой странице" : "Открыть PDF на этой странице"}">Открыть на стр. ${h.page}</a>` : "";
   return `<li class="place"><button type="button" class="hit" data-i="${i}" aria-selected="${i === S.sel}">` +
     `<span class="hit-top"><span class="hit-loc">${esc(h.loc)} <span class="auto">(авто, проверить)</span></span>${lvl}</span>` +
     note + `<span class="hit-snip">«${h.quote}»</span>` +
@@ -385,21 +385,24 @@ function renderPreview(h) {
     const re = S.lastQ.mode === "re";
     const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(re ? S.lastQ.q : S.words)}` +
       `&mode=${S.lastQ.mode}` + (re && S.words ? `&w=${encodeURIComponent(S.words)}` : ""));
+    const from = h.copy ? `Копия для чтения из DjVu, стр. ${pg}` : `Оригинал, стр. ${pg}`;
     const cap = h.kind === "ocr"
-      ? `Оригинал, стр. ${pg}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
-      : `Оригинал, стр. ${pg}. Найденные слова выделены маркером.`;
+      ? `${from}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
+      : `${from}. Найденные слова выделены маркером.`;
     return `<figure class="sheet"><img alt="Участок страницы ${pg} оригинала" src="${esc(src)}">` +
       `<figcaption>${cap}</figcaption></figure>`;
   }).join("");
   const openHref = withToken(`/file/${h.doc_id}` + (h.page ? `#page=${h.page}` : ""));
-  const openBtn = h.ext === ".pdf"
-    ? `<a class="btn primary" target="_blank" rel="noopener" href="${esc(openHref)}">Открыть PDF на стр. ${h.page || 1}</a>`
+  // DjVu (спецификация 12): в окне — PDF-копия на нужной странице, оригинал — в программе просмотра DjVu
+  const openBtn = h.pdf
+    ? `<a class="btn primary" target="_blank" rel="noopener" href="${esc(openHref)}">${h.copy ? "Открыть копию" : "Открыть PDF"} на стр. ${h.page || 1}</a>` +
+      (h.copy ? `<button type="button" data-act="open-doc">Открыть оригинал</button>` : "")
     : `<button type="button" class="primary" data-act="open-doc">Открыть файл</button>`;
   const secLine = allSections().length > 1 && h.section && h.section.name
     ? `<span class="s">раздел ${esc(h.section.name)}</span>` : "";
   const heads = h.heads && h.heads.length
     ? `<span class="s">Над пунктом: ${h.heads.map(esc).join(" › ")}</span>` : "";
-  const noImg = h.ext === ".pdf" ? "" :
+  const noImg = h.pdf ? "" :
     `<p class="note">Для файлов ${esc(h.ext.slice(1).toUpperCase())} картинки страницы нет — сверяйте цитату с самим файлом.</p>`;
   p.innerHTML = `
     <div class="stamp">

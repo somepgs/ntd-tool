@@ -8,6 +8,11 @@ Excel (.xlsx, .xlsm — openpyxl; .xls — xlrd): фрагмент — стро�
 и шапка столбцов (шапку программа определяет сама — авто). Макросы не выполняются: читаются только значения
 ячеек; у формулы — значение, которое Excel записал в файл при последнем сохранении.
 
+DjVu (.djvu, .djv — программа DjVuLibre): PDF-копия для чтения (страница — картинка, текстовый слой DjVu, если
+он есть, — невидимым текстом с координатами), дальше — обычный разбор PDF: пункты, OCR страниц без текста,
+подсветка и картинка участка страницы. Копия — в папке «копии_для_чтения» рядом с индексом, имя — по отпечатку
+файла (SHA-256): при «Пересоздать индекс» DjVuLibre второй раз не запускается.
+
 Здесь же — какие похожие форматы программа не читает и что с ними сделать (список «Не прочитаны»).
 
 ntd_index.extract_document только выбирает, кому отдать файл; разбор PDF, DOCX и TXT — в ntd_index.py.
@@ -16,7 +21,12 @@ from __future__ import annotations
 
 import datetime as _dt
 import io
+import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import warnings
 import zipfile
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -25,6 +35,7 @@ from pathlib import Path
 from ntd_common import NtdError
 
 EXCEL_EXTS = (".xlsx", ".xlsm", ".xls")
+DJVU_EXTS = (".djvu", ".djv")
 # Похожие форматы, которые программа не читает (спецификация 12, требование 2): файл виден в «Не прочитаны»
 # с советом. Ключ — расширение, значение — что сделать.
 SIMILAR = {
@@ -66,6 +77,12 @@ def format_lines(st) -> list:
     line("TXT", (".txt", ".md"), None, "")
     line("Excel .xlsx, .xlsm", (".xlsx", ".xlsm"), "openpyxl", "нет библиотеки openpyxl (README, шаг 4)")
     line("Excel .xls (старый)", (".xls",), "xlrd", NO_XLRD)
+    if not [e for e in DJVU_EXTS if e in exts]:
+        out.append(("warn", "DjVu: не включён в настройках ([index] extensions) — такие файлы не ищутся"))
+    else:
+        tools, problem = find_djvulibre(getattr(st, "djvulibre", "") or "")
+        out.append(("ok", f"DjVu: читается — программа DjVuLibre: {tools}") if tools else
+                   ("warn", f"DjVu: не читается — {problem}. Пока её нет, файлы DjVu — в списке «Не прочитаны»"))
     out.append(("ok", "не читаются: " + ", ".join(SIMILAR) + " — такие файлы видны во вкладке «Документы» "
                       "в списке «Не прочитаны» с советом"))
     return out
@@ -515,3 +532,289 @@ def extract_excel(path: Path, opts=None, progress=None, detect=None) -> dict:
     first = [c["text"] for c in chunks[:8]]
     return {"pages": 0, "chunks": chunks, "page_stats": [], "images": [], "tables": [],
             "warnings": warnings_out, "first_text": "\n".join(first), "placed": True}
+
+
+# ---------------------------------------------------------------------------
+# DjVu (спецификация 12, раздел Г): DjVuLibre → PDF-копия → обычный разбор PDF
+# ---------------------------------------------------------------------------
+DJVU_SOURCE = "текстовый слой DjVu: распознан не программой, качество неизвестно — сверить с оригиналом"
+DJVULIBRE_URL = "https://sourceforge.net/projects/djvu/files/DjVuLibre_Windows/"
+DJVULIBRE_DIRS = (r"C:\Program Files (x86)\DjVuLibre", r"C:\Program Files\DjVuLibre")
+NO_DJVULIBRE = ("нужна программа DjVuLibre — её ставит администратор: установщик DjVuLibre-3.5.29_DjView-4.12_Setup.exe "
+                f"({DJVULIBRE_URL}); стоит в другой папке — впишите эту папку в config.ini: [formats] djvulibre")
+BAD_DJVULIBRE = ("в папке из настройки [formats] djvulibre ({dir}) нет программ DjVuLibre (djvutxt, ddjvu) — "
+                 "исправьте путь в config.ini или оставьте его пустым")
+DJVU_INDIRECT = ("многофайловый DjVu: каждая страница — отдельный файл рядом с этим, они читаются отдельными "
+                 "документами. Чтобы был один документ, соберите его командой DjVuLibre: "
+                 "djvmcvt -b «{name}» один.djvu")
+NOT_DJVU = "не удалось открыть файл DjVu: он повреждён или это не DjVu"
+DJVU_COPY_NOTE = ("DjVu читается через PDF-копию (папка «копии_для_чтения» рядом с индексом); страницы — как в "
+                  "оригинале; текстовый слой DjVu — распознан не программой, сверить с оригиналом")
+DJVU_PAGES_SKIPPED = ("часть страниц DjVu повреждена и пропущена: номера страниц копии могут не совпадать "
+                      "с оригиналом, текстовый слой DjVu не использован — смотреть оригинал")
+COPIES_DIR = "копии_для_чтения"
+_NOTES_KEY = "ntd-notes:"        # предупреждения в свойствах PDF-копии (поле «ключевые слова»)
+DJVU_TIMEOUT = 3600          # с: книга на сотни страниц — минуты, дольше — программа зависла
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def copies_dir(st) -> Path:
+    """Папка копий для чтения (DjVu → PDF, DOC → DOCX) — рядом с индексом (спецификация 12, требование 6)."""
+    return Path(st.index_db).parent / COPIES_DIR
+
+
+def _exe(name: str) -> str:
+    return name + ".exe" if os.name == "nt" else name
+
+
+def find_djvulibre(setting: str = "") -> tuple:
+    """(папка программ DjVuLibre | None, что сделать, если её нет). Настройка [formats] djvulibre — первой;
+    пусто — обычные папки установки в Windows и PATH."""
+    def ok(d: Path) -> bool:
+        return (d / _exe("djvutxt")).is_file() and (d / _exe("ddjvu")).is_file()
+    if setting.strip():
+        d = Path(os.path.expandvars(setting.strip().strip('"').strip("'")))
+        return (d, "") if ok(d) else (None, BAD_DJVULIBRE.format(dir=d))
+    if os.name == "nt":
+        for d in map(Path, DJVULIBRE_DIRS):
+            if ok(d):
+                return d, ""
+    w = shutil.which("djvutxt")
+    if w and ok(Path(w).parent):
+        return Path(w).parent, ""
+    return None, NO_DJVULIBRE
+
+
+def djvu_kind(path: Path) -> str:
+    """Вид файла DjVu по заголовку: "page" — одна страница, "bundled" — книга в одном файле, "indirect" —
+    многофайловый (главный файл, страницы — рядом), "" — не DjVu."""
+    with open(path, "rb") as f:
+        head = f.read(32)
+    if not head.startswith(b"AT&TFORM") or len(head) < 16:
+        return ""
+    if head[12:16] in (b"DJVU", b"DJVI"):
+        return "page"
+    if head[12:16] != b"DJVM":
+        return ""
+    if head[16:20] == b"DIRM" and len(head) > 24:
+        return "bundled" if head[24] & 0x80 else "indirect"
+    return "bundled"
+
+
+class _Text(str):
+    """Строка в кавычках из вывода djvutxt (в отличие от слова-атома: page, line, числа)."""
+
+
+def _sexprs(data: bytes) -> list:
+    """Разбор S-выражений вывода `djvutxt --detail=line`: [["page", "0", "0", "2480", "3508", [...]], [], …].
+    Строки в кавычках — _Text (UTF-8; экранирование \\" \\\\ \\n и восьмеричное \\ooo — как пишет DjVuLibre)."""
+    out, stack, i, n = [], [], 0, len(data)
+    esc = {ord("n"): 10, ord("t"): 9, ord("r"): 13, ord("f"): 12, ord("b"): 8, ord("a"): 7, ord("v"): 11}
+    while i < n:
+        c = data[i]
+        if c in b" \t\r\n\f\v":
+            i += 1
+        elif c == 0x28:                                    # (
+            stack.append([])
+            i += 1
+        elif c == 0x29:                                    # )
+            lst = stack.pop() if stack else []
+            (stack[-1] if stack else out).append(lst)
+            i += 1
+        elif c == 0x22:                                    # "
+            j, buf = i + 1, bytearray()
+            while j < n and data[j] != 0x22:
+                if data[j] == 0x5C and j + 1 < n:          # \
+                    e = data[j + 1]
+                    if 0x30 <= e <= 0x37:
+                        k, v = j + 1, 0
+                        while k < n and k < j + 4 and 0x30 <= data[k] <= 0x37:
+                            v, k = v * 8 + data[k] - 0x30, k + 1
+                        buf.append(v & 0xFF)
+                        j = k
+                        continue
+                    buf.append(esc.get(e, e))
+                    j += 2
+                    continue
+                buf.append(data[j])
+                j += 1
+            (stack[-1] if stack else out).append(_Text(buf.decode("utf-8", "replace")))
+            i = j + 1
+        else:
+            j = i
+            while j < n and data[j] not in b" \t\r\n\f\v()\"":
+                j += 1
+            (stack[-1] if stack else out).append(data[i:j].decode("ascii", "replace"))
+            i = j
+    while stack:                                           # оборванный вывод — закрываем, что открыто
+        lst = stack.pop()
+        (stack[-1] if stack else out).append(lst)
+    return out
+
+
+def _leaf_lines(node, out: list) -> None:
+    """Строки текста узла: самые глубокие элементы с текстом (line, а если строк нет — para, region …)."""
+    if not isinstance(node, list) or len(node) < 5:
+        return
+    children = [x for x in node[5:] if isinstance(x, list)]
+    texts = [x for x in node[5:] if isinstance(x, _Text)]
+    if children:
+        for ch in children:
+            _leaf_lines(ch, out)
+        return
+    text = "".join(texts).strip()
+    if not text:
+        return
+    try:
+        x0, y0, x1, y1 = (int(float(v)) for v in node[1:5])
+    except ValueError:
+        return
+    parts = [t.strip() for t in text.split("\n") if t.strip()]
+    h = (y1 - y0) / max(1, len(parts))
+    for k, t in enumerate(parts):          # несколько строк в одном элементе — делим высоту поровну, сверху вниз
+        out.append((x0, y1 - (k + 1) * h, x1, y1 - k * h, t))
+
+
+def parse_djvutxt(data: bytes) -> list:
+    """Вывод `djvutxt --detail=line` → по странице: None (текста нет) или (ширина, высота, [(x0, y0, x1, y1,
+    текст)]) — в точках картинки страницы, начало координат — левый нижний угол (так хранит DjVu)."""
+    pages = []
+    for expr in _sexprs(data):
+        if not isinstance(expr, list) or len(expr) < 5 or expr[0] != "page":
+            pages.append(None)
+            continue
+        try:
+            w, h = int(float(expr[3])), int(float(expr[4]))
+        except ValueError:
+            pages.append(None)
+            continue
+        lines: list = []
+        _leaf_lines(expr, lines)
+        pages.append((w, h, lines) if lines and w > 0 and h > 0 else None)
+    return pages
+
+
+def _run(cmd: list, cwd: Path, timeout: int = DJVU_TIMEOUT) -> bytes:
+    """Программа DjVuLibre без окна консоли. Имена файлов — латиницей и относительно cwd: DjVuLibre в Windows
+    не понимает букв вне кодировки системы (казахские буквы в имени файла)."""
+    try:
+        p = subprocess.run([str(x) for x in cmd], cwd=cwd, capture_output=True, timeout=timeout,
+                           creationflags=_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise NtdError(f"программа DjVuLibre не ответила за {timeout // 60} мин — файл пропущен; откройте его "
+                       "в программе просмотра DjVu и проверьте, что он не повреждён")
+    except OSError as e:
+        raise NtdError(f"программа DjVuLibre не запустилась ({e}) — проверьте её установку")
+    if p.returncode != 0:
+        msg = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise NtdError(NOT_DJVU + (f" (подробности: {msg[-1][:200]})" if msg else ""))
+    return p.stdout
+
+
+def _djvu_text(tools: Path, tmp: Path) -> bytes:
+    """Текстовый слой всех страниц src.djvu в папке tmp (djvutxt, по строкам с рамками)."""
+    return _run([tools / _exe("djvutxt"), "--detail=line", "src.djvu"], tmp)
+
+
+def _djvu_images(tools: Path, tmp: Path):
+    """Картинки страниц src.djvu (ddjvu → многостраничный TIFF) → PDF-документ PyMuPDF, страница — картинка
+    с разрешением страницы DjVu. Повреждённые страницы пропускаются (-skip)."""
+    import pymupdf
+    _run([tools / _exe("ddjvu"), "-format=tiff", "-quality=85", "-skip", "src.djvu", "pages.tif"], tmp)
+    try:
+        with pymupdf.open(tmp / "pages.tif") as tif:
+            return pymupdf.open("pdf", tif.convert_to_pdf())
+    except Exception as e:
+        raise NtdError(NOT_DJVU + _detail(e))
+
+
+def _add_text_layer(page, text_page, font) -> int:
+    """Текстовый слой DjVu → невидимый текст PDF-копии в тех же местах (как у сканов с распознанным текстом).
+    Ширина строки подгоняется растяжением, высота — по рамке строки. Возвращает число строк."""
+    import pymupdf
+    w, h, lines = text_page
+    sx, sy = page.rect.width / w, page.rect.height / h
+    n = 0
+    for x0, y0, x1, y1, text in lines:
+        r = pymupdf.Rect(x0 * sx, (h - y1) * sy, x1 * sx, (h - y0) * sy)
+        if r.is_empty or r.width < 1 or r.height < 1:
+            continue
+        fs = r.height * 0.9
+        length = font.text_length(text, fs)
+        if length <= 0:
+            continue
+        tw = pymupdf.TextWriter(page.rect)
+        tw.append((r.x0, r.y1 - r.height * 0.2), text, font=font, fontsize=fs)
+        tw.write_text(page, render_mode=3, morph=(pymupdf.Point(r.x0, r.y1), pymupdf.Matrix(r.width / length, 1)))
+        n += 1
+    return n
+
+
+def djvu_to_pdf(path: Path, out: Path, tools: Path) -> list:
+    """PDF-копия DjVu: страницы — картинки (ddjvu → TIFF; чёрно-белая остаётся чёрно-белой), текстовый слой
+    (djvutxt) — невидимым текстом. Пишется во временный файл и ставится на место целиком. → предупреждения."""
+    import pymupdf
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="djvu_", dir=out.parent))
+    notes = []
+    try:
+        shutil.copyfile(path, tmp / "src.djvu")
+        pages_text = parse_djvutxt(_djvu_text(tools, tmp))
+        pdf = _djvu_images(tools, tmp)
+        with pdf:
+            if pages_text and len(pages_text) != pdf.page_count:
+                notes.append(DJVU_PAGES_SKIPPED)
+                pages_text = []
+            font = pymupdf.Font("helv")         # встроенный шрифт MuPDF: кириллица, в том числе казахские буквы
+            for page, tp in zip(pdf, pages_text):
+                if tp:
+                    _add_text_layer(page, tp, font)
+            # предупреждения — в самой копии: готовая копия (при «Пересоздать индекс») показывает их снова
+            pdf.set_metadata({"producer": "ntd-tool", "keywords": _NOTES_KEY + json.dumps(notes, ensure_ascii=True)})
+            pdf.save(tmp / "copy.pdf", garbage=3, deflate=True)
+        os.replace(tmp / "copy.pdf", out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return notes
+
+
+def _copy_notes(copy: Path) -> list:
+    """Предупреждения, записанные в PDF-копию при её создании (djvu_to_pdf)."""
+    import pymupdf
+    try:
+        with pymupdf.open(copy) as d:
+            kw = (d.metadata or {}).get("keywords") or ""
+        return [str(x) for x in json.loads(kw[len(_NOTES_KEY):])] if kw.startswith(_NOTES_KEY) else []
+    except Exception:
+        return []
+
+
+def extract_djvu(path: Path, opts, progress=None, extract_pdf=None) -> dict:
+    """DjVu → PDF-копия (по отпечатку файла; готовая берётся как есть) → extract_pdf. В результате "copy" —
+    путь к копии: окно открывает её («Открыть копию на стр. N») и рисует по ней участки страниц."""
+    from ntd_registry import file_sha256
+    tools, problem = find_djvulibre(getattr(opts, "djvulibre", "") or "")
+    try:
+        kind = djvu_kind(path)
+    except OSError as e:
+        raise NtdError(NO_ACCESS + _detail(e))
+    if not kind:
+        raise NtdError(NOT_DJVU)
+    if kind == "indirect":
+        raise NtdError(DJVU_INDIRECT.format(name=path.name))
+    if tools is None:
+        raise NeedProgram(problem)
+    # папка копий — рядом с индексом; без неё — во временной папке, но никогда не в папке библиотеки
+    folder = Path(getattr(opts, "copies", "") or (Path(tempfile.gettempdir()) / f"ntd_{COPIES_DIR}"))
+    copy = folder / f"{file_sha256(path)}.pdf"
+    notes = djvu_to_pdf(path, copy, tools) if not copy.is_file() else _copy_notes(copy)
+    try:
+        import dataclasses
+        pdf_opts = dataclasses.replace(opts, page_is_scan=True) if dataclasses.is_dataclass(opts) else opts
+        res = extract_pdf(copy, pdf_opts, progress)
+    except NtdError:
+        copy.unlink(missing_ok=True)                 # испорченную копию — заново в следующий раз
+        raise
+    res["copy"] = str(copy)
+    res["warnings"] = [DJVU_COPY_NOTE] + notes + res["warnings"]
+    return res
