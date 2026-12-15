@@ -9,8 +9,8 @@ import urllib.parse
 from pathlib import Path
 
 from ntd_common import (KK, RU, TOOL_DIR, NtdError, doc_labels, latest_indexed, list_sections, make_snippet,
-                        ocr_plan, parse_query, path_key, section_folder, spans_list, status_info, token_matcher,
-                        version_label)
+                        ocr_plan, parse_query, path_key, pdf_file, section_folder, spans_list, status_info,
+                        token_matcher, version_label)
 from ntd_formats import unread_files
 from ntd_search import (BEST, LIST, LIST_LIMIT, SearchRequest, build_places_html, esc_hl, grade_name, grade_note,
                         places_text, places_xlsx, query_line, render_region, search)
@@ -50,7 +50,7 @@ def api_docs(req, qs):
     sec_of = {i: s["key"] for s in list_sections(con, req.app.st.library) for i in s["ids"]}
     out = []
     for r in con.execute("SELECT id, path, relpath, name, title, ext, pages, chunks, tables, ocr_pages, "
-                         "images_no_text, indexed_at, warnings FROM docs ORDER BY relpath"):
+                         "images_no_text, indexed_at, warnings, copy FROM docs ORDER BY relpath"):
         entry = reg.get(path_key(r["path"]))
         lvl, label = status_info(entry)
         main, sub = doc_labels(r["name"], r["title"], entry)
@@ -58,7 +58,8 @@ def api_docs(req, qs):
                     "pages": r["pages"] or 0, "chunks": r["chunks"] or 0, "tables": r["tables"] or 0,
                     "ocr_pages": r["ocr_pages"] or 0, "images": r["images_no_text"] or 0,
                     "indexed_at": r["indexed_at"] or "", "warnings": r["warnings"] or "",
-                    "status": {"level": lvl, "label": label}, "section": sec_of.get(r["id"], "")})
+                    "status": {"level": lvl, "label": label}, "section": sec_of.get(r["id"], ""),
+                    "pdf": bool(pdf_file(r)), "copy": bool(r["copy"])})   # copy — PDF-копия DjVu (спец. 12)
     unread = [{"name": x["name"], "relpath": x["relpath"], "reason": x["reason"], "kind": x["kind"],
                "section": f"{x['root']}::{section_folder(x['relpath'])}" if x["root"] else ""}
               for x in unread_files(con, req.app.st.library)]                # «Не прочитаны» (спецификация 12)
@@ -125,9 +126,10 @@ def api_search(req, b):
         snip = _cut_hl(t, rng, a, z)
         sa, sz = h["sentence"]
         entry = h["entry"]
-        spans = spans_list(h["spans"]) if h["ext"] == ".pdf" else []
+        spans = spans_list(h["spans"]) if pdf_file(h) else []
         out.append({"id": h["id"], "doc_id": h["doc_id"], "label": h["label"], "sub": h["sub"],
-                    "relpath": h["relpath"], "ext": h["ext"], "page": h["page"] or 0, "page_end": h["page_end"] or 0,
+                    "relpath": h["relpath"], "ext": h["ext"], "pdf": bool(pdf_file(h)), "copy": bool(h.get("copy")),
+                    "page": h["page"] or 0, "page_end": h["page_end"] or 0,
                     "clause": h["clause"] or "", "loc": h["loc"], "kind": h["kind"], "lang": h["lang"] or RU,
                     "source": h["source"],
                     "status": {"level": h["level"], "label": h["status"], "text": entry.get("status") or "не проверен",
@@ -165,17 +167,17 @@ def api_snapshot(req, qs):
         png = req.app.pngs.pop(key, None)
         if png is None:
             con = req.app.db()
-            row = con.execute("SELECT c.text, c.spans, d.path, d.ext FROM chunks c JOIN docs d ON d.id = c.doc_id "
-                              "WHERE c.id = ?", (cid,)).fetchone()
+            row = con.execute("SELECT c.text, c.spans, d.path, d.ext, d.copy FROM chunks c "
+                              "JOIN docs d ON d.id = c.doc_id WHERE c.id = ?", (cid,)).fetchone()
             con.close()
-            if not row or row["ext"] != ".pdf":
+            if not row or not pdf_file(row):
                 return req.reply_error(404, "Нет картинки для этого фрагмента.")
             spans = spans_list(row["spans"])
             if i >= len(spans):
                 return req.reply_error(404, "Нет такого участка.")
             q = parse_query(words if mode == "re" else text, regex=text if mode == "re" else None)
             try:
-                doc = req.app.open_pdf(row["path"])
+                doc = req.app.open_pdf(pdf_file(row))
             except Exception:
                 return req.reply_error(404, "Файл документа не открывается — обновите индекс.")
             png = render_region(doc, spans[i][0], spans[i][1], token_matcher(q, row["text"]), dpi=110)
@@ -188,13 +190,18 @@ def api_snapshot(req, qs):
 
 
 def file_doc(req, doc_id: int):
+    """Файл документа по номеру из индекса: PDF (или PDF-копия DjVu — спецификация 12) — для показа в окне,
+    остальное — для сохранения. Путь берётся только из индекса."""
     con = req.app.db()
-    row = con.execute("SELECT path, ext FROM docs WHERE id = ?", (doc_id,)).fetchone()
+    row = con.execute("SELECT path, ext, copy FROM docs WHERE id = ?", (doc_id,)).fetchone()
     con.close()
-    if not row or not Path(row["path"]).is_file():
+    pdf = pdf_file(row) if row else ""
+    if pdf and Path(pdf).is_file():
+        copy_name = f"{Path(row['path']).stem} (копия для чтения).pdf" if pdf != row["path"] else None
+        return req.reply_file(Path(pdf), "application/pdf", "inline", copy_name)
+    if not row or not Path(row["path"]).is_file() or pdf:
         return req.reply_error(404, "Файл не найден. Возможно, его переместили — обновите индекс.")
-    ctype = {".pdf": "application/pdf"}.get(row["ext"], "application/octet-stream")
-    return req.reply_file(Path(row["path"]), ctype, "inline" if row["ext"] == ".pdf" else "attachment")
+    return req.reply_file(Path(row["path"]), "application/octet-stream", "attachment")
 
 
 def api_places(req, b):
@@ -219,7 +226,7 @@ def api_places(req, b):
         token = req.app.token
 
         def link(h):
-            page = h["page"] if h["ext"] == ".pdf" else None
+            page = h["page"] if pdf_file(h) else None
             return f"/file/{h['doc_id']}?t={token}" + (f"#page={page}" if page else "")
         with req.app.render_lock:
             path = build_places_html(res, shown, st, link=link)

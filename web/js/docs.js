@@ -93,8 +93,10 @@ function drawDocTable(filter) {
   if (!docs.length) return;
   const row = (d) => {
     const warn = d.warnings ? `<span class="d-warn" title="${esc(d.warnings)}">${esc(d.warnings.split("\n")[0])}</span>` : "";
-    const open = d.ext === ".pdf"
-      ? `<a class="btn" target="_blank" rel="noopener" href="${esc(withToken(`/file/${d.id}`))}">Открыть</a>`
+    // DjVu (спецификация 12): «Открыть копию» — PDF-копия в окне, «Открыть» — оригинал в программе просмотра
+    const open = d.pdf
+      ? `<a class="btn" target="_blank" rel="noopener" href="${esc(withToken(`/file/${d.id}`))}">${d.copy ? "Открыть копию" : "Открыть"}</a>` +
+        (d.copy ? `<button type="button" data-act="open" data-id="${d.id}">Открыть</button>` : "")
       : `<button type="button" data-act="open" data-id="${d.id}">Открыть</button>`;
     return `<tr>
       <td><span class="d-name">${esc(d.label)}</span>${d.sub ? `<span class="d-sub">${esc(d.sub)}</span>` : ""}<span class="d-path">${esc(d.relpath)}</span>${warn}</td>

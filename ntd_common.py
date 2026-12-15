@@ -34,12 +34,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "10"  # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+SCHEMA_VERSION = "11"  # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
 #                        4 — сокращения «(далее – …)» из текста (11.3);
 #                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5);
 #                        7 — слова текста для подсказок при опечатках, таблица vocab (02.6);
 #                        8 — язык фрагмента, chunks.lang (02.7); 9 — величины фрагмента, таблица measures (02.8);
-#                        10 — Excel: пометка фрагмента chunks.note, список «Не прочитаны» — таблица unread (спец. 12)
+#                        10 — Excel: пометка фрагмента chunks.note, список «Не прочитаны» — таблица unread (спец. 12);
+#                        11 — DjVu: путь к PDF-копии для чтения, docs.copy (спец. 12)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.4.0.dev0"
@@ -92,6 +93,7 @@ class Settings:
     registry_backups: int = 20                          # сколько копий реестра хранить (спецификация 07)
     soft_share: float = 0.3     # мягкое совпадение: доля «веса» слов запроса в пункте (спецификация 11, 11.4)
     near: int = 3               # «упоминается»: не больше стольких слов между словами понятия (11.5)
+    djvulibre: str = ""         # папка программы DjVuLibre; пусто — искать в обычных местах (спецификация 12)
 
 
 def resolve_path(p: str) -> Path:
@@ -102,7 +104,7 @@ def resolve_path(p: str) -> Path:
 
 
 CONFIG_EXAMPLE = "config.example.ini"
-DEFAULT_EXTENSIONS = "pdf, docx, txt, xlsx, xlsm, xls"      # [index] extensions по умолчанию (спецификация 12)
+DEFAULT_EXTENSIONS = "pdf, docx, txt, xlsx, xlsm, xls, djvu, djv"   # [index] extensions по умолчанию (спец. 12)
 
 
 def ensure_config(path: Path) -> Path:
@@ -182,6 +184,7 @@ def load_settings(config_path=None) -> Settings:
         registry_backups=max(1, gi("registry", "backups", 20)),
         soft_share=max(0.0, min(1.0, gf("search", "soft_share", 0.3))),
         near=max(0, min(50, gi("search", "near", 3))),
+        djvulibre=g("formats", "djvulibre", ""),
     )
 
 
@@ -406,7 +409,8 @@ CREATE TABLE IF NOT EXISTS docs(
     size INTEGER, mtime INTEGER,
     pages INTEGER, chunks INTEGER, tables INTEGER,
     ocr_pages INTEGER, images_no_text INTEGER,
-    indexed_at TEXT, warnings TEXT);
+    indexed_at TEXT, warnings TEXT,
+    copy TEXT);
 CREATE TABLE IF NOT EXISTS chunks(
     id INTEGER PRIMARY KEY,
     doc_id INTEGER NOT NULL,
@@ -574,6 +578,16 @@ def latest_indexed(con) -> str:
         if best is None or d > best:
             best, best_s = d, v
     return best_s
+
+
+def pdf_file(row) -> str:
+    """PDF, который окно открывает и по которому рисует участки страниц: сам файл (.pdf) или копия для чтения
+    (DjVu → PDF, спецификация 12); нет такого — "". row — строка docs (или результат поиска) с path, ext, copy."""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    copy = row["copy"] if "copy" in keys else ""
+    if copy:
+        return copy
+    return row["path"] if row["ext"] == ".pdf" else ""
 
 
 def spans_list(spans_json: str):

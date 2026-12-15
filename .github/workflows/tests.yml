@@ -43,5 +43,10 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --require-hashes -r requirements.txt
           python -m pip install --require-hashes -r requirements-dev.txt
+      # DjVuLibre (читает DjVu, спецификация 12): на Linux — настоящие .djvu в тестах; в Windows её нет,
+      # там DjVu проверяется на заготовках. Правка согласована владельцем 15.12.2026.
+      - name: Поставить DjVuLibre (только Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends djvulibre-bin
       - name: Автотесты
         run: python -m pytest -p no:cacheprovider

@@ -97,9 +97,9 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return data if isinstance(data, dict) else {}
 
-    def reply_file(self, path: Path, ctype: str, disposition: str) -> None:
+    def reply_file(self, path: Path, ctype: str, disposition: str, name: str | None = None) -> None:
         size = path.stat().st_size
-        name = urllib.parse.quote(path.name)
+        name = urllib.parse.quote(name or path.name)
         self.send_response(200)
         for k, v in {"Content-Type": ctype, "Content-Length": str(size), "Cache-Control": "no-store",
                      "X-Content-Type-Options": "nosniff",

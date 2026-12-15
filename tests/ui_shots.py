@@ -21,7 +21,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 
 from conftest import run_tool, write_config  # noqa: E402
 from etalon_synthetic import write_etalon  # noqa: E402
-from make_test_docs import build_library  # noqa: E402
+from make_test_docs import build_djvu, build_library, djvulibre_tools  # noqa: E402
 from test_web import start_server, stop_server  # noqa: E402
 
 PAGES = [  # (имя файла, адрес внутри окна, ширина окна)
@@ -61,6 +61,8 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_number_typed", "#/search", 1440),
     # Excel (спецификация 12): строка листа, место «лист …, строка N», пометка «ячейки Excel — сверить»
     ("search_excel", "#/search?ans=best&q=" + quote("резервный пост охраны") + "&sel=0", 1440),
+    # DjVu (спецификация 12, раздел Г): «Открыть копию на стр. N» и «Открыть оригинал»; нужна DjVuLibre
+    ("search_djvu", "#/search?ans=best&q=" + quote("ширина проезда вдоль навеса") + "&sel=0", 1440),
     ("docs", "#/docs", 1440),                 # вверху — «Не прочитаны» (спецификация 12)
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -89,6 +91,10 @@ def main() -> int:
     from test_language import DOCS as LANG_DOCS       # фрагменты на казахском и русском (02.7)
     for name, lines in LANG_DOCS.items():
         (lib["library"] / name).write_text("\n\n".join(lines), encoding="utf-8")
+    if djvulibre_tools():                               # DjVu с текстовым слоем (спецификация 12, раздел Г)
+        build_djvu(lib["library"] / "ТЕСТ книга вымышленная.djvu")
+    else:
+        print("Нет программ DjVuLibre — снимок search_djvu будет пустым.")
     cfg = write_config(tmp / "config.ini", lib["library"], tmp)
     print("Индексация тестовой библиотеки…", flush=True)
     rc, log = run_tool("ntd_index.py", "--config", cfg)
