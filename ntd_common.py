@@ -32,8 +32,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "4"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
-#                        4 — сокращения «(далее – …)» из текста (11.3)
+SCHEMA_VERSION = "5"   # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+#                        4 — сокращения «(далее – …)» из текста (11.3);
+#                        5 — основы по исправленным буквам-двойникам (02.1)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.3.0.dev0"
@@ -243,11 +244,55 @@ except ImportError:  # без библиотеки поиск работает �
 WORD_RE = re.compile(r"\w+")
 _CYR_RE = re.compile(r"[а-яёәғқңөұүһі]")
 
+# Буквы-двойники (спецификация 02, часть 02.1). OCR и неудачные PDF ставят в русские слова латинские буквы того же
+# вида («склaд» с латинской «a», «CT PK» вместо «СТ РК»), а в номера законов — кириллицу вместо римских цифр
+# («№ 188-У» вместо «№ 188-V»). Для индекса, подсветки и поиска обозначений текст исправляется буква в букву:
+# длина та же, поэтому найденное по исправленному тексту точно ложится на исходный. Показывается — исходный.
+_LAT2CYR = str.maketrans("ABCEHKMOPTXaceopxy", "АВСЕНКМОРТХасеорху")
+_HOMO_RE = re.compile(r"\w*[ABCEHKMOPTXaceopxy]\w*")           # слово с латинской буквой-двойником
+_CYR_ANY_RE = re.compile(r"[а-яёәғқңөұүһі]", re.I)
+_DESIG_RK = {"СТ", "СН", "СП", "СНиП", "РДС", "РД", "МСН", "МСП", "НТП", "ПР"}   # «… РК» — нормативы РК
+_DESIG_RK_RE = re.compile(r"(?<!\w)([A-ZА-ЯЁ][A-ZА-ЯЁи]{1,3})(\s?)([PР][KК])(?!\w)")   # «CT PK», «CH PK»
+_TR_TS_RE = re.compile(r"(?<!\w)([TТ][PР])(\s)([TТ][CС])(?!\w)")                   # «TP TC 004/2011»
+# номер закона: «№ 188-У» → «№ 188-V», «№ 242-ІV» → «№ 242-IV»; только если после замены — римское число
+_LAW_NUM_RE = re.compile(r"(№\s?\d{1,5}\s?[-–]\s?)([УVІIХX]{1,6})(?!\w)")
+_CYR2ROMAN = str.maketrans("УІХ", "VIX")
+_ROMAN_RE = re.compile(r"(?=[IVX])X{0,3}(?:IX|IV|V?I{0,3})")
+
+
+def _fix_word(w: str) -> str:
+    """Латинские двойники в слове с кириллицей → кириллица: «склaд» → «склад», «ГOCT» → «ГОСТ»."""
+    return w.translate(_LAT2CYR) if _CYR_ANY_RE.search(w) else w
+
+
+def _fix_rk(m) -> str:
+    first = m.group(1).translate(_LAT2CYR)
+    return first + m.group(2) + m.group(3).translate(_LAT2CYR) if first in _DESIG_RK else m.group()
+
+
+def _fix_law(m) -> str:
+    num = m.group(2).translate(_CYR2ROMAN)
+    return m.group(1) + num if num != m.group(2) and _ROMAN_RE.fullmatch(num) else m.group()
+
+
+def normalize_text(text: str) -> str:
+    """
+    Текст для индекса, подсветки и поиска обозначений: латинские буквы-двойники в словах с кириллицей — кириллицей,
+    «CT PK», «CH PK», «TP TC» — кириллицей, кириллица в римском номере закона («№ 188-У») — латиницей. Буква
+    в букву: длина и позиции те же. Слова только из латиницы (IP54, CO2, ISO) не меняются.
+    """
+    if not text:
+        return text
+    out = _HOMO_RE.sub(lambda m: _fix_word(m.group()), text)
+    out = _DESIG_RK_RE.sub(_fix_rk, out)
+    out = _TR_TS_RE.sub(lambda m: m.group(1).translate(_LAT2CYR) + m.group(2) + m.group(3).translate(_LAT2CYR), out)
+    return _LAW_NUM_RE.sub(_fix_law, out)
+
 
 @functools.lru_cache(maxsize=300_000)
 def norm_token(tok: str) -> str:
-    """Слово → нормализованная основа: «Складов» → «склад», «ёмкость» → «емкост»."""
-    t = tok.lower().replace("ё", "е")
+    """Слово → нормализованная основа: «Складов» → «склад», «ёмкость» → «емкост», «склaд» (латинская a) → «склад»."""
+    t = _fix_word(tok).lower().replace("ё", "е")
     if _RU is None or t.isdigit():
         return t
     if _CYR_RE.search(t):
@@ -258,7 +303,8 @@ def norm_token(tok: str) -> str:
 
 
 def stem_text(text: str) -> str:
-    return " ".join(norm_token(m.group()) for m in WORD_RE.finditer(text))
+    """Текст → основы слов через пробел (для FTS5): по исправленным буквам-двойникам (02.1)."""
+    return " ".join(norm_token(m.group()) for m in WORD_RE.finditer(normalize_text(text)))
 
 
 # Формы слова (спецификация 02, часть 02.2): словарь pymorphy3. У некоторых форм одного слова основы Snowball
@@ -763,10 +809,11 @@ def parse_query(text: str = "", regex: str | None = None, doc: str | None = None
 
 
 def highlight_ranges(text: str, q: Query):
-    """Позиции (начало, конец) совпадений в исходном тексте — для подсветки."""
+    """Позиции (начало, конец) совпадений в исходном тексте — для подсветки (слова — по исправленным буквам-двойникам,
+    02.1: длина та же, позиции совпадают)."""
     out = []
     if q.stems or q.prefixes:
-        for m in WORD_RE.finditer(text):
+        for m in WORD_RE.finditer(normalize_text(text)):
             t = norm_token(m.group())
             if t in q.stems or any(t.startswith(p) for p in q.prefixes):
                 out.append((m.start(), m.end()))
@@ -791,9 +838,10 @@ def token_matcher(q: Query, text_for_regex: str = ""):
 
     def ok(word: str) -> bool:
         for w in WORD_RE.findall(word):
-            t = norm_token(w)
-            if t in stems or any(t.startswith(p) for p in prefixes):
-                return True
+            # слово на картинке — отдельно от соседних: «CT» из «CT PK» проверяется и как «СТ» (02.1)
+            for t in {norm_token(w), norm_token(w.translate(_LAT2CYR))}:
+                if t in stems or any(t.startswith(p) for p in prefixes):
+                    return True
         return False
     return ok
 
@@ -903,8 +951,9 @@ def normalize_designation(s: str) -> str:
 
 
 def find_designations(text: str):
-    """Обозначения документов в тексте: [(нормализованное, тип, пометка, начало, конец)]."""
-    flat = re.sub(r"\s+", " ", text)   # переносы строк внутри обозначения не мешают
+    """Обозначения документов в тексте: [(нормализованное, тип, пометка, начало, конец)]. Буквы-двойники после OCR
+    («CT PK», «№ 188-У») исправляются (02.1); позиции — те же, что в исходном тексте со сжатыми пробелами."""
+    flat = re.sub(r"\s+", " ", normalize_text(text))   # переносы строк внутри обозначения не мешают
     found = []
     for kind, rx, flag in _REF_RES:
         for m in rx.finditer(flat):
@@ -925,7 +974,7 @@ def designation_base(desig: str) -> str:
 
 
 def norm_name_for_match(s: str) -> str:
-    s = s.replace("_", " ")
+    s = normalize_text(s.replace("_", " "))
     return normalize_designation(s).upper()
 
 
