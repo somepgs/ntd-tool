@@ -226,7 +226,7 @@ def table_scans(tmp_path_factory):
     return root
 
 
-def _check_scan_table(res, note):
+def _check_scan_table(res, note, kind):
     tables = [c for c in res["chunks"] if c["kind"] == "table"]
     assert len(tables) == 1 and len(res["tables"]) == 1          # отдельный фрагмент и копия в Excel
     t = tables[0]
@@ -236,19 +236,22 @@ def _check_scan_table(res, note):
     rest = "\n".join(c["text"] for c in res["chunks"] if c["kind"] != "table")
     assert "Хлор" not in rest and "Акрилонитрил" not in rest                   # строки — не «пункты»
     assert not {"1", "2", "3", "4", "5", "6"} & {c["clause"] for c in res["chunks"] if c["kind"] != "table"}
+    # метка «таблица вынесена» — в тексте скана, а не отдельный фрагмент «текст PDF» (страница — скан)
+    marker = [c for c in res["chunks"] if "вынесена в отдельный фрагмент" in c["text"]]
+    assert len(marker) == 1 and marker[0]["kind"] == kind
 
 
 @needs_ocr
 def test_table_on_scan_without_text_layer(table_scans):
     res = ntd_index.extract_pdf(table_scans / "таблица без слоя.pdf", _ocr_opts())
     assert res["page_stats"][0]["ocr"] == "скан" and res["page_stats"][0]["tables"] == 1
-    _check_scan_table(res, OCR_TABLE_NOTE)
+    _check_scan_table(res, OCR_TABLE_NOTE, "ocr")
 
 
 def test_table_on_scan_with_text_layer(table_scans):
     res = ntd_index.extract_pdf(table_scans / "таблица со слоем.pdf", ntd_index.ExtractOptions())
     assert res["page_stats"][0]["layer"] and res["page_stats"][0]["tables"] == 1
-    _check_scan_table(res, LAYER_TABLE_NOTE)
+    _check_scan_table(res, LAYER_TABLE_NOTE, "layer")
 
 
 @needs_ocr

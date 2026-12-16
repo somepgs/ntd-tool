@@ -160,9 +160,11 @@ class ChunkBuilder:
         self.cur["size"] += len(text) + 1
         self._extend(self.cur, page, bbox)
 
-    def add_marker(self, text, page, bbox):
-        if self.cur is None or self.cur["kind"] != "text":
-            self._new(self.current_clause(), "text", page)
+    def add_marker(self, text, page, bbox, kind="text"):
+        """Пометка программы в тексте пункта. kind — вид текста страницы: на скане пометка идёт в распознанный
+        текст, а не отдельным фрагментом «текст PDF»."""
+        if self.cur is None or self.cur["kind"] != kind:
+            self._new(self.current_clause(), kind, page)
         self.cur["lines"].append(text)
         self._extend(self.cur, page, bbox)
 
@@ -585,6 +587,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             imgs = P["imgs"]
             st = {"page": pno, "chars": len(re.sub(r"\s", "", "".join(l.text for l in body))),
                   "ocr": P["ocr"], "images": 0, "images_no_text": 0, "tables": 0, "layer": int(P["layer"])}
+            page_kind = "ocr" if P["ocr"] else "layer" if P["layer"] else "text"     # для пометок программы
             if P["ocr"]:                    # распознанная страница: таблицы найдены на ней при OCR (03.3)
                 tables, table_note = P["tables"], OCR_TABLE_NOTE
                 if tables:
@@ -619,13 +622,13 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                             status = "no_text"
                     if status == "ocr":
                         b.add_marker(f"[ВСТАВКА-КАРТИНКА С ТЕКСТОМ (стр. {pno}): текст распознан OCR "
-                                     f"и вынесен в отдельный фрагмент — сверять с оригиналом]", pno, obj)
+                                     f"и вынесен в отдельный фрагмент — сверять с оригиналом]", pno, obj, page_kind)
                         b.add_separate("ocr", b.current_clause(), txt, pno, obj)
                     else:
                         st["images_no_text"] += 1
                         why = "OCR выключен" if status == "not_ocr" else "текст не распознан"
                         b.add_marker(f"[КАРТИНКА (стр. {pno}): формула, рисунок или схема — {why}; "
-                                     f"смотреть оригинал]", pno, obj)
+                                     f"смотреть оригинал]", pno, obj, page_kind)
                     images_out.append((pno, obj.x0, obj.y0, obj.x1, obj.y1, status))
                 else:
                     st["tables"] += 1
@@ -634,7 +637,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                     head = f"{label or 'Таблица'} (стр. {pno})"
                     text = head + "\n" + "\n".join(" | ".join(r) for r in obj["rows"])
                     b.add_marker(f"[{label or 'ТАБЛИЦА'} (стр. {pno}) — вынесена в отдельный фрагмент "
-                                 f"и в Excel]", pno, obj["bbox"])
+                                 f"и в Excel]", pno, obj["bbox"], page_kind)
                     b.add_separate("table", clause, text, pno, obj["bbox"], note=table_note)
                     tables_out.append({"page": pno, "label": label, "rows": obj["raw"]})
             page_stats.append(st)
