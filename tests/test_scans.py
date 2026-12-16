@@ -115,6 +115,32 @@ def test_scan_text_layer_can_be_recognized_again(scans):
     assert res["images"] == []
 
 
+def test_reocr_without_ocr_keeps_the_layer_without_warning(scans):
+    """reocr, а OCR выключен: страница читается по слою, без предупреждения «скан без OCR» (страница прочитана)."""
+    res = ntd_index.extract_pdf(scans["layer"], ntd_index.ExtractOptions(ocr=False, scan_layer="reocr"))
+    assert res["chunks"] and {c["kind"] for c in res["chunks"]} == {"layer"}
+    assert not any("без OCR" in w for w in res["warnings"]), res["warnings"]
+
+
+@needs_ocr
+def test_compare_editions_follows_scan_layer_setting(scans, tmp_path, capsys):
+    """Сравнение редакций читает скан со слоем по той же настройке, что и индекс: keep — по слою, reocr — заново.
+    Старая редакция: та же картинка, но в слое п. 5.2 другой — по слою пункт изменён, по картинке — нет."""
+    import ntd_diff
+    from conftest import write_config
+    src2 = tmp_path / "исходник 2.pdf"
+    m.story_pdf(m.blocks_html(LAYER_BLOCKS[:-1] + [("p", "5.2 Пункт исключён.")]),
+                header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src2)
+    old = tmp_path / "слой другой.pdf"
+    m.build_scan_layer_pdf(scans["root"] / "исходник.pdf", old, layer_src=src2)
+    for value, changed in (("keep", 1), ("reocr", 0)):
+        cfg = write_config(tmp_path / "config.ini", scans["library"], tmp_path)
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("[ocr]\n", f"[ocr]\nscan_text_layer = {value}\n"),
+                       encoding="utf-8")
+        assert ntd_diff.main([str(old), str(scans["layer"]), "--config", str(cfg), "--no-open"]) == 0
+        assert f"Изменено: {changed}," in capsys.readouterr().out, value
+
+
 def test_invisible_text_without_page_image_stays_ordinary_text(tmp_path):
     """Невидимый текст без картинки страницы — не скан: обычный текстовый слой, как раньше."""
     path = tmp_path / "невидимый.pdf"
@@ -153,7 +179,7 @@ def test_scan_kinds_in_index_search_and_etalon(scans, tmp_path):
     from conftest import run_tool, write_config
     from ntd_common import connect_db, load_settings
     from ntd_eval import answer_kind
-    from ntd_search import SearchRequest, search
+    from ntd_search import SearchRequest, doc_report, search
     cfg = write_config(tmp_path / "config.ini", scans["library"], tmp_path)
     rc, out = run_tool("ntd_index.py", "--config", cfg)
     assert rc == 0, out
@@ -169,5 +195,8 @@ def test_scan_kinds_in_index_search_and_etalon(scans, tmp_path):
         assert {h["relpath"] for h in only.hits} == {"ТЕСТ слой сканера.pdf", "ТЕСТ скан без слоя.pdf"}
         assert answer_kind(con, [("слой сканера", "5.2")]) == "скан с текстовым слоем"
         assert answer_kind(con, [("скан без слоя", "стр. 1")]) == "скан без слоя"
+        doc_id = con.execute("SELECT id FROM docs WHERE relpath = 'ТЕСТ слой сканера.pdf'").fetchone()[0]
+        page = doc_report(con, st, {}, "слой сканера", ids=[doc_id]).read_text(encoding="utf-8")
+        assert "страниц с OCR: 0, страниц со слоем скана (сверить с оригиналом): 1 (1)," in page   # отчёт по документу
     finally:
         con.close()

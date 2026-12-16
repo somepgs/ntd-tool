@@ -1384,6 +1384,8 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
         lvl, label = status_info(reg.get(path_key(d["path"])))
         ocr = [r["page"] for r in con.execute("SELECT page FROM pages WHERE doc_id=? AND ocr<>'' ORDER BY page",
                                               (doc_id,))]
+        layer = [r["page"] for r in con.execute(           # скан с текстовым слоем, прочитан по слою (03.2)
+            "SELECT page FROM pages WHERE doc_id=? AND layer=1 AND ocr='' ORDER BY page", (doc_id,))]
         main_label, sub = doc_labels(d["name"], d["title"], reg.get(path_key(d["path"])))
         parts.append(f"<div class='box'><h2 style='margin:4px 0'>{html.escape(main_label)}</h2>"
                      f"<a href='{html.escape(link(d['path'], None))}'>{html.escape(d['relpath'])}</a> "
@@ -1391,6 +1393,8 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
                      + (f"<i>{html.escape(sub)}</i><br>" if sub else "") +
                      f"Страниц: {d['pages']}, фрагментов: {d['chunks']}, таблиц: {d['tables']}, "
                      f"страниц с OCR: {len(ocr)}{' (' + ', '.join(map(str, ocr)) + ')' if ocr else ''}, "
+                     + (f"страниц со слоем скана (сверить с оригиналом): {len(layer)} "
+                        f"({', '.join(map(str, layer))}), " if layer else "") +
                      f"картинок без текста: {d['images_no_text']}. Проиндексирован: {d['indexed_at']}.")
         if d["warnings"]:
             parts.append("<ul>" + "".join(f"<li>{html.escape(w)}</li>" for w in d["warnings"].split("\n")) + "</ul>")

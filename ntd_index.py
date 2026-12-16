@@ -442,7 +442,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 full = "скан"
             elif opts.ocr_bad and text_layer_is_bad(body_text):
                 full = "битый текстовый слой"
-            elif layer and opts.scan_layer == "reocr":
+            elif layer and opts.scan_layer == "reocr" and opts.ocr:     # без OCR — по слою: страница прочитана
                 full = "скан с текстовым слоем: распознан заново (настройка scan_text_layer)"
             if full and not opts.ocr:
                 no_ocr_scans.append(pno)
