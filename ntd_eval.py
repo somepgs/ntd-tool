@@ -402,10 +402,12 @@ def answer_matches(hit: dict, file_part: str, clause: str) -> bool:
     return bool(have) and (have == want or have.startswith(want + ".") or have.startswith(want + " /"))
 
 
-# Виды документов для цифр эталона (спецификация 12, требование 7): определяются по документу первого
-# правильного места (авто). PDF — «скан», если страница места (или большая часть страниц) распознана OCR
-# или без текста.
-DOC_KINDS = ("PDF с текстом", "скан", "DOCX", "DOC", "Excel", "DjVu", "TXT")
+# Виды документов для цифр эталона (спецификация 12, требование 7; спецификация 03, требование 5): определяются
+# по документу первого правильного места (авто). PDF — «скан с текстовым слоем», если страница места (или большая
+# часть страниц) — картинка с невидимым текстом программы сканирования; «скан без слоя» — если распознана OCR
+# программы или без текста.
+SCAN_NO_LAYER, SCAN_LAYER = "скан без слоя", "скан с текстовым слоем"
+DOC_KINDS = ("PDF с текстом", SCAN_NO_LAYER, SCAN_LAYER, "DOCX", "DOC", "Excel", "DjVu", "TXT")
 NO_KIND = "вид не определён"
 _EXT_KIND = {".docx": "DOCX", ".doc": "DOC", ".xlsx": "Excel", ".xlsm": "Excel", ".xls": "Excel",
              ".djvu": "DjVu", ".djv": "DjVu", ".txt": "TXT", ".md": "TXT", ".pdf": "PDF с текстом"}
@@ -413,16 +415,22 @@ NOT_MEASURED = "нет вопросов — не измерено"
 
 
 def _pdf_kind(con, doc_id: int, pages: int, clause: str) -> str:
-    """PDF: «скан» (место — на странице, распознанной OCR или без текста) или «PDF с текстом»."""
-    scan_sql = "IFNULL(ocr, '') != '' OR IFNULL(chars, 0) < 25"
+    """PDF: «скан с текстовым слоем» (место — на картинке страницы с невидимым текстом программы сканирования),
+    «скан без слоя» (на странице, распознанной OCR программы или без текста) или «PDF с текстом»."""
+    layer_sql = "IFNULL(layer, 0) = 1"
+    scan_sql = f"NOT ({layer_sql}) AND (IFNULL(ocr, '') != '' OR IFNULL(chars, 0) < 25)"
     m = _PAGE_RE.match(norm_clause(split_place(clause)[1]))
     if m:
-        row = con.execute(f"SELECT ({scan_sql}) AS scan FROM pages WHERE doc_id=? AND page=?",
+        row = con.execute(f"SELECT ({layer_sql}) AS layer, ({scan_sql}) AS scan FROM pages WHERE doc_id=? AND page=?",
                           (doc_id, int(m.group(1)))).fetchone()
         if row is not None:
-            return "скан" if row["scan"] else "PDF с текстом"
-    n = con.execute(f"SELECT COUNT(*) FROM pages WHERE doc_id=? AND ({scan_sql})", (doc_id,)).fetchone()[0]
-    return "скан" if pages and n * 2 >= pages else "PDF с текстом"
+            return SCAN_LAYER if row["layer"] else SCAN_NO_LAYER if row["scan"] else "PDF с текстом"
+    n_layer, n_scan = con.execute(f"SELECT SUM({layer_sql}), SUM({scan_sql}) FROM pages WHERE doc_id=?",
+                                  (doc_id,)).fetchone()
+    n_layer, n_scan = n_layer or 0, n_scan or 0
+    if pages and (n_layer + n_scan) * 2 >= pages:
+        return SCAN_LAYER if n_layer >= n_scan else SCAN_NO_LAYER
+    return "PDF с текстом"
 
 
 def kind_sources(con) -> tuple:

@@ -186,6 +186,26 @@ def build_scan_pdf(src: Path, path: Path, pages: int = 3, dpi: int = 200) -> Non
     out.save(path)
 
 
+def build_scan_layer_pdf(src: Path, path: Path, dpi: int = 150) -> None:
+    """Скан с текстовым слоем, как у программ сканирования (NAPS2 и др.): картинка страницы во весь лист,
+    под ней тот же текст невидимым (режим вывода 3) — по местам строк исходного PDF."""
+    s = pymupdf.open(src)
+    out = pymupdf.open()
+    font = pymupdf.Font("tiro")
+    for page in s:
+        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+        p = out.new_page(width=page.rect.width, height=page.rect.height)
+        p.insert_image(p.rect, stream=pix.tobytes("jpg", jpg_quality=75))
+        tw = pymupdf.TextWriter(p.rect)
+        for b in page.get_text("dict")["blocks"]:
+            for ln in b.get("lines", []):
+                for sp in ln["spans"]:
+                    if sp["text"].strip():
+                        tw.append(sp["origin"], sp["text"], font=font, fontsize=sp["size"])
+        tw.write_text(p, render_mode=3)
+    out.save(path)
+
+
 def build_hyphen_pdf(path: Path) -> None:
     """Перенос слова на следующую строку и номер пункта отдельным блоком."""
     d = pymupdf.open()

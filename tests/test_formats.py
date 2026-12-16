@@ -435,8 +435,8 @@ def test_etalon_doc_kind_of_question(db):
     assert answer_kind(db, [("docx-версия", "4.1")]) == "DOCX"
     assert answer_kind(db, [("кодировка 1251", "")]) == "TXT"
     assert answer_kind(db, [(Path(MAIN_PDF).stem, "4.2.3")]) == "PDF с текстом"
-    assert answer_kind(db, [("скан 3 стр", "стр. 2")]) == "скан"
-    assert answer_kind(db, [("скан 3 стр", "1.1")]) == "скан"
+    assert answer_kind(db, [("скан 3 стр", "стр. 2")]) == "скан без слоя"
+    assert answer_kind(db, [("скан 3 стр", "1.1")]) == "скан без слоя"
     assert answer_kind(db, [("Excel с паролем", "")]) == "Excel"            # не прочитан — вид по расширению
     assert answer_kind(db, [("нет такого файла", "1.1"), ("docx-версия", "")]) == "DOCX"
     assert answer_kind(db, [("нет такого файла", "1.1")]) == "вид не определён"

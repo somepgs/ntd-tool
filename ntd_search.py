@@ -76,7 +76,9 @@ HELP_TEXT = """
   ?                          эта подсказка;  Enter на пустой строке — выход
 """
 MARKER_RE = re.compile(r"\[(?:КАРТИНКА|ВСТАВКА-КАРТИНКА|ТАБЛИЦА|Таблица)[^\]]*\]")
-KIND_LABEL = {"ocr": "OCR — сверить с оригиналом", "table": "таблица"}
+KIND_LABEL = {"ocr": "OCR — сверить с оригиналом", "layer": "слой скана — сверить с оригиналом", "table": "таблица"}
+# Фильтр «Что показывать»: «распознанное со сканов» — и свой OCR, и текстовый слой скана (спецификация 03, 03.2)
+KIND_GROUPS = {"ocr": ("ocr", "layer")}
 LANG_BADGE = f"<span class='badge'>{LANG_NAMES[KK]}</span>"    # фрагмент на казахском (авто, 02.7)
 
 
@@ -110,8 +112,9 @@ def _filters(con, q, kind: str | None, ids, lang: str | None = None):
         where.append(f"c.doc_id IN ({','.join('?' * len(ids))})")
         params += ids
     if kind:
-        where.append("c.kind = ?")
-        params.append(kind)
+        kinds = KIND_GROUPS.get(kind, (kind,))
+        where.append(f"c.kind IN ({','.join('?' * len(kinds))})")
+        params += kinds
     if lang:
         where.append("c.lang = ?")
         params.append(lang)
@@ -546,6 +549,7 @@ def suggest_text(suggest: dict) -> str:
 # Единый поиск: окно, терминал и эталон (спецификация 10)
 # ---------------------------------------------------------------------------
 SOURCE = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
+          "layer": "текстовый слой скана: распознан не программой, качество неизвестно — сверить с оригиналом",
           "table": "таблица, извлечена автоматически — сверить"}
 EXT_SOURCE = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX",
               **{e: EXCEL_SOURCE for e in EXCEL_EXTS},       # Excel — спецификация 12
@@ -927,7 +931,7 @@ header h1{font-size:19px;margin:0 0 4px} header div{font-size:13.5px;opacity:.9}
 .meta{font-size:14px;margin-bottom:4px} .meta b{font-size:15px}
 .meta a{color:#1f4fbf;text-decoration:none} .file{font-size:12.5px;color:#666;margin-bottom:6px}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;margin-left:6px;vertical-align:1px}
-.b-ocr{background:#fde2e2;color:#9b1c1c}.b-table{background:#e3effd;color:#1c4b9b}
+.b-ocr,.b-layer{background:#fde2e2;color:#9b1c1c}.b-table{background:#e3effd;color:#1c4b9b}
 .st-ok{background:#e1f5e5;color:#17692c}.st-bad{background:#d92d2d;color:#fff;font-weight:700}
 .st-warn{background:#fff1d6;color:#8a5a00}.st-unknown{background:#eceef1;color:#555}
 .snip,.full{white-space:pre-wrap;line-height:1.55}
@@ -1502,7 +1506,9 @@ def cli_args(argv=None):
     ap.add_argument("-r", "--regex", help="регулярное выражение (числа, шаблоны)")
     ap.add_argument("-d", "--doc", help="искать только в документах с этим текстом в имени/обозначении")
     ap.add_argument("-p", "--clause", help="номер пункта, например 4.2.3")
-    ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"], help="только такие фрагменты")
+    ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"],
+                    help="только такие фрагменты: text — текст, table — таблицы, ocr — распознанное со сканов "
+                         "(OCR программы и текстовый слой сканов)")
     ap.add_argument("--lang", choices=["ru", "kk"], help="только фрагменты на этом языке: ru — русский, "
                     "kk — казахский (определяется автоматически, по казахским буквам)")
     ap.add_argument("--num-from", metavar="ЧИСЛО", help="число в тексте не меньше этого, например 40 или 0,5 "

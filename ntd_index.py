@@ -98,6 +98,7 @@ class ExtractOptions:
     copies: str = ""            # папка копий для чтения: DjVu → PDF, DOC → DOCX (спецификация 12)
     word_timeout: int = 120     # с: сколько ждать Word на один файл .doc (спецификация 12)
     page_is_scan: bool = False  # PDF-копия DjVu: каждая страница — картинка во всю страницу (спецификация 12)
+    scan_layer: str = "keep"    # скан с текстовым слоем: keep — брать слой, reocr — распознать заново (03.2)
 
 
 class Line:
@@ -192,8 +193,8 @@ def detect_clause(text: str, bold: bool = False, kind: str = "text"):
     if m:
         if bold and len(text) <= 120:
             return m.group("num")
-        # у распознанного (OCR) текста нет признака «жирный»: короткая строка без цифр и знаков в конце
-        if kind == "ocr" and len(text) <= 60 and not re.search(r"\d", text[m.end():]) \
+        # у распознанного (OCR) текста и слоя скана нет признака «жирный»: короткая строка без цифр и знаков в конце
+        if kind in ("ocr", "layer") and len(text) <= 60 and not re.search(r"\d", text[m.end():]) \
                 and not text.rstrip().endswith((",", ";", ":", "-")):
             return m.group("num")
     return None
@@ -259,7 +260,9 @@ def page_lines(page, flags) -> list:
             vis = [s for s in spans if s["text"].strip()]
             bold = bool(vis) and all((s.get("flags", 0) & 16) or "bold" in s.get("font", "").lower()
                                      for s in vis)
-            out.append(Line(text, ln["bbox"], bold))
+            # невидимый текст (режим вывода 3: alpha 0) — так пишут текстовый слой программы сканирования
+            hidden = bool(vis) and all(s.get("alpha", 255) == 0 for s in vis)
+            out.append(Line(text, ln["bbox"], bold, "layer" if hidden else "text"))
     return out
 
 
@@ -424,6 +427,14 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             body_text = "\n".join(l.text for l in lines if not _in_margin(l, H))
             chars = len(re.sub(r"\s", "", body_text))
             img_area = sum(r.width * r.height for r in imgs)
+            # скан с текстовым слоем (спецификация 03, 03.2): картинка во всю страницу, под ней невидимый текст
+            layer_chars = sum(len(re.sub(r"\s", "", l.text)) for l in lines
+                              if l.kind == "layer" and not _in_margin(l, H))
+            layer = (not opts.page_is_scan and layer_chars >= 25
+                     and any(r.width * r.height >= 0.9 * W * H for r in imgs))
+            if not layer:                       # невидимый текст без картинки страницы — обычный текст, как раньше
+                for l in lines:
+                    l.kind = "text"
             full = ""
             if opts.ocr_all:
                 full = "OCR по запросу"
@@ -431,6 +442,8 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 full = "скан"
             elif opts.ocr_bad and text_layer_is_bad(body_text):
                 full = "битый текстовый слой"
+            elif layer and opts.scan_layer == "reocr":
+                full = "скан с текстовым слоем: распознан заново (настройка scan_text_layer)"
             if full and not opts.ocr:
                 no_ocr_scans.append(pno)
                 full = ""
@@ -440,10 +453,11 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
                     full = ""
-            if opts.page_is_scan and not full and chars >= 25:
-                # PDF-копия DjVu: картинка во всю страницу под текстовым слоем — сама страница, а не вставка
+            if (opts.page_is_scan or layer) and not full and chars >= 25:
+                # PDF-копия DjVu и скан с текстовым слоем: картинка во всю страницу под слоем — сама страница,
+                # а не вставка, распознавать её ещё раз не нужно
                 imgs = [r for r in imgs if r.width * r.height < 0.9 * W * H]
-            pages.append({"lines": lines, "imgs": imgs, "ocr": full})
+            pages.append({"lines": lines, "imgs": imgs, "ocr": full, "layer": layer})
         # Колонтитулы ищем по всем страницам, включая распознанные
         hf = find_running_lines([p["lines"] for p in pages], [p.rect.height for p in doc])
         # для определения обозначения: колонтитулы и верх первой страницы
@@ -460,7 +474,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 hf_key(ln.text) in hf or PAGE_NUM_RE.match(ln.text.strip())))]
             imgs = P["imgs"]
             st = {"page": pno, "chars": len(re.sub(r"\s", "", "".join(l.text for l in body))),
-                  "ocr": P["ocr"], "images": 0, "images_no_text": 0, "tables": 0}
+                  "ocr": P["ocr"], "images": 0, "images_no_text": 0, "tables": 0, "layer": int(P["layer"])}
             if P["ocr"]:
                 tables = []
                 body = merge_rows(body)
@@ -753,10 +767,10 @@ def write_doc(con, root: Path, path: Path, res: dict, size: int, mtime: int) -> 
                          for m in find_measures(ch["text"])])
     con.executemany("INSERT INTO vocab(word, n) VALUES(?, ?) ON CONFLICT(word) DO UPDATE SET n = n + excluded.n",
                     words.items())
-    con.executemany("INSERT OR REPLACE INTO pages(doc_id, page, chars, ocr, images, images_no_text, tables) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    [(doc_id, p["page"], p["chars"], p["ocr"], p["images"], p["images_no_text"], p["tables"])
-                     for p in res["page_stats"]])
+    con.executemany("INSERT OR REPLACE INTO pages(doc_id, page, chars, ocr, images, images_no_text, tables, layer) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    [(doc_id, p["page"], p["chars"], p["ocr"], p["images"], p["images_no_text"], p["tables"],
+                      p.get("layer", 0)) for p in res["page_stats"]])
     con.executemany("INSERT INTO images(doc_id, page, x0, y0, x1, y1, status) VALUES(?,?,?,?,?,?,?)",
                     [(doc_id, *im) for im in res["images"]])
     return doc_id
@@ -935,7 +949,7 @@ def main(argv=None) -> int:
     opts = ExtractOptions(ocr=ocr_on, langs=langs or "eng", tessdata=tessdata, dpi=st.ocr_dpi,
                           ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled and not args.no_tables,
                           ocr_all=args.ocr_all, djvulibre=st.djvulibre, copies=str(copies_dir(st)),
-                          word_timeout=st.word_timeout)
+                          word_timeout=st.word_timeout, scan_layer=st.ocr_scan_text_layer)
 
     # --force без --only пересоздаёт индекс целиком — в новом файле, поиск до конца идёт по прежнему
     # (спецификация 08); --force с --only — переиндексирует только выбранные файлы

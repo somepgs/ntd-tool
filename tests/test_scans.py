@@ -61,3 +61,112 @@ def test_form_page_keeps_its_exact_text(tmp_path):
     assert res["page_stats"][0]["ocr"] == ""
     assert res["chunks"] and all(c["kind"] == "text" for c in res["chunks"])
     assert BLANKS in "\n".join(c["text"] for c in res["chunks"])
+
+
+# ---------------------------------------------------------------------------
+# 03.2. Скан с текстовым слоем программы сканирования
+# ---------------------------------------------------------------------------
+LAYER_SOURCE = "текстовый слой скана: распознан не программой, качество неизвестно — сверить с оригиналом"
+LAYER_BLOCKS = [("title", "ТЕСТ 9.99-997-2026 Площадки для техники (тестовый скан)"),
+                ("h", "5 Площадки для стоянки техники"),
+                ("p", "5.1 Площадки для стоянки горной техники выполняют с уклоном для отвода дождевых вод."),
+                ("p", "5.2 Мойку колёс самосвалов размещают у выезда со стоянки на дорогу общего пользования.")]
+
+
+@pytest.fixture(scope="module")
+def scans(tmp_path_factory):
+    """Вымышленные сканы одной страницы: с невидимым текстовым слоем и без текста."""
+    root = tmp_path_factory.mktemp("scans")
+    src = root / "исходник.pdf"
+    m.story_pdf(m.blocks_html(LAYER_BLOCKS), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
+    lib = root / "library"
+    lib.mkdir()
+    m.build_scan_layer_pdf(src, lib / "ТЕСТ слой сканера.pdf")
+    m.build_scan_pdf(src, lib / "ТЕСТ скан без слоя.pdf", pages=1)
+    return {"root": root, "library": lib, "layer": lib / "ТЕСТ слой сканера.pdf",
+            "image_only": lib / "ТЕСТ скан без слоя.pdf"}
+
+
+def _ocr_opts(**kw):
+    return ntd_index.ExtractOptions(ocr=True, langs="rus+eng", tessdata=str(TESSDATA), **kw)
+
+
+needs_ocr = pytest.mark.skipif(not (TESSDATA / "rus.traineddata").exists(), reason="нет файлов языков OCR")
+
+
+@needs_ocr
+def test_scan_text_layer_is_read_once_and_marked(scans):
+    """Картинка страницы не распознаётся второй раз «вставкой»; текст слоя — свой вид фрагмента."""
+    res = ntd_index.extract_pdf(scans["layer"], _ocr_opts())
+    text = "\n".join(c["text"] for c in res["chunks"])
+    assert res["images"] == [] and "[КАРТИНКА" not in text and "[ВСТАВКА" not in text
+    assert {c["kind"] for c in res["chunks"]} == {"layer"}
+    assert text.count("Мойку колёс самосвалов") == 1
+    assert "5.1" in {c["clause"] for c in res["chunks"]}
+    assert res["page_stats"][0]["layer"] and not res["page_stats"][0]["ocr"]
+
+
+@needs_ocr
+def test_scan_text_layer_can_be_recognized_again(scans):
+    """[ocr] scan_text_layer = reocr — страница распознаётся своим OCR, слой не берётся."""
+    res = ntd_index.extract_pdf(scans["layer"], _ocr_opts(scan_layer="reocr"))
+    assert res["chunks"] and {c["kind"] for c in res["chunks"]} == {"ocr"}
+    assert res["page_stats"][0]["ocr"] and res["page_stats"][0]["layer"]
+    assert res["images"] == []
+
+
+def test_invisible_text_without_page_image_stays_ordinary_text(tmp_path):
+    """Невидимый текст без картинки страницы — не скан: обычный текстовый слой, как раньше."""
+    path = tmp_path / "невидимый.pdf"
+    d = pymupdf.open()
+    page = d.new_page(width=m.A4.width, height=m.A4.height)
+    tw = pymupdf.TextWriter(page.rect)
+    for i, line in enumerate((SENTENCE, SENTENCE)):
+        tw.append((70, 120 + 20 * i), line[:80], font=pymupdf.Font("tiro"), fontsize=11)
+    tw.write_text(page, render_mode=3)
+    d.save(path)
+    res = ntd_index.extract_pdf(path, ntd_index.ExtractOptions())
+    assert {c["kind"] for c in res["chunks"]} == {"text"}
+    assert not res["page_stats"][0]["layer"]
+
+
+def test_heading_of_scan_text_layer_is_a_clause_without_bold():
+    """У слоя скана нет признака «жирный» — заголовок раздела узнаётся, как у OCR."""
+    assert ntd_index.detect_clause("5 Площадки для стоянки техники", kind="layer") == "5"
+
+
+def test_scan_text_layer_setting(tmp_path):
+    from ntd_common import load_settings
+    from conftest import write_config
+    cfg = write_config(tmp_path / "config.ini", tmp_path, tmp_path)
+    assert load_settings(cfg).ocr_scan_text_layer == "keep"                    # по умолчанию — брать слой
+    for value, want in (("reocr", "reocr"), ("KEEP", "keep"), ("что-то", "keep")):
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("[ocr]\n", f"[ocr]\nscan_text_layer = {value}\n"),
+                       encoding="utf-8")
+        assert load_settings(cfg).ocr_scan_text_layer == want
+        cfg = write_config(tmp_path / "config.ini", tmp_path, tmp_path)
+
+
+@needs_ocr
+def test_scan_kinds_in_index_search_and_etalon(scans, tmp_path):
+    """Индекс → поиск → эталон: слой скана помечен «сверить», ищется среди распознанного, вид в эталоне свой."""
+    from conftest import run_tool, write_config
+    from ntd_common import connect_db, load_settings
+    from ntd_eval import answer_kind
+    from ntd_search import SearchRequest, search
+    cfg = write_config(tmp_path / "config.ini", scans["library"], tmp_path)
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    st = load_settings(cfg)
+    con = connect_db(st)
+    try:
+        res = search(con, st, SearchRequest(text="мойку колёс самосвалов", limit=20))
+        by_file = {h["relpath"]: h for h in res.hits}
+        assert by_file["ТЕСТ слой сканера.pdf"]["source"] == LAYER_SOURCE
+        assert by_file["ТЕСТ скан без слоя.pdf"]["source"] == "распознано с картинки (OCR) — сверить с оригиналом"
+        only = search(con, st, SearchRequest(text="мойку колёс самосвалов", kind="ocr", limit=20))
+        assert {h["relpath"] for h in only.hits} == {"ТЕСТ слой сканера.pdf", "ТЕСТ скан без слоя.pdf"}
+        assert answer_kind(con, [("слой сканера", "5.2")]) == "скан с текстовым слоем"
+        assert answer_kind(con, [("скан без слоя", "стр. 1")]) == "скан без слоя"
+    finally:
+        con.close()
