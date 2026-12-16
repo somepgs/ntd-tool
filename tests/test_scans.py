@@ -249,3 +249,28 @@ def test_table_on_scan_with_text_layer(table_scans):
     res = ntd_index.extract_pdf(table_scans / "таблица со слоем.pdf", ntd_index.ExtractOptions())
     assert res["page_stats"][0]["layer"] and res["page_stats"][0]["tables"] == 1
     _check_scan_table(res, LAYER_TABLE_NOTE)
+
+
+@needs_ocr
+def test_scan_table_in_search_is_marked(table_scans, tmp_path):
+    """Таблица со скана в поиске: «сверить с оригиналом» и откуда текст таблицы."""
+    from conftest import run_tool, write_config
+    from ntd_common import connect_db, load_settings
+    from ntd_search import SearchRequest, search
+    lib = tmp_path / "library"
+    lib.mkdir()
+    for name in ("таблица без слоя.pdf", "таблица со слоем.pdf"):
+        (lib / name).write_bytes((table_scans / name).read_bytes())
+    cfg = write_config(tmp_path / "config.ini", lib, tmp_path)
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    st = load_settings(cfg)
+    con = connect_db(st)
+    try:
+        res = search(con, st, SearchRequest(text="акрилонитрил", kind="table", limit=20))
+        by_file = {h["relpath"]: h["source"] for h in res.hits}
+        assert by_file == {"таблица без слоя.pdf": "таблица, извлечена автоматически — сверить; " + OCR_TABLE_NOTE,
+                           "таблица со слоем.pdf": "таблица, извлечена автоматически — сверить; " + LAYER_TABLE_NOTE}
+    finally:
+        con.close()
+    assert (tmp_path / "tables").is_dir() and len(list((tmp_path / "tables").glob("*.xlsx"))) == 2   # копии в Excel

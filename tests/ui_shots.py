@@ -22,7 +22,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 from conftest import run_tool, write_config  # noqa: E402
 from etalon_synthetic import write_etalon  # noqa: E402
 from make_test_docs import (blocks_html, build_djvu, build_library, build_scan_layer_pdf,  # noqa: E402
-                            djvulibre_tools, story_pdf)
+                            build_scan_pdf, djvulibre_tools, story_pdf)
 from test_web import start_server, stop_server  # noqa: E402
 
 PAGES = [  # (имя файла, адрес внутри окна, ширина окна)
@@ -66,6 +66,8 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_djvu", "#/search?ans=best&q=" + quote("ширина проезда вдоль навеса") + "&sel=0", 1440),
     # скан с текстовым слоем (спецификация 03, 03.2): метка «слой скана», подпись картинки участка страницы
     ("search_scan_layer", "#/search?ans=best&q=" + quote("мойку колёс самосвалов") + "&sel=0", 1440),
+    # таблица со скана без текстового слоя (03.3): отдельный фрагмент, метки «таблица» и «распознано со скана»
+    ("search_scan_table", "#/search?ans=best&kind=table&q=" + quote("акрилонитрил") + "&sel=0", 1440),
     ("docs", "#/docs", 1440),                 # вверху — «Не прочитаны» (спецификация 12)
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -94,10 +96,12 @@ def main() -> int:
     from test_language import DOCS as LANG_DOCS       # фрагменты на казахском и русском (02.7)
     for name, lines in LANG_DOCS.items():
         (lib["library"] / name).write_text("\n\n".join(lines), encoding="utf-8")
-    from test_scans import LAYER_BLOCKS                 # скан с текстовым слоем программы сканирования (03.2)
+    from test_scans import LAYER_BLOCKS, TABLE_SCAN_HTML   # скан с текстовым слоем (03.2), таблица на скане (03.3)
     src = tmp / "исходник скана.pdf"
     story_pdf(blocks_html(LAYER_BLOCKS), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
     build_scan_layer_pdf(src, lib["library"] / "ТЕСТ слой сканера.pdf")
+    story_pdf(TABLE_SCAN_HTML, header="ТЕСТ 9.99-996-2026 (тестовый скан с таблицей)").save(src)
+    build_scan_pdf(src, lib["library"] / "ТЕСТ скан с таблицей.pdf", pages=1)
     if djvulibre_tools():                               # DjVu с текстовым слоем (спецификация 12, раздел Г)
         build_djvu(lib["library"] / "ТЕСТ книга вымышленная.djvu")
     else:
