@@ -97,11 +97,6 @@ function useSuggestion(word, sug) {
 }
 
 // Таблица со страницы-скана (спецификация 03, 03.3): «ocr» — распознана программой, «layer» — из текстового слоя скана
-function scanTable(h) {
-  if (h.kind !== "table" || !h.source) return "";
-  if (h.source.includes("распознана с картинки")) return "ocr";
-  return h.source.includes("из текстового слоя скана") ? "layer" : "";
-}
 
 // Кнопки над результатами: «Понял так» (вернуть убранные слова; перенести разбор в поля и искать без разбора),
 // подсказки при опечатках, вид ответа, уровни мест, выгрузка.
@@ -203,8 +198,8 @@ export function renderHits() {
     if (manySections && h.section && h.section.name) {
       tags.push(`<span class="tag sec" title="Раздел библиотеки">раздел ${esc(h.section.name)}</span>`);
     }
-    if (h.kind === "ocr" || scanTable(h) === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
-    if (h.kind === "layer" || scanTable(h) === "layer") tags.push(`<span class="tag ocr" title="Текстовый слой скана: распознан не программой, качество неизвестно">слой скана</span>`);
+    if (h.scan === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
+    if (h.scan === "layer") tags.push(`<span class="tag ocr" title="Текстовый слой скана: распознан не программой, качество неизвестно">слой скана</span>`);
     if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
     if (h.lang === "kk") tags.push(LANG_TAG);
     tags.push(`<span class="tag st-${h.status.level}">${esc(statusShort(h.status))}</span>`);
@@ -303,8 +298,8 @@ function renderGroups(ul, rsum, scoped, absent) {
 function placeHTML(i) {
   const h = S.hits[i];
   const tags = [];
-  if (h.kind === "ocr" || scanTable(h) === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
-  if (h.kind === "layer" || scanTable(h) === "layer") tags.push(`<span class="tag ocr" title="Текстовый слой скана: распознан не программой, качество неизвестно">слой скана</span>`);
+  if (h.scan === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
+  if (h.scan === "layer") tags.push(`<span class="tag ocr" title="Текстовый слой скана: распознан не программой, качество неизвестно">слой скана</span>`);
   if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
   if (h.lang === "kk") tags.push(LANG_TAG);
   const lvl = S.graded ? `<span class="lvl lvl-${h.grade}">${esc(h.grade_name)}</span>` : "";
@@ -395,9 +390,9 @@ function renderPreview(h) {
     const src = withToken(`/api/snapshot?chunk=${h.id}&i=${k}&q=${encodeURIComponent(re ? S.lastQ.q : S.words)}` +
       `&mode=${S.lastQ.mode}` + (re && S.words ? `&w=${encodeURIComponent(S.words)}` : ""));
     const from = h.copy ? `Копия для чтения из DjVu, стр. ${pg}` : `Оригинал, стр. ${pg}`;
-    const cap = h.kind === "ocr" || scanTable(h) === "ocr"
+    const cap = h.scan === "ocr"
       ? `${from}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
-      : h.kind === "layer" || scanTable(h) === "layer"
+      : h.scan === "layer"
         ? `${from}. Это скан: текст под картинкой распознала программа сканирования, качество неизвестно — сверьте цитату с изображением.`
         : `${from}. Найденные слова выделены маркером.`;
     return `<figure class="sheet"><img alt="Участок страницы ${pg} оригинала" src="${esc(src)}">` +

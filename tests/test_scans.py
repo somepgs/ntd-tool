@@ -274,6 +274,96 @@ def test_scan_table_in_search_is_marked(table_scans, tmp_path):
         by_file = {h["relpath"]: h["source"] for h in res.hits}
         assert by_file == {"таблица без слоя.pdf": "таблица, извлечена автоматически — сверить; " + OCR_TABLE_NOTE,
                            "таблица со слоем.pdf": "таблица, извлечена автоматически — сверить; " + LAYER_TABLE_NOTE}
+        # откуда текст — явным полем для окна, а не по словам пометки
+        assert {h["relpath"]: h["scan"] for h in res.hits} == {"таблица без слоя.pdf": "ocr",
+                                                               "таблица со слоем.pdf": "layer"}
+        plain = search(con, st, SearchRequest(text="количества указаны для одного объекта", limit=20))
+        assert {h["relpath"]: h["scan"] for h in plain.hits} == {"таблица без слоя.pdf": "ocr",
+                                                                 "таблица со слоем.pdf": "layer"}
     finally:
         con.close()
     assert (tmp_path / "tables").is_dir() and len(list((tmp_path / "tables").glob("*.xlsx"))) == 2   # копии в Excel
+
+
+def test_scan_tables_can_be_switched_off(table_scans):
+    """[index] tables = no: таблицы не ищутся и на сканах."""
+    res = ntd_index.extract_pdf(table_scans / "таблица со слоем.pdf", ntd_index.ExtractOptions(tables=False))
+    assert res["tables"] == [] and not any(c["kind"] == "table" for c in res["chunks"])
+    assert "Акрилонитрил" in "\n".join(c["text"] for c in res["chunks"])
+
+
+@needs_ocr
+def test_table_search_failure_keeps_recognized_text(table_scans, monkeypatch):
+    """Сбой поиска таблиц на распознанной странице не выбрасывает распознанный текст страницы."""
+    def broken(page):
+        raise RuntimeError("сбой анализа страницы")
+    monkeypatch.setattr(ntd_index, "extract_tables", lambda page: [])
+    monkeypatch.setattr(ntd_index, "tables_from_layout", broken)
+    res = ntd_index.extract_pdf(table_scans / "таблица без слоя.pdf", _ocr_opts())
+    assert res["page_stats"][0]["ocr"] == "скан"
+    assert "Акрилонитрил" in "\n".join(c["text"] for c in res["chunks"])
+    assert not any("ошибка OCR страницы" in w for w in res["warnings"]), res["warnings"]
+    assert any("таблицы не найдены" in w and "сбой анализа страницы" in w for w in res["warnings"]), res["warnings"]
+
+
+def _w(x0, y0, x1, text, block=0, line=0):
+    """Слово, как у page.get_text("words"): x0, y0, x1, y1, текст, блок, строка, номер слова."""
+    return (x0, y0, x1, y0 + 10, text, block, line, 0)
+
+
+def test_table_from_words_splits_columns_by_gaps():
+    words = [_w(50, 100 + 20 * i, 60, f"{i}.", 0, i) for i in range(1, 5)]
+    words += [_w(100, 100 + 20 * i, 180, name, 0, i) for i, name in enumerate(("Аммиак", "Хлор", "Сера", "Азот"), 1)]
+    words += [_w(300, 100 + 20 * i, 320, q, 0, i) for i, q in enumerate(("5", "5", "200", "1"), 1)]
+    t = ntd_index._table_from_words(words)
+    assert t["rows"] == [["1.", "Аммиак", "5"], ["2.", "Хлор", "5"], ["3.", "Сера", "200"], ["4.", "Азот", "1"]]
+    assert t["bbox"] == (50, 120, 320, 190)
+
+
+def test_table_from_words_needs_two_columns():
+    """Абзацы, которые анализ страницы принял за таблицу: после склейки столбцов — один столбец, это не таблица."""
+    words = [_w(50, 100 + 20 * i, 400, f"Строка абзаца номер {i} без столбцов", 0, i) for i in range(1, 12)]
+    words.append(_w(450, 120, 470, "1"))                 # одно слово справа — столбец «почти только в шапке»
+    assert ntd_index._table_from_words(words) is None
+
+
+def test_table_words_leave_lines_that_cross_the_table_frame():
+    """Строка, которая выходит за рамку таблицы, — текст пункта, а не строка таблицы: ни одно её слово
+    не уходит в таблицу (иначе часть строки пропала бы из текста)."""
+    box = pymupdf.Rect(40, 90, 340, 200)
+    inside = [_w(50, 100, 90, "Аммиак", 1, 0), _w(300, 100, 320, "5", 1, 0)]
+    crossing = [_w(50, 190, 200, "Длинная", 2, 0), _w(210, 190, 500, "строка абзаца за рамкой", 2, 0)]
+    outside = [_w(50, 300, 200, "Ниже таблицы", 3, 0)]
+    assert ntd_index._table_words(inside + crossing + outside, box) == inside
+
+
+def _pix_with_rules(colorspace, alpha):
+    """Лист A4 при 200 dpi: рамка таблицы (линейка по горизонтали и по вертикали) и «буква» высотой 40 точек
+    (кегль 14 при 200 dpi)."""
+    pix = pymupdf.Pixmap(colorspace, pymupdf.IRect(0, 0, 1654, 2339), alpha)
+    pix.clear_with(255)
+    if alpha:
+        pix.set_alpha(bytes([255]) * (1654 * 2339))
+    dark = (0,) * colorspace.n + ((255,) if alpha else ())
+    pix.set_rect(pymupdf.IRect(100, 1000, 1550, 1003), dark)     # линейка по горизонтали
+    pix.set_rect(pymupdf.IRect(800, 1000, 803, 1400), dark)      # линейка по вертикали
+    pix.set_rect(pymupdf.IRect(200, 400, 225, 440), dark)        # «буква»
+    return pix
+
+
+@pytest.mark.parametrize("colorspace,alpha", [(pymupdf.csGRAY, False), (pymupdf.csRGB, False),
+                                               (pymupdf.csRGB, True)])
+def test_rules_are_removed_before_ocr_but_letters_stay(colorspace, alpha):
+    out = ntd_index._without_rules(_pix_with_rules(colorspace, alpha))
+    assert (out.width, out.height) == (1654, 2339) and out.n == 3 and not out.alpha
+    assert out.pixel(700, 1001) == (255, 255, 255)               # линейки нет
+    assert out.pixel(801, 1200) == (255, 255, 255)
+    assert out.pixel(212, 420) == (0, 0, 0)                      # буква на месте
+    assert out.pixel(700, 900) == (255, 255, 255)
+
+
+def test_rules_removal_survives_a_tiny_picture():
+    pix = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 2, 36), False)
+    pix.clear_with(0)
+    out = ntd_index._without_rules(pix)
+    assert (out.width, out.height) == (2, 36)

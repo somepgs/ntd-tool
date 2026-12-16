@@ -44,7 +44,8 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from ntd_common import (NtdError, connect_db, delete_doc, find_designations, load_settings, new_index_path, pdf_file,
+from ntd_common import (LAYER_TABLE_NOTE, OCR_TABLE_NOTE, NtdError, connect_db, delete_doc, find_designations,
+                        load_settings, new_index_path, pdf_file,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
 from ntd_formats import (COPIES_DIR, DJVU_EXTS, DOC_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM,
@@ -366,81 +367,106 @@ def extract_tables(page) -> list:
     return out
 
 
-# Пометки таблиц со страниц-сканов (спецификация 03, 03.3) — к «таблица, извлечена автоматически — сверить»
-OCR_TABLE_NOTE = "распознана с картинки (OCR) — сверить с оригиналом"
-LAYER_TABLE_NOTE = "из текстового слоя скана: распознан не программой, качество неизвестно — сверить с оригиналом"
 
 
 def tables_from_layout(page) -> list:
     """Таблицы страницы-скана, которые find_tables не собрал: рамка таблицы — из анализа страницы PyMuPDF
     (layout), строки — строки текста в ней, столбцы — по вертикальным просветам между словами, общим для строк.
-    Формат — как у extract_tables."""
+    Формат — как у extract_tables. Сбой на одной рамке не мешает остальным и тексту страницы."""
     try:
         if page.layout_information is None:
             page.get_layout()
         boxes = [pymupdf.Rect(b[:4]) for b in (page.layout_information or []) if b[-1] == "table"]
+        words = [w for w in page.get_text("words") if w[4].strip()] if boxes else []
     except Exception:
         return []
     out = []
     for box in boxes:
-        words = [w for w in page.get_text("words", clip=box) if w[4].strip()]
-        if len(words) < 4:
-            continue
-        hs = sorted(w[3] - w[1] for w in words)
-        hmed = max(1.0, hs[len(hs) // 2])
-        rows = []
-        for w in sorted(words, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
-            yc = (w[1] + w[3]) / 2
-            if rows and abs(yc - rows[-1]["yc"]) <= hmed * 0.5:
-                rows[-1]["w"].append(w)
-            else:
-                rows.append({"yc": yc, "w": [w]})
-        x0 = int(box.x0)
-        cov = [0] * (int(box.x1) - x0 + 2)            # сколько строк занимают каждую точку по горизонтали
-        for r in rows:
-            seen = set()
-            for w in r["w"]:
-                seen.update(range(max(0, int(w[0]) - x0), min(len(cov), int(w[2]) - x0 + 1)))
-            for x in seen:
-                cov[x] += 1
-        thr, cuts, start = len(rows) // 10, [], None
-        for i, c in enumerate(cov + [len(rows)]):
-            if c <= thr:
-                start = i if start is None else start
-            else:
-                if start is not None and start > 2 and i - start >= 8:
-                    cuts.append(x0 + (start + i) / 2)
-                start = None
-        if not cuts or len(rows) < 2:
-            continue
-        raw = []
-        for r in rows:
-            cells = [""] * (len(cuts) + 1)
-            for w in sorted(r["w"], key=lambda w: w[0]):
-                k = sum(1 for c in cuts if (w[0] + w[2]) / 2 > c)
-                cells[k] = (cells[k] + " " + w[4]).strip()
-            raw.append(cells)
-        for k in range(len(cuts), 0, -1):           # столбец, где текст почти только в шапке, — часть соседнего
-            if sum(1 for r in raw if r[k]) <= max(1, len(raw) // 10):
-                for r in raw:
-                    r[k - 1] = (r[k - 1] + " " + r.pop(k)).strip()
-        if sum(1 for r in raw for c in r if c) < 3:
-            continue
-        bbox = (min(w[0] for w in words), min(w[1] for w in words), max(w[2] for w in words), max(w[3] for w in words))
-        out.append({"bbox": bbox, "rows": raw, "raw": raw})
+        try:
+            t = _table_from_words(_table_words(words, box))
+        except Exception:
+            t = None
+        if t:
+            out.append(t)
     return out
+
+
+def _table_words(words, box) -> list:
+    """Слова строк, которые целиком внутри рамки таблицы. Строка, выходящая за рамку, — текст пункта: её слова
+    в таблицу не берутся, иначе часть строки пропала бы из текста (строки внутри таблицы из текста убираются)."""
+    def inside(w):
+        xc, yc = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        return box.x0 <= xc <= box.x1 and box.y0 <= yc <= box.y1
+    crossing = {(w[5], w[6]) for w in words if not inside(w)}
+    return [w for w in words if inside(w) and (w[5], w[6]) not in crossing]
+
+
+def _table_from_words(words) -> dict | None:
+    """Таблица из слов одной рамки: строки — по высоте слов, столбцы — по просветам, общим почти для всех строк.
+    None — если это не таблица: меньше 2 строк, меньше 2 столбцов (после склейки) или почти пустая."""
+    if len(words) < 4:
+        return None
+    hs = sorted(w[3] - w[1] for w in words)
+    hmed = max(1.0, hs[len(hs) // 2])
+    rows = []
+    for w in sorted(words, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
+        yc = (w[1] + w[3]) / 2
+        if rows and abs(yc - rows[-1]["yc"]) <= hmed * 0.5:
+            rows[-1]["w"].append(w)
+        else:
+            rows.append({"yc": yc, "w": [w]})
+    if len(rows) < 2:
+        return None
+    x0 = int(min(w[0] for w in words))
+    cov = [0] * (int(max(w[2] for w in words)) - x0 + 2)     # сколько строк занимают каждую точку по горизонтали
+    for r in rows:
+        seen = set()
+        for w in r["w"]:
+            seen.update(range(max(0, int(w[0]) - x0), min(len(cov), int(w[2]) - x0 + 1)))
+        for x in seen:
+            cov[x] += 1
+    thr, cuts, start = len(rows) // 10, [], None
+    for i, c in enumerate(cov + [len(rows)]):
+        if c <= thr:
+            start = i if start is None else start
+        else:
+            if start is not None and start > 2 and i - start >= 8:
+                cuts.append(x0 + (start + i) / 2)
+            start = None
+    if not cuts:
+        return None
+    raw = []
+    for r in rows:
+        cells = [""] * (len(cuts) + 1)
+        for w in sorted(r["w"], key=lambda w: w[0]):
+            k = sum(1 for c in cuts if (w[0] + w[2]) / 2 > c)
+            cells[k] = (cells[k] + " " + w[4]).strip()
+        raw.append(cells)
+    for k in range(len(cuts), 0, -1):           # столбец, где текст почти только в шапке, — часть соседнего
+        if sum(1 for r in raw if r[k]) <= max(1, len(raw) // 10):
+            for r in raw:
+                r[k - 1] = (r[k - 1] + " " + r.pop(k)).strip()
+    filled = [k for k in range(len(raw[0])) if any(r[k] for r in raw)]
+    if len(filled) < 2 or sum(1 for r in raw for c in r if c) < 3:
+        return None
+    bbox = (min(w[0] for w in words), min(w[1] for w in words), max(w[2] for w in words), max(w[3] for w in words))
+    return {"bbox": bbox, "rows": raw, "raw": raw}
 
 
 def _without_rules(pix):
     """Картинка страницы без длинных линеек (рамок таблиц) — для OCR: с рамками Tesseract не читает строки
     таблицы скана (проба 16.12.2026, спецификация 03, 03.3). Линейка — тёмная серия по горизонтали не короче 6 %
-    ширины страницы или по вертикали не короче 3 % высоты; убирается вместе с краями в 1 точку."""
+    ширины страницы или по вертикали не короче 3 % высоты (и не короче 20 точек); убирается вместе с краями
+    в 1 точку. Тёмная заливка (плашка, чёрное поле скана) убирается так же. Строки, где тёмных точек меньше
+    длины линейки, не разбираются (так 0,04–0,09 с на лист A4 при 200 dpi)."""
     import numpy as np
-    g = pymupdf.Pixmap(pymupdf.csGRAY, pix) if (pix.n - pix.alpha) != 1 else pix
+    if pix.alpha:
+        pix = pymupdf.Pixmap(pix, 0)                              # без прозрачности: в байтах только цвет
+    g = pymupdf.Pixmap(pymupdf.csGRAY, pix) if pix.n != 1 else pix
     a = np.frombuffer(g.samples, dtype=np.uint8).reshape(g.height, g.stride)[:, :g.width].copy()
     dark = a < 160
     mask = np.zeros_like(dark)
-    for d, m, minlen in ((dark, mask, int(g.width * 0.06)), (dark.T, mask.T, int(g.height * 0.03))):
+    for d, m, minlen in ((dark, mask, max(20, int(g.width * 0.06))), (dark.T, mask.T, max(20, int(g.height * 0.03)))):
         for i in np.flatnonzero(d.sum(axis=1) >= minlen):
             edges = np.flatnonzero(np.diff(np.concatenate(([0], d[i].astype(np.int8), [0]))))
             for s0, s1 in zip(edges[::2], edges[1::2]):
@@ -452,9 +478,10 @@ def _without_rules(pix):
     return pymupdf.Pixmap(pymupdf.csRGB, out)
 
 
-def _ocr_pdf(page, rect, opts: ExtractOptions, rules: bool = True) -> bytes:
+def _ocr_pdf(page, rect, opts: ExtractOptions, strip_rules: bool = False) -> bytes:
+    """Распознанная копия участка страницы (PDF с текстом OCR). strip_rules — убрать линейки перед OCR."""
     pix = page.get_pixmap(clip=rect, dpi=opts.dpi)
-    if not rules:
+    if strip_rules:
         pix = _without_rules(pix)
     return pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
 
@@ -476,18 +503,24 @@ def ocr_region(page, rect, opts: ExtractOptions) -> list:
 
 
 def ocr_page(page, opts: ExtractOptions) -> tuple:
-    """OCR страницы целиком: (строки, таблицы) в координатах исходной страницы. Таблицы ищутся на распознанной
-    странице так же, как на текстовой (спецификация 03, 03.3)."""
+    """OCR страницы целиком (рамки таблиц убираются перед OCR): (строки, таблицы, пометка) в координатах исходной
+    страницы. Таблицы ищутся на распознанной странице так же, как на текстовой (спецификация 03, 03.3); сбой
+    поиска таблиц не отменяет распознанный текст — пометка говорит о нём, строки таблиц остаются в тексте."""
     rect = page.rect
-    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts, rules=False)) as od:
+    tables, note = [], ""
+    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts, strip_rules=True)) as od:
         op = od[0]
         lines = _ocr_lines(op, rect)
-        tables = (extract_tables(op) or tables_from_layout(op)) if opts.tables else []
-        sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
-        for t in tables:
-            b = t["bbox"]
-            t["bbox"] = (rect.x0 + b[0] * sx, rect.y0 + b[1] * sy, rect.x0 + b[2] * sx, rect.y0 + b[3] * sy)
-    return lines, tables
+        if opts.tables:
+            try:
+                tables = extract_tables(op) or tables_from_layout(op)
+                sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
+                for t in tables:
+                    b = t["bbox"]
+                    t["bbox"] = (rect.x0 + b[0] * sx, rect.y0 + b[1] * sy, rect.x0 + b[2] * sx, rect.y0 + b[3] * sy)
+            except Exception as e:
+                tables, note = [], f"таблицы не найдены (ошибка разбора распознанной страницы: {e}) — строки таблиц остались в тексте"
+    return lines, tables, note
 
 
 def _has_vector_text(page) -> bool:
@@ -561,7 +594,9 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             ocr_tables = []
             if full:
                 try:
-                    (lines, ocr_tables), imgs = ocr_page(page, opts), []
+                    (lines, ocr_tables, note), imgs = ocr_page(page, opts), []
+                    if note:
+                        warnings.append(f"стр. {pno}: {note}")
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
                     full = ""

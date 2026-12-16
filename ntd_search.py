@@ -38,6 +38,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, ANY, KK, LANG_NAMES,
+                        LAYER_TABLE_NOTE, OCR_TABLE_NOTE,
                         NUMBER, PHRASE, WORD_RE, NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges,
                         list_sections, load_settings, make_snippet, match_sections, norm_token, normalize_text,
                         now_human, now_stamp, open_file, parse_query, path_key, pdf_file, pdf_link, read_registry,
@@ -591,7 +592,8 @@ class SearchResult:
     Результат поиска — данные, а не HTML. Найденный фрагмент (hits[i]) — строка индекса (id, doc_id, page,
     page_end, clause, kind, text, spans, path, relpath, name, title, ext, score) и то, что из неё следует:
     ranges — позиции подсветки в text; label, sub — подписи документа; entry — строка реестра; level,
-    status — статус в РК; loc — место (страница, пункт); source — откуда текст и пометка «сверить»;
+    status — статус в РК; loc — место (страница, пункт); source — откуда текст и пометка «сверить»; scan — текст
+    со скана: «ocr» (распознан программой), «layer» (текстовый слой скана) или «» (спецификация 03);
     cite — текст цитаты; section — {key, name}; place — полное место (авто, спецификация 11, 11.2); heads —
     заголовки над пунктом; tier — ярус (1 — все слова в тексте пункта, 2 — часть слов только в заголовке над
     ним, 3 — часть слов только через частный случай или связанное слово из словаря, 4 — не все слова;
@@ -666,6 +668,14 @@ def source_of(h) -> str:
     src = SOURCE.get(h["kind"]) or EXT_SOURCE.get(h["ext"], "текстовый файл")
     note = h.get("note") or ""
     return f"{src}; {note}" if note else src
+
+
+def scan_of(h) -> str:
+    """Откуда текст со скана: «ocr» — распознан программой, «layer» — текстовый слой скана (спецификация 03),
+    «» — не со скана. Таблица со скана — по своей пометке (03.3)."""
+    if h["kind"] in ("ocr", "layer"):
+        return h["kind"]
+    return {OCR_TABLE_NOTE: "ocr", LAYER_TABLE_NOTE: "layer"}.get(h.get("note") or "", "")
 
 
 def missing_sections_text(names: list, indexing: bool, searched: bool) -> str:
@@ -806,7 +816,7 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
         loc = location(h)
         ranges = highlight_ranges(h["text"], hq)
         h.update(ranges=ranges, entry=entry, level=level, status=status, label=label, sub=sub, loc=loc,
-                 source=source_of(h), cite=cite_text(h["text"], label, sub, loc, status),
+                 source=source_of(h), scan=scan_of(h), cite=cite_text(h["text"], label, sub, loc, status),
                  section=sec_of.get(h["doc_id"], {"key": "", "name": ""}), how=grade_text(h),
                  sentence=sentence_bounds(h["text"], ranges))
     hit_refs(con, rows, reg)
