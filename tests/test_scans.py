@@ -157,6 +157,7 @@ def test_scan_kinds_in_index_search_and_etalon(scans, tmp_path):
     cfg = write_config(tmp_path / "config.ini", scans["library"], tmp_path)
     rc, out = run_tool("ntd_index.py", "--config", cfg)
     assert rc == 0, out
+    assert "текстовый слой скана стр.: 1" in out and "OCR стр.: 1" in out         # итог индексации по файлам
     st = load_settings(cfg)
     con = connect_db(st)
     try:

@@ -1061,6 +1061,9 @@ def main(argv=None) -> int:
                      f"фрагментов {len(res['chunks'])}", f"таблиц {len(res['tables'])}"]
             if ocr_pages:
                 parts.append(f"OCR стр.: {_ranges(ocr_pages)}")
+            layer_pages = [p["page"] for p in res["page_stats"] if p.get("layer") and not p["ocr"]]
+            if layer_pages:                                   # скан с текстовым слоем (спецификация 03, 03.2)
+                parts.append(f"текстовый слой скана стр.: {_ranges(layer_pages)}")
             if no_text:
                 parts.append(f"картинок без текста {no_text}")
             if res["pages"] >= 30:

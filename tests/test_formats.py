@@ -472,7 +472,8 @@ def test_etalon_report_by_doc_kind(st, tmp_path):
     k = res["by_kind"]
     assert k["Excel"]["n"] == 1 and k["Excel"]["found"] == 1
     assert k["PDF с текстом"]["n"] == 1 and k["PDF с текстом"]["found"] == 1
-    assert k["DjVu"]["n"] == 0 and list(k)[:7] == ["PDF с текстом", "скан", "DOCX", "DOC", "Excel", "DjVu", "TXT"]
+    assert k["DjVu"]["n"] == 0 and list(k)[:8] == ["PDF с текстом", "скан без слоя", "скан с текстовым слоем",
+                                                        "DOCX", "DOC", "Excel", "DjVu", "TXT"]
     text = "\n".join(summary_lines(res))
     assert "По видам документов (авто):" in text
     assert "  DjVu: нет вопросов — не измерено" in text

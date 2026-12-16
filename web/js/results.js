@@ -197,6 +197,7 @@ export function renderHits() {
       tags.push(`<span class="tag sec" title="Раздел библиотеки">раздел ${esc(h.section.name)}</span>`);
     }
     if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
+    if (h.kind === "layer") tags.push(`<span class="tag ocr" title="Текстовый слой скана: распознан не программой, качество неизвестно">слой скана</span>`);
     if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
     if (h.lang === "kk") tags.push(LANG_TAG);
     tags.push(`<span class="tag st-${h.status.level}">${esc(statusShort(h.status))}</span>`);
@@ -296,6 +297,7 @@ function placeHTML(i) {
   const h = S.hits[i];
   const tags = [];
   if (h.kind === "ocr") tags.push(`<span class="tag ocr">распознано со скана</span>`);
+  if (h.kind === "layer") tags.push(`<span class="tag ocr" title="Текстовый слой скана: распознан не программой, качество неизвестно">слой скана</span>`);
   if (h.kind === "table") tags.push(`<span class="tag table">таблица</span>`);
   if (h.lang === "kk") tags.push(LANG_TAG);
   const lvl = S.graded ? `<span class="lvl lvl-${h.grade}">${esc(h.grade_name)}</span>` : "";
@@ -388,7 +390,9 @@ function renderPreview(h) {
     const from = h.copy ? `Копия для чтения из DjVu, стр. ${pg}` : `Оригинал, стр. ${pg}`;
     const cap = h.kind === "ocr"
       ? `${from}. Здесь текст на картинке: он распознан программой — сверьте цитату с изображением.`
-      : `${from}. Найденные слова выделены маркером.`;
+      : h.kind === "layer"
+        ? `${from}. Это скан: текст под картинкой распознала программа сканирования, качество неизвестно — сверьте цитату с изображением.`
+        : `${from}. Найденные слова выделены маркером.`;
     return `<figure class="sheet"><img alt="Участок страницы ${pg} оригинала" src="${esc(src)}">` +
       `<figcaption>${cap}</figcaption></figure>`;
   }).join("");
