@@ -5,6 +5,7 @@ from pathlib import Path
 
 import openpyxl
 from conftest import EMPTY_PDF, FAILED, INDEXED, MAIN_PDF, run_tool
+from ntd_index import OCR_TABLE_NOTE
 
 
 def chunks(db, relpath, kind=None):
@@ -73,9 +74,13 @@ def test_scanned_pdf_is_recognized(db):
     d = doc(db, "ТЕСТ скан 3 стр.pdf")
     assert d["pages"] == 3 and d["ocr_pages"] == 3
     rows = chunks(db, "ТЕСТ скан 3 стр.pdf")
-    assert rows and all(r["kind"] == "ocr" for r in rows)
-    by_clause = {r["clause"]: r["text"] for r in rows}
+    assert rows and all(r["kind"] == "ocr" for r in rows if r["kind"] != "table")
+    by_clause = {r["clause"]: r["text"] for r in rows if r["kind"] == "ocr"}
     assert "нефтепродуктов" in by_clause["1.1"]
+    # таблица 1 со скана — отдельным фрагментом, с пометкой «распознана с картинки» (спецификация 03, 03.3)
+    tables = [r for r in rows if r["kind"] == "table"]
+    assert len(tables) == 1 and tables[0]["note"] == OCR_TABLE_NOTE
+    assert tables[0]["clause"] == "4.2.3 / Таблица 1" and "Ангар горной техники | 25" in tables[0]["text"]
 
 
 def test_hyphenation_and_detached_clause_number(db):

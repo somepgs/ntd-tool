@@ -34,13 +34,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "11"  # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
+SCHEMA_VERSION = "12"  # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
 #                        4 — сокращения «(далее – …)» из текста (11.3);
 #                        5 — основы по исправленным буквам-двойникам (02.1); 6 — ссылки фрагмента, таблица refs (02.5);
 #                        7 — слова текста для подсказок при опечатках, таблица vocab (02.6);
 #                        8 — язык фрагмента, chunks.lang (02.7); 9 — величины фрагмента, таблица measures (02.8);
 #                        10 — Excel: пометка фрагмента chunks.note, список «Не прочитаны» — таблица unread (спец. 12);
-#                        11 — DjVu: путь к PDF-копии для чтения, docs.copy (спец. 12)
+#                        11 — DjVu: путь к PDF-копии для чтения, docs.copy (спец. 12);
+#                        12 — скан с текстовым слоем: фрагменты вида «layer», pages.layer (спец. 03, 03.2)
 # Номер версии программы (спецификация 09) — единственное место. Выпуск: «X.Y.Z», как раздел CHANGELOG.md.
 # Между выпусками (ветка main): номер следующего выпуска с «.devN» — «непроверенная сборка».
 APP_VERSION = "0.5.0.dev0"
@@ -86,6 +87,7 @@ class Settings:
     max_results: int
     report_images: int
     open_report: bool
+    ocr_scan_text_layer: str = "keep"   # скан с текстовым слоем: keep — брать слой, reocr — свой OCR (03.2)
     web_port: int = 8765
     web_app_window: bool = True
     library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
@@ -174,6 +176,7 @@ def load_settings(config_path=None) -> Settings:
         tessdata_cfg=g("ocr", "tessdata", ""),
         ocr_dpi=max(150, min(600, gi("ocr", "dpi", 300))),
         ocr_bad_text_layer=gb("ocr", "bad_text_layer", True),
+        ocr_scan_text_layer="reocr" if g("ocr", "scan_text_layer", "keep").strip().lower() == "reocr" else "keep",
         tables_enabled=gb("index", "tables", True),
         max_results=max(5, gi("search", "max_results", 50)),
         report_images=max(0, gi("search", "report_images", 20)),
@@ -331,6 +334,11 @@ def vocab_words(text: str) -> Counter:
 # «ИПС «Әділет»», «В-ІІа» (римская цифра с кириллической «І»), «гололҰдных» (так шрифт передал «ё»).
 KK, RU = "kk", "ru"
 LANG_NAMES = {KK: "каз", RU: "рус"}
+
+# Пометки таблиц со страниц-сканов (chunks.note; спецификация 03, 03.3) — к «таблица, извлечена автоматически —
+# сверить». По ним поиск говорит окну, откуда текст таблицы (поле scan у найденного места).
+OCR_TABLE_NOTE = "распознана с картинки (OCR) — сверить с оригиналом"
+LAYER_TABLE_NOTE = "из текстового слоя скана: распознан не программой, качество неизвестно — сверить с оригиналом"
 KK_SHARE = 0.25
 _KK_LETTER_RE = re.compile(r"[әғқңөұүһіҥҧӛ]", re.I)     # ҥ ҧ ӛ — так шрифты некоторых PDF передают ү, ұ, ө
 _LANG_WORD_RE = re.compile(r"[^\W\d_]{3,}")
@@ -430,6 +438,7 @@ CREATE INDEX IF NOT EXISTS ix_chunks_doc ON chunks(doc_id, seq);
 CREATE TABLE IF NOT EXISTS pages(
     doc_id INTEGER, page INTEGER, chars INTEGER, ocr TEXT,
     images INTEGER, images_no_text INTEGER, tables INTEGER,
+    layer INTEGER,              -- 1 — скан с текстовым слоем программы сканирования (спецификация 03, 03.2)
     PRIMARY KEY(doc_id, page));
 CREATE TABLE IF NOT EXISTS images(
     doc_id INTEGER, page INTEGER, x0 REAL, y0 REAL, x1 REAL, y1 REAL, status TEXT);

@@ -38,6 +38,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ntd_common import (ANSI_BOLD, ANSI_DIM, ANSI_GREEN, ANSI_HL, ANSI_RED, ANSI_RESET, ANY, KK, LANG_NAMES,
+                        LAYER_TABLE_NOTE, OCR_TABLE_NOTE,
                         NUMBER, PHRASE, WORD_RE, NtdError, Query, compose_query, connect_db, doc_labels, highlight_ranges,
                         list_sections, load_settings, make_snippet, match_sections, norm_token, normalize_text,
                         now_human, now_stamp, open_file, parse_query, path_key, pdf_file, pdf_link, read_registry,
@@ -76,7 +77,9 @@ HELP_TEXT = """
   ?                          эта подсказка;  Enter на пустой строке — выход
 """
 MARKER_RE = re.compile(r"\[(?:КАРТИНКА|ВСТАВКА-КАРТИНКА|ТАБЛИЦА|Таблица)[^\]]*\]")
-KIND_LABEL = {"ocr": "OCR — сверить с оригиналом", "table": "таблица"}
+KIND_LABEL = {"ocr": "OCR — сверить с оригиналом", "layer": "слой скана — сверить с оригиналом", "table": "таблица"}
+# Фильтр «Что показывать»: «распознанное со сканов» — и свой OCR, и текстовый слой скана (спецификация 03, 03.2)
+KIND_GROUPS = {"ocr": ("ocr", "layer")}
 LANG_BADGE = f"<span class='badge'>{LANG_NAMES[KK]}</span>"    # фрагмент на казахском (авто, 02.7)
 
 
@@ -110,8 +113,9 @@ def _filters(con, q, kind: str | None, ids, lang: str | None = None):
         where.append(f"c.doc_id IN ({','.join('?' * len(ids))})")
         params += ids
     if kind:
-        where.append("c.kind = ?")
-        params.append(kind)
+        kinds = KIND_GROUPS.get(kind, (kind,))
+        where.append(f"c.kind IN ({','.join('?' * len(kinds))})")
+        params += kinds
     if lang:
         where.append("c.lang = ?")
         params.append(lang)
@@ -546,6 +550,7 @@ def suggest_text(suggest: dict) -> str:
 # Единый поиск: окно, терминал и эталон (спецификация 10)
 # ---------------------------------------------------------------------------
 SOURCE = {"ocr": "распознано с картинки (OCR) — сверить с оригиналом",
+          "layer": "текстовый слой скана: распознан не программой, качество неизвестно — сверить с оригиналом",
           "table": "таблица, извлечена автоматически — сверить"}
 EXT_SOURCE = {".pdf": "текстовый слой PDF", ".docx": "текст DOCX",
               **{e: EXCEL_SOURCE for e in EXCEL_EXTS},       # Excel — спецификация 12
@@ -587,7 +592,8 @@ class SearchResult:
     Результат поиска — данные, а не HTML. Найденный фрагмент (hits[i]) — строка индекса (id, doc_id, page,
     page_end, clause, kind, text, spans, path, relpath, name, title, ext, score) и то, что из неё следует:
     ranges — позиции подсветки в text; label, sub — подписи документа; entry — строка реестра; level,
-    status — статус в РК; loc — место (страница, пункт); source — откуда текст и пометка «сверить»;
+    status — статус в РК; loc — место (страница, пункт); source — откуда текст и пометка «сверить»; scan — текст
+    со скана: «ocr» (распознан программой), «layer» (текстовый слой скана) или «» (спецификация 03);
     cite — текст цитаты; section — {key, name}; place — полное место (авто, спецификация 11, 11.2); heads —
     заголовки над пунктом; tier — ярус (1 — все слова в тексте пункта, 2 — часть слов только в заголовке над
     ним, 3 — часть слов только через частный случай или связанное слово из словаря, 4 — не все слова;
@@ -662,6 +668,14 @@ def source_of(h) -> str:
     src = SOURCE.get(h["kind"]) or EXT_SOURCE.get(h["ext"], "текстовый файл")
     note = h.get("note") or ""
     return f"{src}; {note}" if note else src
+
+
+def scan_of(h) -> str:
+    """Откуда текст со скана: «ocr» — распознан программой, «layer» — текстовый слой скана (спецификация 03),
+    «» — не со скана. Таблица со скана — по своей пометке (03.3)."""
+    if h["kind"] in ("ocr", "layer"):
+        return h["kind"]
+    return {OCR_TABLE_NOTE: "ocr", LAYER_TABLE_NOTE: "layer"}.get(h.get("note") or "", "")
 
 
 def missing_sections_text(names: list, indexing: bool, searched: bool) -> str:
@@ -802,7 +816,7 @@ def search(con, st, req: SearchRequest, reg=None, indexing: bool = False) -> Sea
         loc = location(h)
         ranges = highlight_ranges(h["text"], hq)
         h.update(ranges=ranges, entry=entry, level=level, status=status, label=label, sub=sub, loc=loc,
-                 source=source_of(h), cite=cite_text(h["text"], label, sub, loc, status),
+                 source=source_of(h), scan=scan_of(h), cite=cite_text(h["text"], label, sub, loc, status),
                  section=sec_of.get(h["doc_id"], {"key": "", "name": ""}), how=grade_text(h),
                  sentence=sentence_bounds(h["text"], ranges))
     hit_refs(con, rows, reg)
@@ -927,7 +941,7 @@ header h1{font-size:19px;margin:0 0 4px} header div{font-size:13.5px;opacity:.9}
 .meta{font-size:14px;margin-bottom:4px} .meta b{font-size:15px}
 .meta a{color:#1f4fbf;text-decoration:none} .file{font-size:12.5px;color:#666;margin-bottom:6px}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;margin-left:6px;vertical-align:1px}
-.b-ocr{background:#fde2e2;color:#9b1c1c}.b-table{background:#e3effd;color:#1c4b9b}
+.b-ocr,.b-layer{background:#fde2e2;color:#9b1c1c}.b-table{background:#e3effd;color:#1c4b9b}
 .st-ok{background:#e1f5e5;color:#17692c}.st-bad{background:#d92d2d;color:#fff;font-weight:700}
 .st-warn{background:#fff1d6;color:#8a5a00}.st-unknown{background:#eceef1;color:#555}
 .snip,.full{white-space:pre-wrap;line-height:1.55}
@@ -1380,6 +1394,8 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
         lvl, label = status_info(reg.get(path_key(d["path"])))
         ocr = [r["page"] for r in con.execute("SELECT page FROM pages WHERE doc_id=? AND ocr<>'' ORDER BY page",
                                               (doc_id,))]
+        layer = [r["page"] for r in con.execute(           # скан с текстовым слоем, прочитан по слою (03.2)
+            "SELECT page FROM pages WHERE doc_id=? AND layer=1 AND ocr='' ORDER BY page", (doc_id,))]
         main_label, sub = doc_labels(d["name"], d["title"], reg.get(path_key(d["path"])))
         parts.append(f"<div class='box'><h2 style='margin:4px 0'>{html.escape(main_label)}</h2>"
                      f"<a href='{html.escape(link(d['path'], None))}'>{html.escape(d['relpath'])}</a> "
@@ -1387,6 +1403,8 @@ def doc_report(con, st, reg, filt: str, with_images: bool = True, ids=None, link
                      + (f"<i>{html.escape(sub)}</i><br>" if sub else "") +
                      f"Страниц: {d['pages']}, фрагментов: {d['chunks']}, таблиц: {d['tables']}, "
                      f"страниц с OCR: {len(ocr)}{' (' + ', '.join(map(str, ocr)) + ')' if ocr else ''}, "
+                     + (f"страниц со слоем скана (сверить с оригиналом): {len(layer)} "
+                        f"({', '.join(map(str, layer))}), " if layer else "") +
                      f"картинок без текста: {d['images_no_text']}. Проиндексирован: {d['indexed_at']}.")
         if d["warnings"]:
             parts.append("<ul>" + "".join(f"<li>{html.escape(w)}</li>" for w in d["warnings"].split("\n")) + "</ul>")
@@ -1502,7 +1520,9 @@ def cli_args(argv=None):
     ap.add_argument("-r", "--regex", help="регулярное выражение (числа, шаблоны)")
     ap.add_argument("-d", "--doc", help="искать только в документах с этим текстом в имени/обозначении")
     ap.add_argument("-p", "--clause", help="номер пункта, например 4.2.3")
-    ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"], help="только такие фрагменты")
+    ap.add_argument("-k", "--kind", choices=["text", "ocr", "table"],
+                    help="только такие фрагменты: text — текст, table — таблицы, ocr — распознанное со сканов "
+                         "(OCR программы и текстовый слой сканов)")
     ap.add_argument("--lang", choices=["ru", "kk"], help="только фрагменты на этом языке: ru — русский, "
                     "kk — казахский (определяется автоматически, по казахским буквам)")
     ap.add_argument("--num-from", metavar="ЧИСЛО", help="число в тексте не меньше этого, например 40 или 0,5 "

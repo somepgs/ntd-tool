@@ -246,6 +246,7 @@ def test_search_errors_are_explained(app):
 def test_search_marks_recognized_text(app):
     _, r = jcall(app, "POST", "/api/search", {"q": "топлива", "kind": "ocr"})
     assert r["hits"] and all("OCR" in h["source"] for h in r["hits"])
+    assert {h["scan"] for h in r["hits"]} == {"ocr"}             # окно ставит метку по полю, не по словам пометки
 
 
 def test_original_pdf_and_page_picture(app):

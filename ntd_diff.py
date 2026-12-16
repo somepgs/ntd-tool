@@ -112,7 +112,7 @@ def main(argv=None) -> int:
     opts = ExtractOptions(ocr=ocr_on and not args.no_ocr, langs=langs or "eng", tessdata=tessdata,
                           dpi=st.ocr_dpi, ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled,
                           djvulibre=st.djvulibre, copies=str(copies_dir(st)),   # DjVu, DOC: копия — рядом с индексом
-                          word_timeout=st.word_timeout)
+                          word_timeout=st.word_timeout, scan_layer=st.ocr_scan_text_layer)
     maps = []
     try:
         for label, p in zip(("старую", "новую"), paths):

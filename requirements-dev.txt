@@ -282,6 +282,7 @@ numpy==2.4.6 ; python_full_version < '3.12' \
     --hash=sha256:f74a575920ab21fe304421a3fc28793d82e299cae9eccb37084e9fc7f3617c20
     # via
     #   -c requirements.txt
+    #   -r requirements.in
     #   onnxruntime
     #   pymupdf
 numpy==2.5.5 ; python_full_version >= '3.12' \
@@ -353,6 +354,7 @@ numpy==2.5.5 ; python_full_version >= '3.12' \
     --hash=sha256:ff5c1ab54a637c0adcdbb69ad10e5c4f1c4dedba69c0d1de383249b70c36908f
     # via
     #   -c requirements.txt
+    #   -r requirements.in
     #   onnxruntime
     #   pymupdf
 onnxruntime==1.32.0 \

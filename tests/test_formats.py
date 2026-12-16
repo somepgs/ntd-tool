@@ -435,8 +435,8 @@ def test_etalon_doc_kind_of_question(db):
     assert answer_kind(db, [("docx-версия", "4.1")]) == "DOCX"
     assert answer_kind(db, [("кодировка 1251", "")]) == "TXT"
     assert answer_kind(db, [(Path(MAIN_PDF).stem, "4.2.3")]) == "PDF с текстом"
-    assert answer_kind(db, [("скан 3 стр", "стр. 2")]) == "скан"
-    assert answer_kind(db, [("скан 3 стр", "1.1")]) == "скан"
+    assert answer_kind(db, [("скан 3 стр", "стр. 2")]) == "скан без слоя"
+    assert answer_kind(db, [("скан 3 стр", "1.1")]) == "скан без слоя"
     assert answer_kind(db, [("Excel с паролем", "")]) == "Excel"            # не прочитан — вид по расширению
     assert answer_kind(db, [("нет такого файла", "1.1"), ("docx-версия", "")]) == "DOCX"
     assert answer_kind(db, [("нет такого файла", "1.1")]) == "вид не определён"
@@ -472,7 +472,8 @@ def test_etalon_report_by_doc_kind(st, tmp_path):
     k = res["by_kind"]
     assert k["Excel"]["n"] == 1 and k["Excel"]["found"] == 1
     assert k["PDF с текстом"]["n"] == 1 and k["PDF с текстом"]["found"] == 1
-    assert k["DjVu"]["n"] == 0 and list(k)[:7] == ["PDF с текстом", "скан", "DOCX", "DOC", "Excel", "DjVu", "TXT"]
+    assert k["DjVu"]["n"] == 0 and list(k)[:8] == ["PDF с текстом", "скан без слоя", "скан с текстовым слоем",
+                                                        "DOCX", "DOC", "Excel", "DjVu", "TXT"]
     text = "\n".join(summary_lines(res))
     assert "По видам документов (авто):" in text
     assert "  DjVu: нет вопросов — не измерено" in text

@@ -133,7 +133,7 @@ def api_search(req, b):
                     "copy": bool(h.get("copy")) and pdf_file(h) == h["copy"],
                     "page": h["page"] or 0, "page_end": h["page_end"] or 0,
                     "clause": h["clause"] or "", "loc": h["loc"], "kind": h["kind"], "lang": h["lang"] or RU,
-                    "source": h["source"],
+                    "source": h["source"], "scan": h["scan"],
                     "status": {"level": h["level"], "label": h["status"], "text": entry.get("status") or "не проверен",
                                "date": entry.get("date", ""), "from": entry.get("source", "")},
                     "snippet": snip, "full": esc_hl(t, rng), "cut": (z - a) < len(t), "cite": h["cite"],

@@ -157,7 +157,7 @@ def main(argv=None) -> int:
         for desig, kind, flag, a, b in find_designations(row["text"]):
             if desig.upper() in own:
                 continue                       # документ упоминает сам себя
-            mentions.append({"doc": src, "page": row["page"], "clause": row["clause"], "ocr": row["kind"] == "ocr",
+            mentions.append({"doc": src, "page": row["page"], "clause": row["clause"], "ocr": row["kind"] in ("ocr", "layer"),
                              "desig": desig, "kind": kind, "flag": flag,
                              "ctx": ("…" if a > 90 else "") + flat[max(0, a - 90): b + 90] + ("…" if b + 90 < len(flat) else "")})
     con.close()
