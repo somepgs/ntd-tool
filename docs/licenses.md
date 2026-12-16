@@ -49,8 +49,8 @@
 | flatbuffers | 26.12.11 | Apache-2.0 | License: Apache 2.0; файл LICENSE | через onnxruntime |
 | protobuf | 7.37.0 | BSD-3-Clause | License: BSD-3-Clause | через onnxruntime |
 | packaging | 26.4 | Apache-2.0 OR BSD-2-Clause | License-Expression: Apache-2.0 OR BSD-2-Clause | через onnxruntime |
-| numpy | 2.4.6 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | License-Expression — то же | через pymupdf и onnxruntime (Python 3.11) |
-| numpy | 2.5.5 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | License-Expression — то же | через pymupdf и onnxruntime (Python 3.12–3.14) |
+| numpy | 2.4.6 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | License-Expression — то же | напрямую (рамки таблиц на сканах, спецификация 03) и через pymupdf, onnxruntime (Python 3.11) |
+| numpy | 2.5.5 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | License-Expression — то же | напрямую (рамки таблиц на сканах, спецификация 03) и через pymupdf, onnxruntime (Python 3.12–3.14) |
 | networkx | 3.6.1 | BSD-3-Clause | License-Expression: BSD-3-Clause | через pymupdf (Python 3.11) |
 | networkx | 3.7 | BSD-3-Clause | License-Expression: BSD-3-Clause | через pymupdf (Python 3.12–3.14) |
 | psutil | 7.2.2 | BSD-3-Clause | License: BSD-3-Clause | через pymupdf |
