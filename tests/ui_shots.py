@@ -21,7 +21,8 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 
 from conftest import run_tool, write_config  # noqa: E402
 from etalon_synthetic import write_etalon  # noqa: E402
-from make_test_docs import build_djvu, build_library, djvulibre_tools  # noqa: E402
+from make_test_docs import (blocks_html, build_djvu, build_library, build_scan_layer_pdf,  # noqa: E402
+                            djvulibre_tools, story_pdf)
 from test_web import start_server, stop_server  # noqa: E402
 
 PAGES = [  # (имя файла, адрес внутри окна, ширина окна)
@@ -63,6 +64,8 @@ PAGES = [  # (имя файла, адрес внутри окна, ширина 
     ("search_excel", "#/search?ans=best&q=" + quote("резервный пост охраны") + "&sel=0", 1440),
     # DjVu (спецификация 12, раздел Г): «Открыть копию на стр. N» и «Открыть оригинал»; нужна DjVuLibre
     ("search_djvu", "#/search?ans=best&q=" + quote("ширина проезда вдоль навеса") + "&sel=0", 1440),
+    # скан с текстовым слоем (спецификация 03, 03.2): метка «слой скана», подпись картинки участка страницы
+    ("search_scan_layer", "#/search?ans=best&q=" + quote("мойку колёс самосвалов") + "&sel=0", 1440),
     ("docs", "#/docs", 1440),                 # вверху — «Не прочитаны» (спецификация 12)
     ("index", "#/index", 1440),
     ("index_eval", "#/index", 1440),        # после нажатия «Проверить качество поиска» (тестовый эталон)
@@ -91,6 +94,10 @@ def main() -> int:
     from test_language import DOCS as LANG_DOCS       # фрагменты на казахском и русском (02.7)
     for name, lines in LANG_DOCS.items():
         (lib["library"] / name).write_text("\n\n".join(lines), encoding="utf-8")
+    from test_scans import LAYER_BLOCKS                 # скан с текстовым слоем программы сканирования (03.2)
+    src = tmp / "исходник скана.pdf"
+    story_pdf(blocks_html(LAYER_BLOCKS), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
+    build_scan_layer_pdf(src, lib["library"] / "ТЕСТ слой сканера.pdf")
     if djvulibre_tools():                               # DjVu с текстовым слоем (спецификация 12, раздел Г)
         build_djvu(lib["library"] / "ТЕСТ книга вымышленная.djvu")
     else:
