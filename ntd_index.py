@@ -206,13 +206,21 @@ _GOOD_CH = set("абвгдеёжзийклмнопрстуфхцчшщъыьэю
                "abcdefghijklmnopqrstuvwxyz0123456789.,;:()-–—«»\"'%№/*+=<>[]°±≤≥×")
 
 
+_PRIVATE_USE_WORD_RE = re.compile("[\ue000-\uf8ff]{3,}")
+
+
 def text_layer_is_bad(text: str) -> bool:
-    """«Битый» текстовый слой (кракозябры вместо букв) → лучше распознать страницу заново."""
-    s = [ch.lower() for ch in text if not ch.isspace()]
+    """«Битый» текстовый слой (кракозябры вместо букв) → лучше распознать страницу заново.
+
+    Не признак «битого» слоя (проба на библиотеке, спецификация 03): линейки «____» бланков — не учитываются
+    вовсе; знаки формул шрифтом Symbol (скобки, «×», «≤» в области частного использования Юникода) — они
+    стоят по одному, а буквы «битого» шрифта в этой области идут словами."""
+    s = [ch.lower() for ch in text if not ch.isspace() and ch != "_"]
     if len(s) < 80:
         return False
     good = sum(ch in _GOOD_CH for ch in s)
-    weird = sum(("À" <= ch <= "ÿ") or ch == "�" or ("" <= ch <= "") for ch in s)
+    weird = sum(("\u00c0" <= ch <= "\u00ff") or ch == "\ufffd" for ch in s)
+    weird += sum(len(w) for w in _PRIVATE_USE_WORD_RE.findall(text))
     return good / len(s) < 0.6 or weird / len(s) > 0.15
 
 
