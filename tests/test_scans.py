@@ -200,3 +200,52 @@ def test_scan_kinds_in_index_search_and_etalon(scans, tmp_path):
         assert "страниц с OCR: 0, страниц со слоем скана (сверить с оригиналом): 1 (1)," in page   # отчёт по документу
     finally:
         con.close()
+
+
+# ---------------------------------------------------------------------------
+# 03.3. Таблицы на страницах-сканах
+# ---------------------------------------------------------------------------
+TABLE_SCAN_HTML = (
+    "<p><b>Приложение 1</b></p><p>Таблица 1 — Предельные количества опасных веществ</p>"
+    "<table><tr><th>№ п/п</th><th>Наименование опасного вещества</th><th>Предельное количество, т</th></tr>"
+    + "".join(f"<tr><td>{i}.</td><td>{name}</td><td>{q}</td></tr>" for i, (name, q) in enumerate(
+        (("Аммиак", "5"), ("Акрилонитрил", "200"), ("Хлор", "5"), ("Оксид этилена", "50"),
+         ("Сероводород", "1"), ("Диоксид серы", "200")), 1))
+    + "</table><p>Примечание. Количества указаны для одного объекта.</p>")
+OCR_TABLE_NOTE = "распознана с картинки (OCR) — сверить с оригиналом"
+LAYER_TABLE_NOTE = "из текстового слоя скана: распознан не программой, качество неизвестно — сверить с оригиналом"
+
+
+@pytest.fixture(scope="module")
+def table_scans(tmp_path_factory):
+    root = tmp_path_factory.mktemp("table_scans")
+    src = root / "исходник.pdf"
+    m.story_pdf(TABLE_SCAN_HTML, header="ТЕСТ 9.99-996-2026 (тестовый скан с таблицей)").save(src)
+    m.build_scan_pdf(src, root / "таблица без слоя.pdf", pages=1, dpi=200)
+    m.build_scan_layer_pdf(src, root / "таблица со слоем.pdf")
+    return root
+
+
+def _check_scan_table(res, note):
+    tables = [c for c in res["chunks"] if c["kind"] == "table"]
+    assert len(tables) == 1 and len(res["tables"]) == 1          # отдельный фрагмент и копия в Excel
+    t = tables[0]
+    assert t["note"] == note
+    assert "Наименование" in t["text"] and "Предельное" in t["text"]          # шапка — в таблице
+    assert any("Хлор" in line and "5" in line for line in t["text"].splitlines())
+    rest = "\n".join(c["text"] for c in res["chunks"] if c["kind"] != "table")
+    assert "Хлор" not in rest and "Акрилонитрил" not in rest                   # строки — не «пункты»
+    assert not {"1", "2", "3", "4", "5", "6"} & {c["clause"] for c in res["chunks"] if c["kind"] != "table"}
+
+
+@needs_ocr
+def test_table_on_scan_without_text_layer(table_scans):
+    res = ntd_index.extract_pdf(table_scans / "таблица без слоя.pdf", _ocr_opts())
+    assert res["page_stats"][0]["ocr"] == "скан" and res["page_stats"][0]["tables"] == 1
+    _check_scan_table(res, OCR_TABLE_NOTE)
+
+
+def test_table_on_scan_with_text_layer(table_scans):
+    res = ntd_index.extract_pdf(table_scans / "таблица со слоем.pdf", ntd_index.ExtractOptions())
+    assert res["page_stats"][0]["layer"] and res["page_stats"][0]["tables"] == 1
+    _check_scan_table(res, LAYER_TABLE_NOTE)

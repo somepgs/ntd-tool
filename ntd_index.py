@@ -166,9 +166,9 @@ class ChunkBuilder:
         self.cur["lines"].append(text)
         self._extend(self.cur, page, bbox)
 
-    def add_separate(self, kind, clause, text, page, bbox):
+    def add_separate(self, kind, clause, text, page, bbox, note=""):
         ch = {"clause": clause or "", "kind": kind, "page": page, "page_end": page,
-              "lines": [text], "spans": {}, "size": len(text), "raw": True}
+              "lines": [text], "spans": {}, "size": len(text), "raw": True, "note": note}
         self._extend(ch, page, bbox)
         self.chunks.append(ch)          # основной текст пункта продолжается в self.cur
 
@@ -180,7 +180,7 @@ class ChunkBuilder:
                 continue
             out.append({"seq": len(out) + 1, "clause": ch["clause"], "kind": ch["kind"],
                         "page": ch["page"], "page_end": ch["page_end"], "text": text,
-                        "spans": json.dumps(ch["spans"]) if ch["spans"] else ""})
+                        "spans": json.dumps(ch["spans"]) if ch["spans"] else "", "note": ch.get("note", "")})
         return out
 
 
@@ -364,19 +364,128 @@ def extract_tables(page) -> list:
     return out
 
 
+# Пометки таблиц со страниц-сканов (спецификация 03, 03.3) — к «таблица, извлечена автоматически — сверить»
+OCR_TABLE_NOTE = "распознана с картинки (OCR) — сверить с оригиналом"
+LAYER_TABLE_NOTE = "из текстового слоя скана: распознан не программой, качество неизвестно — сверить с оригиналом"
+
+
+def tables_from_layout(page) -> list:
+    """Таблицы страницы-скана, которые find_tables не собрал: рамка таблицы — из анализа страницы PyMuPDF
+    (layout), строки — строки текста в ней, столбцы — по вертикальным просветам между словами, общим для строк.
+    Формат — как у extract_tables."""
+    try:
+        if page.layout_information is None:
+            page.get_layout()
+        boxes = [pymupdf.Rect(b[:4]) for b in (page.layout_information or []) if b[-1] == "table"]
+    except Exception:
+        return []
+    out = []
+    for box in boxes:
+        words = [w for w in page.get_text("words", clip=box) if w[4].strip()]
+        if len(words) < 4:
+            continue
+        hs = sorted(w[3] - w[1] for w in words)
+        hmed = max(1.0, hs[len(hs) // 2])
+        rows = []
+        for w in sorted(words, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
+            yc = (w[1] + w[3]) / 2
+            if rows and abs(yc - rows[-1]["yc"]) <= hmed * 0.5:
+                rows[-1]["w"].append(w)
+            else:
+                rows.append({"yc": yc, "w": [w]})
+        x0 = int(box.x0)
+        cov = [0] * (int(box.x1) - x0 + 2)            # сколько строк занимают каждую точку по горизонтали
+        for r in rows:
+            seen = set()
+            for w in r["w"]:
+                seen.update(range(max(0, int(w[0]) - x0), min(len(cov), int(w[2]) - x0 + 1)))
+            for x in seen:
+                cov[x] += 1
+        thr, cuts, start = len(rows) // 10, [], None
+        for i, c in enumerate(cov + [len(rows)]):
+            if c <= thr:
+                start = i if start is None else start
+            else:
+                if start is not None and start > 2 and i - start >= 8:
+                    cuts.append(x0 + (start + i) / 2)
+                start = None
+        if not cuts or len(rows) < 2:
+            continue
+        raw = []
+        for r in rows:
+            cells = [""] * (len(cuts) + 1)
+            for w in sorted(r["w"], key=lambda w: w[0]):
+                k = sum(1 for c in cuts if (w[0] + w[2]) / 2 > c)
+                cells[k] = (cells[k] + " " + w[4]).strip()
+            raw.append(cells)
+        for k in range(len(cuts), 0, -1):           # столбец, где текст почти только в шапке, — часть соседнего
+            if sum(1 for r in raw if r[k]) <= max(1, len(raw) // 10):
+                for r in raw:
+                    r[k - 1] = (r[k - 1] + " " + r.pop(k)).strip()
+        if sum(1 for r in raw for c in r if c) < 3:
+            continue
+        bbox = (min(w[0] for w in words), min(w[1] for w in words), max(w[2] for w in words), max(w[3] for w in words))
+        out.append({"bbox": bbox, "rows": raw, "raw": raw})
+    return out
+
+
+def _without_rules(pix):
+    """Картинка страницы без длинных линеек (рамок таблиц) — для OCR: с рамками Tesseract не читает строки
+    таблицы скана (проба 16.12.2026, спецификация 03, 03.3). Линейка — тёмная серия по горизонтали не короче 6 %
+    ширины страницы или по вертикали не короче 3 % высоты; убирается вместе с краями в 1 точку."""
+    import numpy as np
+    g = pymupdf.Pixmap(pymupdf.csGRAY, pix) if (pix.n - pix.alpha) != 1 else pix
+    a = np.frombuffer(g.samples, dtype=np.uint8).reshape(g.height, g.stride)[:, :g.width].copy()
+    dark = a < 160
+    mask = np.zeros_like(dark)
+    for d, m, minlen in ((dark, mask, int(g.width * 0.06)), (dark.T, mask.T, int(g.height * 0.03))):
+        for i in np.flatnonzero(d.sum(axis=1) >= minlen):
+            edges = np.flatnonzero(np.diff(np.concatenate(([0], d[i].astype(np.int8), [0]))))
+            for s0, s1 in zip(edges[::2], edges[1::2]):
+                if s1 - s0 >= minlen:
+                    m[max(0, i - 1):i + 2, s0:s1] = True
+    a[mask] = 255
+    out = pymupdf.Pixmap(pymupdf.csGRAY, g.width, g.height, a.tobytes(), False)
+    out.set_dpi(pix.xres, pix.yres)
+    return pymupdf.Pixmap(pymupdf.csRGB, out)
+
+
+def _ocr_pdf(page, rect, opts: ExtractOptions, rules: bool = True) -> bytes:
+    pix = page.get_pixmap(clip=rect, dpi=opts.dpi)
+    if not rules:
+        pix = _without_rules(pix)
+    return pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
+
+
+def _ocr_lines(op, rect) -> list:
+    sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
+    lines = []
+    for ln in page_lines(op, _text_flags()):
+        x0, y0, x1, y1 = ln.bbox
+        lines.append(Line(ln.text, (rect.x0 + x0 * sx, rect.y0 + y0 * sy,
+                                    rect.x0 + x1 * sx, rect.y0 + y1 * sy), kind="ocr"))
+    return lines
+
+
 def ocr_region(page, rect, opts: ExtractOptions) -> list:
     """OCR участка страницы. Строки возвращаются в координатах исходной страницы."""
-    pix = page.get_pixmap(clip=rect, dpi=opts.dpi)
-    data = pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
-    lines = []
-    with pymupdf.open("pdf", data) as od:
+    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts)) as od:
+        return _ocr_lines(od[0], rect)
+
+
+def ocr_page(page, opts: ExtractOptions) -> tuple:
+    """OCR страницы целиком: (строки, таблицы) в координатах исходной страницы. Таблицы ищутся на распознанной
+    странице так же, как на текстовой (спецификация 03, 03.3)."""
+    rect = page.rect
+    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts, rules=False)) as od:
         op = od[0]
+        lines = _ocr_lines(op, rect)
+        tables = (extract_tables(op) or tables_from_layout(op)) if opts.tables else []
         sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
-        for ln in page_lines(op, _text_flags()):
-            x0, y0, x1, y1 = ln.bbox
-            lines.append(Line(ln.text, (rect.x0 + x0 * sx, rect.y0 + y0 * sy,
-                                        rect.x0 + x1 * sx, rect.y0 + y1 * sy), kind="ocr"))
-    return lines
+        for t in tables:
+            b = t["bbox"]
+            t["bbox"] = (rect.x0 + b[0] * sx, rect.y0 + b[1] * sy, rect.x0 + b[2] * sx, rect.y0 + b[3] * sy)
+    return lines, tables
 
 
 def _has_vector_text(page) -> bool:
@@ -447,9 +556,10 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             if full and not opts.ocr:
                 no_ocr_scans.append(pno)
                 full = ""
+            ocr_tables = []
             if full:
                 try:
-                    lines, imgs = ocr_region(page, page.rect, opts), []
+                    (lines, ocr_tables), imgs = ocr_page(page, opts), []
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
                     full = ""
@@ -457,7 +567,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 # PDF-копия DjVu и скан с текстовым слоем: картинка во всю страницу под слоем — сама страница,
                 # а не вставка, распознавать её ещё раз не нужно
                 imgs = [r for r in imgs if r.width * r.height < 0.9 * W * H]
-            pages.append({"lines": lines, "imgs": imgs, "ocr": full, "layer": layer})
+            pages.append({"lines": lines, "imgs": imgs, "ocr": full, "layer": layer, "tables": ocr_tables})
         # Колонтитулы ищем по всем страницам, включая распознанные
         hf = find_running_lines([p["lines"] for p in pages], [p.rect.height for p in doc])
         # для определения обозначения: колонтитулы и верх первой страницы
@@ -475,11 +585,15 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             imgs = P["imgs"]
             st = {"page": pno, "chars": len(re.sub(r"\s", "", "".join(l.text for l in body))),
                   "ocr": P["ocr"], "images": 0, "images_no_text": 0, "tables": 0, "layer": int(P["layer"])}
-            if P["ocr"]:
-                tables = []
+            if P["ocr"]:                    # распознанная страница: таблицы найдены на ней при OCR (03.3)
+                tables, table_note = P["tables"], OCR_TABLE_NOTE
+                if tables:
+                    body = [l for l in body if not any(_inside(l.bbox, t["bbox"]) for t in tables)]
                 body = merge_rows(body)
             else:
-                tables = extract_tables(page) if opts.tables else []
+                tables, table_note = (extract_tables(page) if opts.tables else []), ""
+                if P["layer"] and opts.tables:      # скан с текстовым слоем: таблица — по тексту слоя (03.3)
+                    tables, table_note = tables or tables_from_layout(page), LAYER_TABLE_NOTE
                 if tables:
                     body = [l for l in body if not any(_inside(l.bbox, t["bbox"]) for t in tables)]
                 imgs = [r for r in imgs if not any(_inside(tuple(r), t["bbox"]) for t in tables)]
@@ -521,7 +635,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                     text = head + "\n" + "\n".join(" | ".join(r) for r in obj["rows"])
                     b.add_marker(f"[{label or 'ТАБЛИЦА'} (стр. {pno}) — вынесена в отдельный фрагмент "
                                  f"и в Excel]", pno, obj["bbox"])
-                    b.add_separate("table", clause, text, pno, obj["bbox"])
+                    b.add_separate("table", clause, text, pno, obj["bbox"], note=table_note)
                     tables_out.append({"page": pno, "label": label, "rows": obj["raw"]})
             page_stats.append(st)
         if no_ocr_scans:
