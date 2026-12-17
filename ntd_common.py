@@ -71,7 +71,7 @@ def setup_console() -> None:
 # Настройки (config.ini)
 # ---------------------------------------------------------------------------
 # Модели Tesseract по умолчанию (спецификация 03, 03.4; выбор по цифрам — ADR 0016): fast — файлы в папке tessdata
-# (идут с программой), best — точнее, в 3–4 раза медленнее, скачиваются один раз (ntd_check.py --download-tessdata best)
+# (идут с программой), best — точнее, примерно в 3 раза медленнее, скачиваются один раз (ntd_check.py --download-tessdata best)
 OCR_MODELS_DEFAULT = "fast"
 # Папка моделей вне программы (vision.md, ADR 0005): новая версия, поставленная в новую папку, найдёт их сама
 MODELS_DIR = Path(r"C:\ai\models") if os.name == "nt" else Path.home() / "ai" / "models"
@@ -251,12 +251,15 @@ def tessdata_best_dir(st: Settings) -> Path:
 
 def find_tessdata_best(st: Settings):
     """Ищет модели best (спецификация 03, 03.4): папка из настройки или C:\\ai\\models\\tessdata_best, затем
-    tessdata_best рядом со скриптами. Возвращает (папка | None, [языки])."""
-    for c in dict.fromkeys((tessdata_best_dir(st), TOOL_DIR / "tessdata_best")):
-        langs = _langs_in(c)
-        if langs:
+    tessdata_best рядом со скриптами; сначала — папка, где есть все языки из настройки. Возвращает
+    (папка | None, [языки])."""
+    want = [x.strip() for x in st.ocr_languages.split("+") if x.strip()]
+    found = [(c, _langs_in(c)) for c in dict.fromkeys((tessdata_best_dir(st), TOOL_DIR / "tessdata_best"))]
+    found = [(c, langs) for c, langs in found if langs]
+    for c, langs in found:
+        if all(x in langs for x in want):
             return c, langs
-    return None, []
+    return found[0] if found else (None, [])
 
 
 class OcrPlan(NamedTuple):
@@ -283,8 +286,8 @@ def ocr_plan(st: Settings) -> OcrPlan:
             return OcrPlan(True, "+".join(want), str(td),
                            f"OCR: модели best (точнее, медленнее), языки {'+'.join(want)}, папка {td}", "best")
         why = f"нет файлов для {', '.join(missing)} в {td}" if td else f"нет папки {tessdata_best_dir(st)}"
-        fallback = (f"модели best не найдены ({why}) — распознаю моделями fast; "
-                    f"скачать: python ntd_check.py --download-tessdata best")
+        fallback = (f"модели best не найдены ({why}) — распознавание моделями fast; "
+                    f"скачать: .venv\\Scripts\\python ntd_check.py --download-tessdata best")
     td, langs = find_tessdata(st)
     if not td:
         return OcrPlan(False, "", None, ("не найдены файлы языков Tesseract (*.traineddata) — "

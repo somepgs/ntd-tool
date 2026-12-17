@@ -105,6 +105,7 @@ def test_download_best_goes_to_the_models_folder(tmp_path, monkeypatch, capsys):
         (server / f"{lang}.traineddata").write_bytes(data)
         sums[lang] = hashlib.sha256(data).hexdigest()
     (server / "LICENSE").write_text("Apache License", encoding="utf-8")
+    sums["LICENSE"] = hashlib.sha256(b"Apache License").hexdigest()
     monkeypatch.setattr(ntd_check, "TESSDATA_URL", server.as_uri() + "/{name}")
     monkeypatch.setattr(ntd_check, "TESSDATA_SHA256", {"best": sums, "fast": {}})
     best = tmp_path / "models" / "tessdata_best"
@@ -118,6 +119,60 @@ def test_download_best_goes_to_the_models_folder(tmp_path, monkeypatch, capsys):
     ntd_check.download_tessdata(st, "best")
     assert not (best / "kaz.traineddata").exists()
     assert "отпечаток скачанного файла не совпал" in capsys.readouterr().out
+
+
+def _server(tmp_path, monkeypatch, *langs) -> None:
+    server = tmp_path / "server"
+    server.mkdir(exist_ok=True)
+    sums = {}
+    for lang in langs:
+        (server / f"{lang}.traineddata").write_bytes(f"best {lang}".encode())
+        sums[lang] = hashlib.sha256(f"best {lang}".encode()).hexdigest()
+    monkeypatch.setattr(ntd_check, "TESSDATA_URL", server.as_uri() + "/{name}")
+    monkeypatch.setattr(ntd_check, "TESSDATA_SHA256", {"best": sums, "fast": {}})
+
+
+def test_download_refuses_a_language_without_a_pinned_fingerprint(tmp_path, monkeypatch, capsys):
+    """Отпечаток сверяется у каждого файла: язык без проверенного отпечатка (и «язык»-путь) не скачивается."""
+    _server(tmp_path, monkeypatch, "rus")
+    (tmp_path / "server" / "deu.traineddata").write_bytes(b"other")
+    best = tmp_path / "models" / "tessdata_best"
+    st = load_settings(_config(tmp_path, "models = best", f"tessdata_best = {best}"))
+    st.ocr_languages = "rus+deu+../../x"
+    ntd_check.download_tessdata(st, "best")
+    assert sorted(p.name for p in best.iterdir()) == ["rus.traineddata"]
+    out = capsys.readouterr().out
+    assert "язык «deu»: программа скачивает только файлы с проверенным отпечатком — rus" in out
+    assert "язык «../../x»" in out and not (tmp_path / "x.traineddata").exists()
+
+
+def test_download_best_tells_how_to_switch_them_on(tmp_path, monkeypatch, capsys):
+    _server(tmp_path, monkeypatch, "rus", "kaz", "eng")
+    st = load_settings(_config(tmp_path, "models = fast", f"tessdata_best = {tmp_path / 'best'}"))
+    ntd_check.download_tessdata(st, "best")
+    assert "поставьте: models = best" in capsys.readouterr().out
+    st.ocr_models = "best"
+    ntd_check.download_tessdata(st, "best")
+    assert "поставьте: models = best" not in capsys.readouterr().out
+
+
+def test_changed_best_model_files_are_reported(tmp_path, monkeypatch):
+    _server(tmp_path, monkeypatch, "rus", "kaz")
+    best = tmp_path / "best"
+    best.mkdir()
+    (best / "rus.traineddata").write_bytes(b"best rus")
+    (best / "kaz.traineddata").write_bytes(b"<html>proxy error</html>")       # вместо модели — страница ошибки
+    assert ntd_check.changed_models(best, "best") == ["kaz.traineddata"]
+
+
+def test_complete_best_folder_wins_over_a_partial_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(ntd_common, "TOOL_DIR", tmp_path / "программа")
+    full = _fake_models(tmp_path / "программа" / "tessdata_best", "rus", "kaz", "eng")
+    partial = _fake_models(tmp_path / "best", "rus")
+    st = load_settings(_config(tmp_path, "models = best", f"tessdata_best = {partial}"))
+    assert ntd_common.find_tessdata_best(st) == (full, ["eng", "kaz", "rus"])
+    st.ocr_languages = "rus"
+    assert ntd_common.find_tessdata_best(st) == (partial, ["rus"])
 
 
 def test_pinned_fingerprints_match_the_fast_models_in_the_program():
