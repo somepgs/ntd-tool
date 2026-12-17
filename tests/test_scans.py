@@ -464,3 +464,46 @@ def test_unread_pages_in_index_documents_list_and_window(mixed, tmp_path):
         assert unread_files(con, st.library) == []
     finally:
         con.close()
+
+
+@needs_ocr
+def test_short_or_numeric_scan_pages_are_not_listed(tmp_path):
+    """Титульный лист и таблица из одних чисел распознаны — это не «текст не распознан»."""
+    src = tmp_path / "исходник.pdf"
+    m.story_pdf("<p style='font-size:20pt'><b>ПРИКАЗ №125 от 12.03.2020</b></p>"
+                "<table><tr><td>0,51</td><td>12,5</td><td>1:100</td></tr>"
+                "<tr><td>0,75</td><td>18,0</td><td>1:200</td></tr></table>", header="").save(src)
+    m.build_scan_pdf(src, tmp_path / "скан.pdf", pages=1)
+    res = ntd_index.extract_pdf(tmp_path / "скан.pdf", _ocr_opts())
+    assert res["page_stats"][0]["ocr"] == "скан" and res["unread_pages"] == ""
+
+
+def test_unread_pages_reasons_from_index_settings(mixed, tmp_path, monkeypatch, capsys):
+    """Причина — по тому, почему нет OCR: ключ --no-ocr, нет файлов языков; файл стал битым — он один раз
+    в «Не прочитаны» (как не открывшийся)."""
+    import shutil
+
+    from conftest import write_config
+    from ntd_common import OcrPlan, connect_db, load_settings
+    from ntd_formats import unread_files
+    lib = tmp_path / "library"
+    shutil.copytree(mixed["library"], lib)
+    cfg = write_config(tmp_path / "config.ini", lib, tmp_path)
+    st = load_settings(cfg)
+
+    def reasons():
+        con = connect_db(st)
+        try:
+            return [(x["kind"], x["reason"]) for x in unread_files(con, st.library)]
+        finally:
+            con.close()
+    assert ntd_index.main(["--config", str(cfg), "--no-ocr"]) == 0
+    assert reasons() == [("pages", "стр. 2–4: " + ntd_index.OCR_KEY_WHY + "; остальные страницы — в поиске")]
+    monkeypatch.setattr(ntd_index, "ocr_plan", lambda st: OcrPlan(False, "", None, "нет файлов языков"))
+    assert ntd_index.main(["--config", str(cfg), "--force"]) == 0
+    assert reasons() == [("pages", "стр. 2–4: " + ntd_index.NO_LANGS_WHY + "; остальные страницы — в поиске")]
+    assert "--download-tessdata fast" in ntd_index.NO_LANGS_WHY and "README, «Установка», шаг 4" in ntd_index.NO_LANGS_WHY
+    (lib / "ТЕСТ сканы вперемешку.pdf").write_bytes(b"%PDF-1.4 broken")
+    assert ntd_index.main(["--config", str(cfg)]) == 2
+    assert [k for k, _r in reasons()] == ["error"]
+    capsys.readouterr()

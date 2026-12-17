@@ -292,7 +292,7 @@ def ocr_plan(st: Settings) -> OcrPlan:
     td, langs = find_tessdata(st)
     if not td:
         return OcrPlan(False, "", None, ("не найдены файлы языков Tesseract (*.traineddata) — "
-                                         "OCR сканов не выполняется (см. README, раздел «OCR»)"))
+                                         "OCR сканов не выполняется; скачать: python ntd_check.py --download-tessdata fast"))
     have = [x for x in want if x in langs]
     missing = [x for x in want if x not in langs]
     if not have:

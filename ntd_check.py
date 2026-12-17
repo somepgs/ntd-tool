@@ -323,7 +323,7 @@ def main(argv=None) -> int:
             print(f"{BAD} пробное распознавание не удалось: {e}")
             problems += 1
     else:
-        print("    → без OCR сканы и картинки-вставки не попадут в поиск. Как включить — README, раздел «OCR».")
+        print("    → без OCR сканы и картинки-вставки не попадут в поиск. Включить: config.ini, [ocr] enabled = yes.")
         print("      Файлы языков идут в комплекте в папке tessdata; скачать заново: python ntd_check.py --download-tessdata fast")
 
     print("\n7. Индекс и реестр")

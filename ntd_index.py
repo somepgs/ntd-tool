@@ -108,12 +108,14 @@ class ExtractOptions:
 
 
 # Нераспознанные страницы-сканы — в «Не прочитаны» с причиной и советом (спецификация 03, 03.5)
-NO_OCR_WHY = ("скан не распознан: OCR выключен или нет файлов языков — включите OCR в config.ini ([ocr] enabled = yes) "
-              "или положите файлы языков в папку tessdata (README, раздел «OCR»), затем «Пересоздать индекс»")
+LANGS_HINT = ("файлы языков идут с программой в папке tessdata; скачать заново: .venv\\Scripts\\python ntd_check.py "
+              "--download-tessdata fast (README, «Установка», шаг 4)")
+NO_OCR_WHY = ("скан не распознан: OCR выключен или нет файлов языков — включите OCR в config.ini ([ocr] enabled = yes); "
+              + LANGS_HINT + "; затем «Пересоздать индекс»")
 OCR_OFF_WHY = "OCR выключен — включите его в config.ini ([ocr] enabled = yes), затем «Пересоздать индекс»"
-OCR_KEY_WHY = "OCR выключен ключом --no-ocr — проиндексируйте без этого ключа"
-NO_LANGS_WHY = ("скан не распознан: нет файлов языков Tesseract — положите их в папку tessdata (README, раздел «OCR»), "
-                "затем «Пересоздать индекс»")
+OCR_KEY_WHY = "OCR выключен ключом --no-ocr — «Пересоздать индекс» (или ключ --force без --no-ocr)"
+NO_LANGS_WHY = "скан не распознан: нет файлов языков Tesseract — " + LANGS_HINT + "; затем «Пересоздать индекс»"
+OCR_MIN_CHARS = 10          # меньше букв и цифр распознано на странице-скане — «текст не распознан» (03.5)
 PAGE_NO_TEXT = "текст не распознан (возможно, пустой лист, рисунок или чертёж) — смотреть оригинал"
 PAGE_OCR_ERROR = "ошибка распознавания — смотреть оригинал; повторить: «Пересоздать индекс»"
 
@@ -608,7 +610,8 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 full = "скан с текстовым слоем: распознан заново (настройка scan_text_layer)"
             if full and not opts.ocr:
                 no_ocr_scans.append(pno)
-                unread.setdefault(opts.no_ocr_why, []).append(pno)
+                if full == "скан":                      # страница без текста; «битый» слой — его текст остаётся
+                    unread.setdefault(opts.no_ocr_why, []).append(pno)
                 full = ""
             ocr_tables = []
             if full:
@@ -618,7 +621,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                         warnings.append(f"стр. {pno}: {note}")
                     seen = "\n".join([l.text for l in lines] + [" ".join(c for r in t["rows"] for c in r)
                                                                 for t in ocr_tables])
-                    if not ocr_text_is_meaningful(seen):
+                    if len(re.findall(r"[^\W_]", seen)) < OCR_MIN_CHARS:      # почти ничего: лист, рисунок, чертёж
                         unread.setdefault(PAGE_NO_TEXT, []).append(pno)
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
@@ -982,6 +985,13 @@ def prune_copies(folder: Path, keep: set) -> int:
     return n
 
 
+def forget_unread(con, path: Path) -> None:
+    """Убрать файл из таблицы unread — и записанный путём в другом регистре букв (Windows)."""
+    key = path_key(path)
+    con.executemany("DELETE FROM unread WHERE path=?",
+                    [(r[0],) for r in con.execute("SELECT path FROM unread") if path_key(r[0]) == key])
+
+
 def record_similar(con, similar: list) -> int:
     """Файлы похожих форматов, которые программа не читает, — в список «Не прочитаны» (спецификация 12)."""
     rows = []
@@ -1235,7 +1245,7 @@ def main(argv=None) -> int:
             old_failed = failed.get(path_key(path))
             for fp in {str(path), old_failed["path"] if old_failed else str(path)}:
                 con.execute("DELETE FROM failed WHERE path=?", (fp,))
-            con.execute("DELETE FROM unread WHERE path=?", (str(path),))
+            forget_unread(con, path)
             if res.get("unread_pages"):          # документ в поиске, но страницы-сканы не распознаны (03.5)
                 con.execute("INSERT INTO unread(path, size, mtime, reason, kind, at) VALUES(?,?,?,?,?,?)",
                             (str(path), size, mtime, res["unread_pages"], UNREAD_PAGES, now_human()))
@@ -1299,7 +1309,7 @@ def main(argv=None) -> int:
                 log.append(f"{path}\n    ОШИБКА:\n{traceback.format_exc()}")
             con.execute("INSERT OR REPLACE INTO failed(path, size, mtime, error, at) VALUES(?,?,?,?,?)",
                         (str(path), size, mtime, str(e), now_human()))
-            con.execute("DELETE FROM unread WHERE path=? AND kind=?", (str(path), UNREAD_PAGES))
+            forget_unread(con, path)                       # файл — в failed, в «Не прочитаны» он один раз
             clear_mark(con)
             con.commit()
 
