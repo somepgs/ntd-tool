@@ -33,7 +33,7 @@ def requirement_blocks(path) -> list:
 
 
 def test_every_library_is_pinned_with_hashes():
-    for f in ("requirements.txt", "requirements-dev.txt"):
+    for f in ("requirements.txt", "requirements-dev.txt", "tools/requirements-compare-ocr.txt"):
         blocks = requirement_blocks(ROOT / f)
         assert blocks, f
         for b in blocks:
@@ -50,6 +50,14 @@ def test_requirements_txt_is_made_from_requirements_in():
     runtime = {(norm(n), v, m) for n, v, m in pinned_versions(ROOT / "requirements.txt")}
     dev_all = {(norm(n), v, m) for n, v, m in pinned_versions(ROOT / "requirements-dev.txt")}
     assert runtime <= dev_all
+    # инструмент сравнения OCR (спецификация 03, 03.4): rapidocr, общие библиотеки — в версиях программы
+    tool = ROOT / "tools" / "requirements-compare-ocr.txt"
+    assert names_in(ROOT / "tools" / "requirements-compare-ocr.in") <= {norm(n) for n, _v, _m in pinned_versions(tool)}
+    run_v = {}
+    for n, v, _m in pinned_versions(ROOT / "requirements.txt"):
+        run_v.setdefault(norm(n), set()).add(v)
+    for n, v, _m in pinned_versions(tool):
+        assert norm(n) not in run_v or v in run_v[norm(n)], (n, v, run_v.get(norm(n)))
 
 
 def test_installation_check_finds_a_version_mismatch(tmp_path):

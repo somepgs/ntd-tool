@@ -5,9 +5,10 @@ ntd_check.py — проверка установки
 
 Запуск:
     python ntd_check.py                     — проверить всё
-    python ntd_check.py --download-tessdata best — заменить файлы языков OCR в папке tessdata
-        на более точные (и в 2–3 раза более медленные) модели tessdata_best; «fast» — вернуть
-        быстрые модели, которые идут в комплекте. Нужен доступ к raw.githubusercontent.com.
+    python ntd_check.py --download-tessdata best — скачать более точные (и примерно в 3 раза более медленные)
+        модели OCR tessdata_best в папку моделей (по умолчанию C:\\ai\\models\\tessdata_best, настройка
+        [ocr] tessdata_best); «fast» — вернуть быстрые модели, которые идут в комплекте, в папку tessdata.
+        Нужен доступ к raw.githubusercontent.com; отпечаток (SHA-256) каждого файла сверяется.
 
 Проверяется: версия Python, библиотеки, полнотекстовый поиск SQLite (FTS5), config.ini,
 папка с нормативами, какие форматы файлов читаются, файлы языков OCR (и пробное распознавание), индекс и реестр.
@@ -21,11 +22,23 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from ntd_common import (TOOL_DIR, NtdError, connect_db, find_tessdata, fts5_available, latest_indexed,
-                        load_settings, ocr_plan, setup_console, version_label)
+from ntd_common import (TOOL_DIR, NtdError, connect_db, find_tessdata, find_tessdata_best, fts5_available,
+                        latest_indexed, load_settings, ocr_plan, setup_console, tessdata_best_dir, version_label)
 
 OK, BAD, WARN = "  [ OK ]", "  [НЕТ ]", "  [ !! ]"
-TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_{variant}/main/{lang}.traineddata"
+# Файлы языков Tesseract — выпуск 4.1.0 репозиториев tesseract-ocr/tessdata_fast и tessdata_best (Apache-2.0);
+# отпечатки SHA-256 проверены 17.12.2026 (у fast — те же файлы, что в папке tessdata программы)
+TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_{variant}/4.1.0/{name}"
+TESSDATA_SHA256 = {
+    "fast": {"rus": "e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225",
+             "kaz": "fcc01eed3815a42b9c6321c4c9d3606f39b166cbf95ade98b7d8d12063eae53d",
+             "eng": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"},
+    "best": {"rus": "b617eb6830ffabaaa795dd87ea7fd251adfe9cf0efe05eb9a2e8128b7728d6b6",
+             "kaz": "34cbd9204b1ff3cc813d50b29e3c0ae3752bcc201f261a4a393ceca3895aea9d",
+             "eng": "8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba",
+             "LICENSE": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"},
+}
+BEST_HINT = ".venv\\Scripts\\python ntd_check.py --download-tessdata best"
 PIP_HINT = "    → в терминале VS Code: .venv\\Scripts\\python -m pip install --require-hashes -r requirements.txt"
 REQ_LINE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)\s*(?:;\s*([^\\]+?))?\s*\\?\s*$")
 
@@ -94,27 +107,90 @@ def python_version_status(v):
     return OK, ""
 
 
+def _fetch(url: str, dst: Path, sha256: str | None) -> None:
+    """Скачать файл во временный «.part», сверить отпечаток и только потом поставить на место."""
+    import hashlib
+    tmp = dst.with_name(dst.name + ".part")
+    h = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+            while True:
+                block = r.read(1 << 20)
+                if not block:
+                    break
+                h.update(block)
+                f.write(block)
+        if sha256 and h.hexdigest() != sha256:
+            raise NtdError(f"отпечаток скачанного файла не совпал (SHA-256 {h.hexdigest()[:12]}…, нужен "
+                           f"{sha256[:12]}…) — файл не сохранён")
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def download_tessdata(st, variant: str) -> None:
-    target = TOOL_DIR / "tessdata"
-    target.mkdir(exist_ok=True)
+    """fast — в папку tessdata программы; best — в папку моделей (C:\\ai\\models\\tessdata_best или
+    [ocr] tessdata_best). Языки — из настройки [ocr] languages; у файла с известным отпечатком он сверяется."""
+    target = TOOL_DIR / "tessdata" if variant == "fast" else tessdata_best_dir(st)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"{BAD} не удалось создать папку {target}: {e}")
+        print("    → укажите другую папку в config.ini: [ocr] tessdata_best = …" if variant == "best" else
+              "    → проверьте, можно ли записывать в папку программы (или распакуйте её в свою папку)")
+        return
+    pinned = TESSDATA_SHA256[variant]
     langs = [x.strip() for x in st.ocr_languages.split("+") if x.strip()]
+    ok = 0
     for lang in langs:
+        if lang not in pinned or lang == "LICENSE":
+            print(f"{BAD} язык «{lang}»: программа скачивает только файлы с проверенным отпечатком — "
+                  f"{', '.join(x for x in pinned if x != 'LICENSE')}")
+            print("    → уберите этот язык из [ocr] languages в config.ini")
+            continue
         dst = target / f"{lang}.traineddata"
-        url = TESSDATA_URL.format(variant=variant, lang=lang)
+        url = TESSDATA_URL.format(variant=variant, name=dst.name)
         print(f"  Скачиваю {url} …", flush=True)
         try:
-            tmp = dst.with_suffix(".part")
-            with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
-                while True:
-                    block = r.read(1 << 20)
-                    if not block:
-                        break
-                    f.write(block)
-            tmp.replace(dst)
+            _fetch(url, dst, pinned[lang])
             print(f"{OK} {dst.name}: {dst.stat().st_size / 1e6:.1f} МБ")
+            ok += 1
+        except NtdError as e:
+            print(f"{BAD} {lang}: {e}")
+            print("    → файл на сервере отличается от проверенного: попробуйте позже; повторяется — сообщите "
+                  "разработчику, сами такой файл не кладите")
         except Exception as e:
             print(f"{BAD} не удалось скачать {lang}: {e}")
-            print(f"    → скачайте вручную (например, дома) по ссылке выше и положите файл в {target}")
+            print("    → проверьте интернет и попробуйте позже")
+    if variant == "best" and not (target / "LICENSE").exists():
+        try:
+            _fetch(TESSDATA_URL.format(variant=variant, name="LICENSE"), target / "LICENSE", pinned["LICENSE"])
+        except Exception:
+            pass                                    # лицензия Apache-2.0 есть и в папке tessdata программы
+    if variant == "best" and ok and st.ocr_models != "best":
+        print(f"{WARN} модели best скачаны, но включены модели fast")
+        print("    → чтобы распознавать моделями best, в config.ini в разделе [ocr] поставьте: models = best")
+
+
+def changed_models(folder: Path, variant: str) -> list:
+    """Файлы языков в папке, отпечаток которых не совпал с проверенным (повреждены или другой версии)."""
+    import hashlib
+    bad = []
+    for lang, sha in TESSDATA_SHA256[variant].items():
+        f = folder / f"{lang}.traineddata"
+        if lang == "LICENSE" or not f.is_file():
+            continue
+        h = hashlib.sha256()
+        try:
+            with open(f, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(block)
+        except OSError:
+            bad.append(f.name)
+            continue
+        if h.hexdigest() != sha:
+            bad.append(f.name)
+    return bad
 
 
 def ocr_selftest(langs: str, tessdata: str) -> str:
@@ -226,9 +302,19 @@ def main(argv=None) -> int:
     if args.download_tessdata:
         download_tessdata(st, args.download_tessdata)
     td, langs = find_tessdata(st)
-    print(f"{OK if td else WARN} файлы языков: {td or 'не найдены'}" + (f" ({', '.join(langs)})" if langs else ""))
-    on, use, tessdata, note = ocr_plan(st)
-    print(f"{OK if on else WARN} {note}")
+    print(f"{OK if td else WARN} файлы языков (модели fast): {td or 'не найдены'}"
+          + (f" ({', '.join(langs)})" if langs else ""))
+    btd, blangs = find_tessdata_best(st)
+    if btd or st.ocr_models == "best":
+        print(f"{OK if btd else WARN} модели best: {btd or 'не найдены в ' + str(tessdata_best_dir(st))}"
+              + (f" ({', '.join(blangs)})" if blangs else ""))
+    bad = changed_models(btd, "best") if btd else []
+    if bad:
+        print(f"{WARN} модели best: {', '.join(bad)} отличаются от проверенных (повреждены или другой версии)")
+        print(f"    → скачайте заново: {BEST_HINT}")
+    plan = ocr_plan(st)
+    on, use, tessdata, note = plan.on, plan.langs, plan.tessdata, plan.note
+    print(f"{OK if on and not plan.warn else WARN} {note}")
     if on:
         try:
             res, text = ocr_selftest(use, tessdata)

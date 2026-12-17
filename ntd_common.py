@@ -32,6 +32,7 @@ import webbrowser
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 TOOL_DIR = Path(__file__).resolve().parent
 SCHEMA_VERSION = "12"  # 2 — отпечатки файлов (спецификация 07); 3 — заголовки и полное место (11.2);
@@ -69,6 +70,14 @@ def setup_console() -> None:
 # ---------------------------------------------------------------------------
 # Настройки (config.ini)
 # ---------------------------------------------------------------------------
+# Модели Tesseract по умолчанию (спецификация 03, 03.4; выбор по цифрам и решение владельца 17.12.2026 — ADR 0016):
+# best — точнее, примерно в 3 раза медленнее, скачиваются один раз (ntd_check.py --download-tessdata best);
+# fast — файлы в папке tessdata (идут с программой), запасной вариант, пока моделей best нет
+OCR_MODELS_DEFAULT = "best"
+# Папка моделей вне программы (vision.md, ADR 0005): новая версия, поставленная в новую папку, найдёт их сама
+MODELS_DIR = Path(r"C:\ai\models") if os.name == "nt" else Path.home() / "ai" / "models"
+
+
 @dataclass
 class Settings:
     config_path: Path
@@ -88,6 +97,8 @@ class Settings:
     report_images: int
     open_report: bool
     ocr_scan_text_layer: str = "keep"   # скан с текстовым слоем: keep — брать слой, reocr — свой OCR (03.2)
+    ocr_models: str = OCR_MODELS_DEFAULT  # модели Tesseract: fast — в комплекте, best — точнее (03.4, ADR 0016)
+    tessdata_best_cfg: str = ""          # папка моделей best; пусто — C:\ai\models\tessdata_best, tessdata_best рядом
     web_port: int = 8765
     web_app_window: bool = True
     library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
@@ -126,6 +137,11 @@ def ensure_config(path: Path) -> Path:
         return path
     except OSError:          # папка только для чтения — читаем шаблон, config.ini создастся при сохранении
         return example
+
+
+def _ocr_models(v: str) -> str:
+    v = v.strip().lower()
+    return v if v in ("fast", "best") else OCR_MODELS_DEFAULT
 
 
 def load_settings(config_path=None) -> Settings:
@@ -177,6 +193,8 @@ def load_settings(config_path=None) -> Settings:
         ocr_dpi=max(150, min(600, gi("ocr", "dpi", 300))),
         ocr_bad_text_layer=gb("ocr", "bad_text_layer", True),
         ocr_scan_text_layer="reocr" if g("ocr", "scan_text_layer", "keep").strip().lower() == "reocr" else "keep",
+        ocr_models=_ocr_models(g("ocr", "models", OCR_MODELS_DEFAULT)),
+        tessdata_best_cfg=g("ocr", "tessdata_best", ""),
         tables_enabled=gb("index", "tables", True),
         max_results=max(5, gi("search", "max_results", 50)),
         report_images=max(0, gi("search", "report_images", 20)),
@@ -196,8 +214,15 @@ def load_settings(config_path=None) -> Settings:
 # ---------------------------------------------------------------------------
 # OCR: где лежат файлы языков Tesseract
 # ---------------------------------------------------------------------------
+def _langs_in(c: Path) -> list:
+    try:
+        return sorted(p.stem for p in c.glob("*.traineddata")) if c.is_dir() else []
+    except OSError:
+        return []
+
+
 def find_tessdata(st: Settings):
-    """Ищет папку с *.traineddata. Возвращает (папка | None, [языки])."""
+    """Ищет папку с *.traineddata (модели fast, идут с программой). Возвращает (папка | None, [языки])."""
     candidates = []
     if st.tessdata_cfg:
         candidates.append(resolve_path(st.tessdata_cfg))
@@ -214,34 +239,71 @@ def find_tessdata(st: Settings):
         Path("/usr/local/share/tessdata"),
     ]
     for c in candidates:
-        try:
-            if c.is_dir():
-                langs = sorted(p.stem for p in c.glob("*.traineddata"))
-                if langs:
-                    return c, langs
-        except OSError:
-            continue
+        langs = _langs_in(c)
+        if langs:
+            return c, langs
     return None, []
 
 
-def ocr_plan(st: Settings):
-    """Решает, можно ли делать OCR. Возвращает (вкл, языки, папка_tessdata, пояснение)."""
+def tessdata_best_dir(st: Settings) -> Path:
+    """Куда класть и где искать модели best: [ocr] tessdata_best или C:\\ai\\models\\tessdata_best."""
+    return resolve_path(st.tessdata_best_cfg) if st.tessdata_best_cfg else MODELS_DIR / "tessdata_best"
+
+
+def find_tessdata_best(st: Settings):
+    """Ищет модели best (спецификация 03, 03.4): папка из настройки или C:\\ai\\models\\tessdata_best, затем
+    tessdata_best рядом со скриптами; сначала — папка, где есть все языки из настройки. Возвращает
+    (папка | None, [языки])."""
+    want = [x.strip() for x in st.ocr_languages.split("+") if x.strip()]
+    found = [(c, _langs_in(c)) for c in dict.fromkeys((tessdata_best_dir(st), TOOL_DIR / "tessdata_best"))]
+    found = [(c, langs) for c, langs in found if langs]
+    for c, langs in found:
+        if all(x in langs for x in want):
+            return c, langs
+    return found[0] if found else (None, [])
+
+
+class OcrPlan(NamedTuple):
+    """Можно ли делать OCR и чем: on, языки, папка файлов языков, пояснение для журнала и окна, модели (fast или
+    best), warn — модели не те, что в настройке (best не найдены — распознаём fast)."""
+    on: bool
+    langs: str
+    tessdata: str | None
+    note: str
+    models: str = ""
+    warn: bool = False
+
+
+def ocr_plan(st: Settings) -> OcrPlan:
+    """Решает, можно ли делать OCR и какими моделями. Модели best не найдены — запасной вариант fast с пометкой."""
     if not st.ocr_enabled:
-        return False, "", None, "OCR выключен в config.ini"
+        return OcrPlan(False, "", None, "OCR выключен в config.ini")
+    want = [x.strip() for x in st.ocr_languages.split("+") if x.strip()]
+    fallback = ""
+    if st.ocr_models == "best":
+        td, langs = find_tessdata_best(st)
+        missing = [x for x in want if x not in langs]
+        if td and not missing:
+            return OcrPlan(True, "+".join(want), str(td),
+                           f"OCR: модели best (точнее, медленнее), языки {'+'.join(want)}, папка {td}", "best")
+        why = f"нет файлов для {', '.join(missing)} в {td}" if td else f"нет папки {tessdata_best_dir(st)}"
+        fallback = (f"модели best не найдены ({why}) — распознавание моделями fast; "
+                    f"скачать: .venv\\Scripts\\python ntd_check.py --download-tessdata best")
     td, langs = find_tessdata(st)
     if not td:
-        return False, "", None, ("не найдены файлы языков Tesseract (*.traineddata) — "
-                                 "OCR сканов не выполняется (см. README, раздел «OCR»)")
-    want = [x.strip() for x in st.ocr_languages.split("+") if x.strip()]
+        return OcrPlan(False, "", None, ("не найдены файлы языков Tesseract (*.traineddata) — "
+                                         "OCR сканов не выполняется (см. README, раздел «OCR»)"))
     have = [x for x in want if x in langs]
     missing = [x for x in want if x not in langs]
     if not have:
-        return False, "", str(td), (f"в папке {td} нет файлов для языков {'+'.join(want)}; "
-                                    f"найдены: {', '.join(langs)}")
-    note = f"OCR: языки {'+'.join(have)}, папка {td}"
+        return OcrPlan(False, "", str(td), (f"в папке {td} нет файлов для языков {'+'.join(want)}; "
+                                            f"найдены: {', '.join(langs)}"))
+    note = f"OCR: модели fast, языки {'+'.join(have)}, папка {td}"
     if missing:
         note += f" (нет файлов для: {', '.join(missing)})"
-    return True, "+".join(have), str(td), note
+    if fallback:
+        note += f"; {fallback}"
+    return OcrPlan(True, "+".join(have), str(td), note, "fast", bool(fallback))
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Составить requirements.txt и requirements-dev.txt из requirements.in и requirements-dev.in (спецификация 09):
+Составить requirements.txt, requirements-dev.txt и tools/requirements-compare-ocr.txt из файлов .in (спецификация 09):
 все библиотеки, включая зависимости зависимостей, с точными версиями (==) и отпечатками файлов (--hash) для
 Windows и Linux, Python 3.11–3.14. Нужно только при разработке; на рабочий ПК инструмент не ставится.
 
@@ -35,6 +35,12 @@ HEADER = {
 # что в requirements.txt, и pytest. Составлен автоматически из requirements-dev.in — руками не править.
 #     python -m pip install --require-hashes -r requirements-dev.txt
 """,
+    "tools/requirements-compare-ocr.txt": """\
+# Только для инструмента сравнения OCR (tools/compare_ocr.py, спецификация 03, 03.4): RapidOCR и его библиотеки;
+# в программу не входит. Общие библиотеки — в тех же версиях, что в requirements.txt. Составлен автоматически
+# из tools/requirements-compare-ocr.in — руками не править.
+#     python -m pip install --require-hashes -r requirements.txt -r tools/requirements-compare-ocr.txt
+""",
 }
 
 
@@ -60,7 +66,9 @@ def main(argv=None) -> int:
     compile_one("requirements.in", "requirements.txt", args.upgrade)
     # версии библиотек программы — ровно как в requirements.txt
     compile_one("requirements-dev.in", "requirements-dev.txt", args.upgrade, constraint="requirements.txt")
-    print("Готово: requirements.txt, requirements-dev.txt")
+    compile_one("tools/requirements-compare-ocr.in", "tools/requirements-compare-ocr.txt", args.upgrade,
+                constraint="requirements.txt")
+    print("Готово: requirements.txt, requirements-dev.txt, tools/requirements-compare-ocr.txt")
     return 0
 
 

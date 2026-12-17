@@ -108,7 +108,8 @@ def main(argv=None) -> int:
     for p in paths:
         if not p.is_file():
             raise NtdError(f"Файл не найден: {p}")
-    ocr_on, langs, tessdata, note = ocr_plan(st)
+    plan = ocr_plan(st)
+    ocr_on, langs, tessdata, note = plan.on, plan.langs, plan.tessdata, plan.note
     opts = ExtractOptions(ocr=ocr_on and not args.no_ocr, langs=langs or "eng", tessdata=tessdata,
                           dpi=st.ocr_dpi, ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled,
                           djvulibre=st.djvulibre, copies=str(copies_dir(st)),   # DjVu, DOC: копия — рядом с индексом

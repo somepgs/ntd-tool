@@ -20,7 +20,7 @@ HOW_TO = ("проверьте лицензию этой версии на PyPI �
 
 # Подходят: разрешают работу в коммерческой организации и сочетаются с AGPL v3 (docs/licenses.md, пункт 2).
 # LicenseRef-Artifex-Commercial — вторая, платная, лицензия PyMuPDF: годится только как «ИЛИ» к AGPL-3.0.
-ALLOWED = {"MIT", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Apache-2.0", "PSF-2.0", "ISC", "Zlib", "CC0-1.0",
+ALLOWED = {"MIT", "MIT-CMU", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Apache-2.0", "PSF-2.0", "ISC", "Zlib", "CC0-1.0",
            "MPL-2.0", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later", "GPL-3.0", "GPL-3.0-only",
            "GPL-3.0-or-later", "AGPL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later"}
 EMPTY = "нет (пустой пакет)"
@@ -54,8 +54,8 @@ def documented() -> dict:
 
 
 def pinned() -> set:
-    """{(имя, версия)} — все закреплённые библиотеки программы и автотестов, при любых условиях."""
-    return {(norm(n), v) for f in ("requirements.txt", "requirements-dev.txt")
+    """{(имя, версия)} — все закреплённые библиотеки программы, автотестов и инструмента сравнения OCR."""
+    return {(norm(n), v) for f in ("requirements.txt", "requirements-dev.txt", "tools/requirements-compare-ocr.txt")
             for n, v, _m in pinned_versions(ROOT / f)}
 
 

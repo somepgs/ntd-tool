@@ -23,7 +23,8 @@ except ImportError:
 
 def api_state(req, qs):
     st = req.app.st
-    on, _langs, _td, note = ocr_plan(st)
+    plan = ocr_plan(st)
+    on, note = plan.on, plan.note
     d = {"library": [str(p) for p in st.library], "library_ok": [p.is_dir() for p in st.library],
          "index_exists": st.index_db.exists(), "docs": 0, "chunks": 0, "last_indexed": "",
          "windows": os.name == "nt", "job": req.app.job.brief(), "ocr": {"on": on, "note": note},
