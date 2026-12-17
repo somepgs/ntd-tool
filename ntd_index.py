@@ -100,6 +100,7 @@ class ExtractOptions:
     word_timeout: int = 120     # с: сколько ждать Word на один файл .doc (спецификация 12)
     page_is_scan: bool = False  # PDF-копия DjVu: каждая страница — картинка во всю страницу (спецификация 12)
     scan_layer: str = "keep"    # скан с текстовым слоем: keep — брать слой, reocr — распознать заново (03.2)
+    strip_rules: bool = True    # страница-скан: убрать рамки таблиц перед OCR (03.3; сравнение OCR 03.4 — ADR 0016)
 
 
 class Line:
@@ -503,12 +504,13 @@ def ocr_region(page, rect, opts: ExtractOptions) -> list:
 
 
 def ocr_page(page, opts: ExtractOptions) -> tuple:
-    """OCR страницы целиком (рамки таблиц убираются перед OCR): (строки, таблицы, пометка) в координатах исходной
-    страницы. Таблицы ищутся на распознанной странице так же, как на текстовой (спецификация 03, 03.3); сбой
-    поиска таблиц не отменяет распознанный текст — пометка говорит о нём, строки таблиц остаются в тексте."""
+    """OCR страницы целиком (рамки таблиц убираются перед OCR, если opts.strip_rules): (строки, таблицы, пометка)
+    в координатах исходной страницы. Таблицы ищутся на распознанной странице так же, как на текстовой
+    (спецификация 03, 03.3); сбой поиска таблиц не отменяет распознанный текст — пометка говорит о нём, строки
+    таблиц остаются в тексте."""
     rect = page.rect
     tables, note = [], ""
-    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts, strip_rules=True)) as od:
+    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts, strip_rules=opts.strip_rules)) as od:
         op = od[0]
         lines = _ocr_lines(op, rect)
         if opts.tables:
@@ -1093,7 +1095,8 @@ def main(argv=None) -> int:
                        "\nУберите её в окне программы («Настройки» → «Папки библиотеки» → «Убрать») "
                        f"или исправьте путь в {st.config_path.name} (строка library = ...).")
 
-    ocr_on, langs, tessdata, ocr_note = ocr_plan(st)
+    plan = ocr_plan(st)
+    ocr_on, langs, tessdata, ocr_note = plan.on, plan.langs, plan.tessdata, plan.note
     if args.no_ocr:
         ocr_on, ocr_note = False, "OCR выключен ключом --no-ocr"
     if args.ocr_all and not ocr_on:

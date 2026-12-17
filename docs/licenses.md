@@ -2,7 +2,8 @@
 
 Что ставится вместе с программой, под какой лицензией и где это проверено. Проверено 15.12.2026 по данным
 пакетов на PyPI для точных версий из `requirements.txt` и `requirements-dev.txt` и по файлам лицензий внутри
-пакетов. Это сведения для разработки, а не юридическое заключение.
+пакетов; библиотеки инструмента сравнения OCR (`tools/requirements-compare-ocr.txt`, в программу не входят) —
+17.12.2026. Это сведения для разработки, а не юридическое заключение.
 
 ## Программа
 «Поиск по НТД» — GNU Affero General Public License версии 3 (GNU AGPL v3), текст — [LICENSE](../LICENSE),
@@ -13,8 +14,10 @@
 1. Лицензию берём из данных пакета на PyPI для **точной версии** (`License-Expression`, `License`,
    классификаторы `License ::`) и из файлов лицензии внутри пакета. Поле пустое или данные расходятся —
    смотрим репозиторий проекта.
-2. **Подходят** (разрешают работу в коммерческой организации и сочетаются с AGPL v3): MIT, BSD-2-Clause,
+2. **Подходят** (разрешают работу в коммерческой организации и сочетаются с AGPL v3): MIT, MIT-CMU, BSD-2-Clause,
    BSD-3-Clause, 0BSD, Apache-2.0, PSF-2.0, ISC, Zlib, CC0-1.0, MPL-2.0, LGPL-3.0, GPL-3.0, AGPL-3.0.
+   MIT-CMU (вариант MIT, его носит Pillow) добавлена 17.12.2026: разрешает использование, изменение и
+   распространение без ограничений, кроме сохранения уведомления; одобрена OSI.
 3. **Стоп, решает владелец:** некоммерческие (PolyForm Noncommercial, CC BY-NC и подобные), «исходники
    открыты, но с ограничениями» (BUSL, SSPL, Elastic License, Commons Clause), только коммерческая лицензия,
    лицензия не указана у пакета с кодом. Claude не добавляет такую библиотеку, а показывает владельцу варианты.
@@ -62,6 +65,20 @@
 | pygments | 2.21.0 | BSD-2-Clause | License-Expression: BSD-2-Clause | только автотесты, через pytest |
 | colorama | 0.4.6 | BSD-3-Clause | классификатор «BSD License»; файл LICENSE.txt — BSD из трёх условий | только автотесты на Windows, через pytest |
 | xlwt | 1.3.0 | BSD-3-Clause AND LicenseRef-BSD-4-Clause-Kiseliov | License: BSD; классификатор «BSD License»; docs/licenses.rst в исходниках — см. примечание 4 | только автотесты: пишет вымышленные .xls |
+| rapidocr | 3.10.1 | Apache-2.0 | License-Expression: Apache-2.0 | только инструмент сравнения OCR (спецификация 03, 03.4) |
+| opencv-python-headless | 5.1.0.95 | Apache-2.0 | License: Apache 2.0; классификатор Apache; внутри — сторонние библиотеки, см. примечание 5 | только инструмент сравнения OCR, через rapidocr |
+| pillow | 13.0.0 | MIT-CMU | License-Expression: MIT-CMU | только инструмент сравнения OCR, через rapidocr; синтетические сканы |
+| shapely | 2.2.0 | BSD-3-Clause | License-Expression: BSD-3-Clause | только инструмент сравнения OCR, через rapidocr |
+| pyclipper | 1.4.0 | MIT | License: MIT; классификатор MIT | только инструмент сравнения OCR, через rapidocr |
+| omegaconf | 2.4.0 | BSD-3-Clause | классификатор «BSD License»; файл LICENSE в пакете — BSD из трёх условий | только инструмент сравнения OCR, через rapidocr |
+| six | 1.17.0 | MIT | License: MIT | только инструмент сравнения OCR, через rapidocr |
+| tqdm | 4.70.2 | MPL-2.0 AND MIT | License: MPL-2.0 AND MIT | только инструмент сравнения OCR, через rapidocr |
+| colorlog | 6.12.0 | MIT | License: MIT License; классификатор MIT | только инструмент сравнения OCR, через rapidocr |
+| requests | 2.34.2 | Apache-2.0 | License: Apache-2.0; классификатор Apache | только инструмент сравнения OCR, через rapidocr (скачивает модели) |
+| urllib3 | 2.8.1 | MIT | License-Expression: MIT | только инструмент сравнения OCR, через requests |
+| idna | 3.22 | BSD-3-Clause | License-Expression: BSD-3-Clause | только инструмент сравнения OCR, через requests |
+| charset-normalizer | 3.5.3 | MIT | License: MIT | только инструмент сравнения OCR, через requests |
+| certifi | 2026.11.20 | MPL-2.0 | License: MPL-2.0; классификатор MPL 2.0 | только инструмент сравнения OCR, через requests |
 
 **Примечания**
 1. **PyMuPDF, pymupdf-layout, pymupdf4llm.** У pymupdf-layout лицензия менялась (PyPI): 1.26.6 —
@@ -92,9 +109,15 @@
    они ставятся с PyPI, xlwt — только для автотестов. Не из списка пункта 2 — решал владелец: на карточке
    решения 15.12.2026 выбрал «Оставить xlrd с оговоркой». Тест лицензий принимает эту оговорку только для xlrd
    и xlwt. Раздавать программу вместе с xlrd на сторону — только после консультации юриста.
+5. **Инструмент сравнения OCR** (`tools/requirements-compare-ocr.txt`) в программу не входит и на рабочий ПК
+   не ставится: он нужен Claude, чтобы выбрать OCR по цифрам (спецификация 03, 03.4; `rapidocr` с зависимостями
+   владелец разрешил только для него 16.12.2026). Пакет opencv-python-headless содержит готовые сторонние
+   библиотеки (в том числе FFmpeg — LGPL-2.1, libgfortran — GPL с исключением для программ), их лицензии —
+   в `LICENSE-3RD-PARTY.txt` внутри пакета. Отдельно не проверялись: инструмент не распространяется.
 
 ## Файлы в репозитории
 | Файлы | Лицензия | Где проверено |
 |---|---|---|
 | `tessdata/*.traineddata` | Apache-2.0 | `tessdata/LICENSE`, `tessdata/README_tessdata.txt` (источник — tesseract-ocr/tessdata_fast) |
+| модели `tessdata_best` (rus, kaz, eng; в репозитории их нет — `ntd_check.py --download-tessdata best` скачивает их в `C:\ai\models\tessdata_best`) | Apache-2.0 | файл `LICENSE` выпуска 4.1.0 tesseract-ocr/tessdata_best (скачивается вместе с моделями) |
 | остальные файлы | AGPL v3 | `LICENSE` |

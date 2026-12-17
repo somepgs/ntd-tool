@@ -1,0 +1,6 @@
+# Только для инструмента сравнения OCR tools/compare_ocr.py (спецификация 03, 03.4): варианты с RapidOCR.
+# В программу не входит, пользователю не нужно (решение владельца 16.12.2026, спецификация 03).
+# Ставится НЕ этот файл, а requirements-compare-ocr.txt (точные версии и отпечатки) — его составляет
+#     python tests/update_requirements.py
+# Версии общих библиотек (numpy, Pillow, onnxruntime) — ровно как у программы (requirements.txt).
+rapidocr>=3.10,<4           # поиск строк на странице (модель PP-OCRv6 det в пакете) и RapidOCR целиком
