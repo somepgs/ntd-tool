@@ -37,6 +37,11 @@ def _fake_models(folder: Path, *langs) -> Path:
     return folder
 
 
+def test_best_models_are_the_default():
+    """Решение владельца 17.12.2026 по сравнению OCR (ADR 0016): по умолчанию — модели best, fast — запасной."""
+    assert ntd_common.OCR_MODELS_DEFAULT == "best"
+
+
 def test_models_setting(tmp_path):
     st = load_settings(_config(tmp_path, "models = best", f"tessdata_best = {tmp_path / 'best'}"))
     assert st.ocr_models == "best" and st.tessdata_best_cfg == str(tmp_path / "best")
