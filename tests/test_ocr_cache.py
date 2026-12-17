@@ -124,7 +124,7 @@ def test_cache_folder_setting_and_default(tmp_path, monkeypatch):
     cfg = write_config(tmp_path / "config.ini", tmp_path, tmp_path)
     assert ntd_cache.cache_dir(load_settings(cfg)) == tmp_path / "ocr_cache"
     for value, want in (("", tmp_path / "local" / "ntd-tool" / "ocr_cache"), ("no", None)):
-        text = re.sub(r"(?m)^cache = .*$", f"cache = {value}", cfg.read_text(encoding="utf-8"))
+        text = re.sub(r"(?m)^cache = .*$", lambda _: f"cache = {value}", cfg.read_text(encoding="utf-8"))
         cfg.write_text(text, encoding="utf-8")
         assert ntd_cache.cache_dir(load_settings(cfg)) == want
     assert load_settings(ROOT / "config.example.ini").ocr_cache_cfg == ""
@@ -171,7 +171,7 @@ def test_ocr_all_recognizes_again_and_unavailable_cache_does_not_stop_indexing(l
     assert re.search(r"OCR: взято из кэша — 0, распознано — [1-9]", again), again
     blocker = tmp_path / "файл вместо папки"
     blocker.write_text("x", encoding="utf-8")
-    cfg.write_text(re.sub(r"(?m)^cache = .*$", f"cache = {blocker}", cfg.read_text(encoding="utf-8")),
+    cfg.write_text(re.sub(r"(?m)^cache = .*$", lambda _: f"cache = {blocker}", cfg.read_text(encoding="utf-8")),
                    encoding="utf-8")
     rc, third = run_tool("ntd_index.py", "--config", cfg, "--force")
     assert rc == 0, third
