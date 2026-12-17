@@ -367,3 +367,143 @@ def test_rules_removal_survives_a_tiny_picture():
     pix.clear_with(0)
     out = ntd_index._without_rules(pix)
     assert (out.width, out.height) == (2, 36)
+
+
+# ---------------------------------------------------------------------------
+# 03.5. Нераспознанные страницы видны в «Не прочитаны»
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def mixed(tmp_path_factory):
+    """Стр. 1 — текст, стр. 2 — скан текста, стр. 3 — скан пустого листа, стр. 4 — скан чертежа."""
+    root = tmp_path_factory.mktemp("mixed")
+    src = root / "исходник.pdf"
+    m.story_pdf(m.blocks_html(LAYER_BLOCKS), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
+    lib = root / "library"
+    lib.mkdir()
+    m.build_partly_scanned_pdf(src, lib / "ТЕСТ сканы вперемешку.pdf")
+    return {"root": root, "library": lib, "pdf": lib / "ТЕСТ сканы вперемешку.pdf"}
+
+
+@needs_ocr
+def test_pages_without_recognized_text_are_listed(mixed):
+    """OCR не дал текста (пустой лист, чертёж) — страницы с причиной и советом; документ ищется по остальным."""
+    res = ntd_index.extract_pdf(mixed["pdf"], _ocr_opts())
+    assert res["unread_pages"] == ("стр. 3–4: " + ntd_index.PAGE_NO_TEXT + "; остальные страницы — в поиске")
+    text = "\n".join(c["text"] for c in res["chunks"])
+    assert "Мойку колёс самосвалов" in text and {c["kind"] for c in res["chunks"]} == {"text", "ocr"}
+
+
+def test_scan_pages_without_ocr_are_listed_with_advice(mixed):
+    res = ntd_index.extract_pdf(mixed["pdf"], ntd_index.ExtractOptions(ocr=False, no_ocr_why="OCR выключен — включите"))
+    assert res["unread_pages"] == "стр. 2–4: OCR выключен — включите; остальные страницы — в поиске"
+    assert ntd_index.ExtractOptions().no_ocr_why == ntd_index.NO_OCR_WHY
+    assert "README" in ntd_index.NO_OCR_WHY and "Пересоздать индекс" in ntd_index.NO_OCR_WHY
+
+
+@needs_ocr
+def test_ocr_error_on_a_page_is_listed(mixed, monkeypatch):
+    real = ntd_index.ocr_page
+
+    def fail_on_scan_of_text(page, opts):
+        if page.number == 1:
+            raise RuntimeError("сбой Tesseract")
+        return real(page, opts)
+    monkeypatch.setattr(ntd_index, "ocr_page", fail_on_scan_of_text)
+    res = ntd_index.extract_pdf(mixed["pdf"], _ocr_opts())
+    assert res["unread_pages"].startswith("стр. 2: " + ntd_index.PAGE_OCR_ERROR + "; стр. 3–4: ")
+
+
+@needs_ocr
+def test_all_pages_unread_says_nothing_about_other_pages(scans):
+    """Скан целиком без OCR: «остальных страниц» нет."""
+    res = ntd_index.extract_pdf(scans["image_only"], ntd_index.ExtractOptions(ocr=False))
+    assert res["unread_pages"] == "стр. 1: " + ntd_index.NO_OCR_WHY
+    assert ntd_index.extract_pdf(scans["image_only"], _ocr_opts())["unread_pages"] == ""
+    assert ntd_index.extract_pdf(scans["layer"], ntd_index.ExtractOptions(ocr=False))["unread_pages"] == ""
+
+
+def test_unread_pages_in_index_documents_list_and_window(mixed, tmp_path):
+    """Индекс: документ в поиске и в «Не прочитаны» (вид «pages»); прочитан заново — запись обновлена; файла
+    больше нет — записи нет."""
+    import shutil
+
+    from conftest import run_tool, write_config
+    from ntd_common import connect_db, load_settings
+    from ntd_formats import UNREAD_PAGES, unread_files
+    lib = tmp_path / "library"
+    shutil.copytree(mixed["library"], lib)
+    cfg = write_config(tmp_path / "config.ini", lib, tmp_path, ocr=False)
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    assert "не распознаны стр.: 2–4" in out
+    st = load_settings(cfg)
+    con = connect_db(st)
+    try:
+        (x,) = unread_files(con, st.library)
+        assert (x["name"], x["kind"]) == ("ТЕСТ сканы вперемешку.pdf", UNREAD_PAGES)
+        assert x["reason"].startswith("стр. 2–4: OCR выключен — включите его в config.ini ([ocr] enabled = yes)")
+        assert con.execute("SELECT COUNT(*) FROM docs").fetchone()[0] == 1
+    finally:
+        con.close()
+    if (TESSDATA / "rus.traineddata").exists():
+        write_config(cfg, lib, tmp_path)
+        rc, out = run_tool("ntd_index.py", "--config", cfg, "--force")
+        assert rc == 0, out
+        con = connect_db(st)
+        try:
+            (x,) = unread_files(con, st.library)
+            assert x["reason"].startswith("стр. 3–4: текст не распознан")
+        finally:
+            con.close()
+    (lib / "ТЕСТ сканы вперемешку.pdf").unlink()
+    (lib / "другой.txt").write_text("Текст другого документа.", encoding="utf-8")
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0, out
+    con = connect_db(st)
+    try:
+        assert unread_files(con, st.library) == []
+    finally:
+        con.close()
+
+
+@needs_ocr
+def test_short_or_numeric_scan_pages_are_not_listed(tmp_path):
+    """Титульный лист и таблица из одних чисел распознаны — это не «текст не распознан»."""
+    src = tmp_path / "исходник.pdf"
+    m.story_pdf("<p style='font-size:20pt'><b>ПРИКАЗ №125 от 12.03.2020</b></p>"
+                "<table><tr><td>0,51</td><td>12,5</td><td>1:100</td></tr>"
+                "<tr><td>0,75</td><td>18,0</td><td>1:200</td></tr></table>", header="").save(src)
+    m.build_scan_pdf(src, tmp_path / "скан.pdf", pages=1)
+    res = ntd_index.extract_pdf(tmp_path / "скан.pdf", _ocr_opts())
+    assert res["page_stats"][0]["ocr"] == "скан" and res["unread_pages"] == ""
+
+
+def test_unread_pages_reasons_from_index_settings(mixed, tmp_path, monkeypatch, capsys):
+    """Причина — по тому, почему нет OCR: ключ --no-ocr, нет файлов языков; файл стал битым — он один раз
+    в «Не прочитаны» (как не открывшийся)."""
+    import shutil
+
+    from conftest import write_config
+    from ntd_common import OcrPlan, connect_db, load_settings
+    from ntd_formats import unread_files
+    lib = tmp_path / "library"
+    shutil.copytree(mixed["library"], lib)
+    cfg = write_config(tmp_path / "config.ini", lib, tmp_path)
+    st = load_settings(cfg)
+
+    def reasons():
+        con = connect_db(st)
+        try:
+            return [(x["kind"], x["reason"]) for x in unread_files(con, st.library)]
+        finally:
+            con.close()
+    assert ntd_index.main(["--config", str(cfg), "--no-ocr"]) == 0
+    assert reasons() == [("pages", "стр. 2–4: " + ntd_index.OCR_KEY_WHY + "; остальные страницы — в поиске")]
+    monkeypatch.setattr(ntd_index, "ocr_plan", lambda st: OcrPlan(False, "", None, "нет файлов языков"))
+    assert ntd_index.main(["--config", str(cfg), "--force"]) == 0
+    assert reasons() == [("pages", "стр. 2–4: " + ntd_index.NO_LANGS_WHY + "; остальные страницы — в поиске")]
+    assert "--download-tessdata fast" in ntd_index.NO_LANGS_WHY and "README, «Установка», шаг 4" in ntd_index.NO_LANGS_WHY
+    (lib / "ТЕСТ сканы вперемешку.pdf").write_bytes(b"%PDF-1.4 broken")
+    assert ntd_index.main(["--config", str(cfg)]) == 2
+    assert [k for k, _r in reasons()] == ["error"]
+    capsys.readouterr()

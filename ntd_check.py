@@ -315,6 +315,14 @@ def main(argv=None) -> int:
     plan = ocr_plan(st)
     on, use, tessdata, note = plan.on, plan.langs, plan.tessdata, plan.note
     print(f"{OK if on and not plan.warn else WARN} {note}")
+    from ntd_cache import cache_dir, cache_info
+    folder = cache_dir(st)
+    if folder is None:
+        print(f"{OK} кэш распознанного: выключен ([ocr] cache = no) — сканы распознаются при каждой индексации")
+    else:
+        n, size = cache_info(folder)
+        print(f"{OK} кэш распознанного: {folder} — страниц и картинок: {n}, {size / 1e6:.1f} МБ "
+              "(папку можно удалить — всё распознается заново)")
     if on:
         try:
             res, text = ocr_selftest(use, tessdata)
@@ -323,7 +331,7 @@ def main(argv=None) -> int:
             print(f"{BAD} пробное распознавание не удалось: {e}")
             problems += 1
     else:
-        print("    → без OCR сканы и картинки-вставки не попадут в поиск. Как включить — README, раздел «OCR».")
+        print("    → без OCR сканы и картинки-вставки не попадут в поиск. Включить: config.ini, [ocr] enabled = yes.")
         print("      Файлы языков идут в комплекте в папке tessdata; скачать заново: python ntd_check.py --download-tessdata fast")
 
     print("\n7. Индекс и реестр")

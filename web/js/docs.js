@@ -48,7 +48,8 @@ export async function renderDocs(keepFilter = "") {
   }
 }
 
-// Файлы, которые программа не прочитала (не открылись или формат не читается), — с причиной и советом.
+// Файлы, которые программа не прочитала (не открылись или формат не читается), и документы с нераспознанными
+// страницами-сканами (спецификация 03, 03.5) — с причиной и советом.
 function drawUnread(filter) {
   const box = $("#dunread");
   if (!box) return;
@@ -59,7 +60,8 @@ function drawUnread(filter) {
   if (!all.length) { box.innerHTML = ""; return; }
   const open = box.querySelector("details") ? box.querySelector("details").open : true;
   box.innerHTML = `<details class="unread"${open ? " open" : ""}><summary>Не прочитаны (${all.length})` +
-    `<span class="u-hint">— этих файлов нет в поиске</span></summary>` +
+    `<span class="u-hint">— ${all.some((x) => x.kind === "pages")
+      ? "этих файлов или страниц нет в поиске" : "этих файлов нет в поиске"}</span></summary>` +
     (list.length ? `<table class="reg u-list"><tbody>${list.map((x) => `<tr>
       <td><span class="d-name">${esc(x.name)}</span>${x.relpath !== x.name ? `<span class="d-path">${esc(x.relpath)}</span>` : ""}</td>
       <td class="u-why">${esc(x.reason)}</td></tr>`).join("")}</tbody></table>`

@@ -99,6 +99,7 @@ class Settings:
     ocr_scan_text_layer: str = "keep"   # скан с текстовым слоем: keep — брать слой, reocr — свой OCR (03.2)
     ocr_models: str = OCR_MODELS_DEFAULT  # модели Tesseract: fast — в комплекте, best — точнее (03.4, ADR 0016)
     tessdata_best_cfg: str = ""          # папка моделей best; пусто — C:\ai\models\tessdata_best, tessdata_best рядом
+    ocr_cache_cfg: str = ""              # папка кэша распознанного; пусто — %LOCALAPPDATA%\ntd-tool\ocr_cache, no — без (03.6)
     web_port: int = 8765
     web_app_window: bool = True
     library_raw: list = field(default_factory=list)   # папки библиотеки, как записаны в config.ini
@@ -195,6 +196,7 @@ def load_settings(config_path=None) -> Settings:
         ocr_scan_text_layer="reocr" if g("ocr", "scan_text_layer", "keep").strip().lower() == "reocr" else "keep",
         ocr_models=_ocr_models(g("ocr", "models", OCR_MODELS_DEFAULT)),
         tessdata_best_cfg=g("ocr", "tessdata_best", ""),
+        ocr_cache_cfg=g("ocr", "cache", ""),
         tables_enabled=gb("index", "tables", True),
         max_results=max(5, gi("search", "max_results", 50)),
         report_images=max(0, gi("search", "report_images", 20)),
@@ -292,7 +294,7 @@ def ocr_plan(st: Settings) -> OcrPlan:
     td, langs = find_tessdata(st)
     if not td:
         return OcrPlan(False, "", None, ("не найдены файлы языков Tesseract (*.traineddata) — "
-                                         "OCR сканов не выполняется (см. README, раздел «OCR»)"))
+                                         "OCR сканов не выполняется; скачать: python ntd_check.py --download-tessdata fast"))
     have = [x for x in want if x in langs]
     missing = [x for x in want if x not in langs]
     if not have:

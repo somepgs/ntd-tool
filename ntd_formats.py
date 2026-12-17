@@ -50,6 +50,7 @@ SIMILAR = {
 }
 UNREAD_FORMAT = "format"       # вид записи в таблице unread: похожий формат, который программа не читает
 UNREAD_PROGRAM = "program"     # вид записи в таблице unread: на компьютере нет нужной программы или библиотеки
+UNREAD_PAGES = "pages"         # вид записи в таблице unread: документ в поиске, но страницы-сканы не распознаны (03.5)
 
 
 class NeedProgram(NtdError):
@@ -118,8 +119,9 @@ def _rel(path: str, library) -> tuple:
 
 def unread_files(con, library=None) -> list:
     """
-    Список «Не прочитаны» (спецификация 12): файлы, которые не открылись (таблица failed), и файлы, которые
-    программа не читает (таблица unread). [{name, relpath, root, path, reason, kind}] по пути в библиотеке.
+    Список «Не прочитаны» (спецификация 12): файлы, которые не открылись (таблица failed), файлы, которые
+    программа не читает, и документы с нераспознанными страницами-сканами (таблица unread, спецификация 03, 03.5).
+    [{name, relpath, root, path, reason, kind}] по пути в библиотеке.
     """
     out = [{"path": r["path"], "reason": r["error"] or "", "kind": "error"}
            for r in con.execute("SELECT path, error FROM failed")]

@@ -21,8 +21,8 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 
 from conftest import run_tool, write_config  # noqa: E402
 from etalon_synthetic import write_etalon  # noqa: E402
-from make_test_docs import (blocks_html, build_djvu, build_library, build_scan_layer_pdf,  # noqa: E402
-                            build_scan_pdf, djvulibre_tools, story_pdf)
+from make_test_docs import (blocks_html, build_djvu, build_library, build_partly_scanned_pdf,  # noqa: E402
+                            build_scan_layer_pdf, build_scan_pdf, djvulibre_tools, story_pdf)
 from test_web import start_server, stop_server  # noqa: E402
 
 PAGES = [  # (имя файла, адрес внутри окна, ширина окна)
@@ -100,6 +100,7 @@ def main() -> int:
     src = tmp / "исходник скана.pdf"
     story_pdf(blocks_html(LAYER_BLOCKS), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
     build_scan_layer_pdf(src, lib["library"] / "ТЕСТ слой сканера.pdf")
+    build_partly_scanned_pdf(src, lib["library"] / "ТЕСТ сканы вперемешку.pdf")   # «Не прочитаны»: страницы (03.5)
     story_pdf(TABLE_SCAN_HTML, header="ТЕСТ 9.99-996-2026 (тестовый скан с таблицей)").save(src)
     build_scan_pdf(src, lib["library"] / "ТЕСТ скан с таблицей.pdf", pages=1)
     if djvulibre_tools():                               # DjVu с текстовым слоем (спецификация 12, раздел Г)
