@@ -18,7 +18,7 @@ import ntd_formats
 import ntd_index
 from ntd_common import NtdError, connect_db, load_settings, pdf_file
 from ntd_formats import (BAD_DJVULIBRE, DJVU_INDIRECT, DJVU_PAGES_SKIPPED, DJVU_SOURCE, NO_DJVULIBRE, NOT_DJVU,
-                         UNREAD_PROGRAM, NeedProgram, djvu_kind, find_djvulibre, parse_djvutxt, unread_files)
+                         UNREAD_PAGES, UNREAD_PROGRAM, NeedProgram, djvu_kind, find_djvulibre, parse_djvutxt, unread_files)
 from ntd_search import SearchRequest, build_html, search
 
 REAL = mtd.djvulibre_tools()
@@ -172,7 +172,9 @@ def test_djvu_waits_for_djvulibre_and_is_read_when_it_appears(tmp_path, fake_djv
     assert ntd_index.main(["--config", str(cfg)]) == 0                # обычное обновление, не «Пересоздать»
     con = connect_db(st)
     try:
-        assert unread_files(con, st.library) == []
+        # DjVu прочитан; в «Не прочитаны» осталась только его страница-скан без OCR (спецификация 03, 03.5)
+        (x,) = unread_files(con, st.library)
+        assert x["kind"] == UNREAD_PAGES and x["reason"].startswith("стр. 2: OCR выключен")
         assert con.execute("SELECT pages FROM docs").fetchone()[0] == 3
     finally:
         con.close()

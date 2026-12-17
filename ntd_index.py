@@ -48,7 +48,7 @@ from ntd_common import (LAYER_TABLE_NOTE, OCR_TABLE_NOTE, NtdError, connect_db, 
                         load_settings, new_index_path, pdf_file,
                         now_human, ocr_plan, safe_filename, setup_console, stem_text, SWAP_WAIT, swap_mark_path,
                         text_lang, vocab_words)
-from ntd_formats import (COPIES_DIR, DJVU_EXTS, DOC_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PROGRAM,
+from ntd_formats import (COPIES_DIR, DJVU_EXTS, DOC_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PAGES, UNREAD_PROGRAM,
                          NeedProgram, close_word, copies_dir, extract_djvu, extract_doc, extract_excel,
                          similar_reason)
 from ntd_measures import find_measures
@@ -101,6 +101,21 @@ class ExtractOptions:
     page_is_scan: bool = False  # PDF-копия DjVu: каждая страница — картинка во всю страницу (спецификация 12)
     scan_layer: str = "keep"    # скан с текстовым слоем: keep — брать слой, reocr — распознать заново (03.2)
     strip_rules: bool = True    # страница-скан: убрать рамки таблиц перед OCR (03.3; сравнение OCR 03.4 — ADR 0016)
+    no_ocr_why: str = ""        # почему скан не распознан без OCR и что делать — для «Не прочитаны» (03.5)
+
+    def __post_init__(self):
+        self.no_ocr_why = self.no_ocr_why or NO_OCR_WHY
+
+
+# Нераспознанные страницы-сканы — в «Не прочитаны» с причиной и советом (спецификация 03, 03.5)
+NO_OCR_WHY = ("скан не распознан: OCR выключен или нет файлов языков — включите OCR в config.ini ([ocr] enabled = yes) "
+              "или положите файлы языков в папку tessdata (README, раздел «OCR»), затем «Пересоздать индекс»")
+OCR_OFF_WHY = "OCR выключен — включите его в config.ini ([ocr] enabled = yes), затем «Пересоздать индекс»"
+OCR_KEY_WHY = "OCR выключен ключом --no-ocr — проиндексируйте без этого ключа"
+NO_LANGS_WHY = ("скан не распознан: нет файлов языков Tesseract — положите их в папку tessdata (README, раздел «OCR»), "
+                "затем «Пересоздать индекс»")
+PAGE_NO_TEXT = "текст не распознан (возможно, пустой лист, рисунок или чертёж) — смотреть оригинал"
+PAGE_OCR_ERROR = "ошибка распознавания — смотреть оригинал; повторить: «Пересоздать индекс»"
 
 
 class Line:
@@ -564,6 +579,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
         n = len(doc)
         # Проход 1: текст каждой страницы; страницы-сканы и «битый» текст — OCR целиком
         pages, no_ocr_scans = [], []
+        unread = {}                         # причина → страницы-сканы без распознанного текста (03.5)
         for pno, page in enumerate(doc, 1):
             if progress:
                 progress(pno, n)
@@ -592,6 +608,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 full = "скан с текстовым слоем: распознан заново (настройка scan_text_layer)"
             if full and not opts.ocr:
                 no_ocr_scans.append(pno)
+                unread.setdefault(opts.no_ocr_why, []).append(pno)
                 full = ""
             ocr_tables = []
             if full:
@@ -599,8 +616,13 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                     (lines, ocr_tables, note), imgs = ocr_page(page, opts), []
                     if note:
                         warnings.append(f"стр. {pno}: {note}")
+                    seen = "\n".join([l.text for l in lines] + [" ".join(c for r in t["rows"] for c in r)
+                                                                for t in ocr_tables])
+                    if not ocr_text_is_meaningful(seen):
+                        unread.setdefault(PAGE_NO_TEXT, []).append(pno)
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
+                    unread.setdefault(PAGE_OCR_ERROR, []).append(pno)
                     full = ""
             if (opts.page_is_scan or layer) and not full and chars >= 25:
                 # PDF-копия DjVu и скан с текстовым слоем: картинка во всю страницу под слоем — сама страница,
@@ -681,8 +703,20 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
         if no_ocr_scans:
             warnings.append("страницы-сканы без OCR (нет файлов языков или OCR выключен): "
                             + _ranges(no_ocr_scans))
+        if PAGE_NO_TEXT in unread:
+            warnings.append(f"стр. {_ranges(unread[PAGE_NO_TEXT])}: {PAGE_NO_TEXT}")
     return {"pages": n, "chunks": b.result(), "page_stats": page_stats, "images": images_out,
-            "tables": tables_out, "warnings": warnings, "first_text": first_text}
+            "tables": tables_out, "warnings": warnings, "first_text": first_text,
+            "unread_pages": unread_pages_text(unread, n)}
+
+
+def unread_pages_text(unread: dict, n: int) -> str:
+    """Строка для «Не прочитаны»: «стр. 3–4: причина — совет; остальные страницы — в поиске» (03.5)."""
+    if not unread:
+        return ""
+    groups = sorted(unread.items(), key=lambda kv: min(kv[1]))
+    text = "; ".join(f"стр. {_ranges(pages)}: {why}" for why, pages in groups)
+    return text + ("; остальные страницы — в поиске" if sum(len(p) for _w, p in groups) < n else "")
 
 
 # ---------------------------------------------------------------------------
@@ -1101,10 +1135,12 @@ def main(argv=None) -> int:
         ocr_on, ocr_note = False, "OCR выключен ключом --no-ocr"
     if args.ocr_all and not ocr_on:
         raise NtdError("--ocr-all невозможен: OCR недоступен (" + ocr_note + ")")
+    no_ocr_why = (OCR_KEY_WHY if args.no_ocr else OCR_OFF_WHY if not st.ocr_enabled
+                  else NO_LANGS_WHY if not ocr_on else "")
     opts = ExtractOptions(ocr=ocr_on, langs=langs or "eng", tessdata=tessdata, dpi=st.ocr_dpi,
                           ocr_bad=st.ocr_bad_text_layer, tables=st.tables_enabled and not args.no_tables,
                           ocr_all=args.ocr_all, djvulibre=st.djvulibre, copies=str(copies_dir(st)),
-                          word_timeout=st.word_timeout, scan_layer=st.ocr_scan_text_layer)
+                          word_timeout=st.word_timeout, scan_layer=st.ocr_scan_text_layer, no_ocr_why=no_ocr_why)
 
     # --force без --only пересоздаёт индекс целиком — в новом файле, поиск до конца идёт по прежнему
     # (спецификация 08); --force с --only — переиндексирует только выбранные файлы
@@ -1158,7 +1194,8 @@ def main(argv=None) -> int:
         con.executemany("DELETE FROM failed WHERE path=?", [(f["path"],) for k, f in failed.items() if k not in present])
         con.execute("DELETE FROM unread WHERE kind=?", (UNREAD_FORMAT,))
         con.executemany("DELETE FROM unread WHERE path=?",
-                        [(r[0],) for r in con.execute("SELECT path FROM unread WHERE kind=?", (UNREAD_PROGRAM,))
+                        [(r[0],) for r in con.execute("SELECT path FROM unread WHERE kind IN (?, ?)",
+                                                      (UNREAD_PROGRAM, UNREAD_PAGES))
                          if path_key(r[0]) not in present])
         con.commit()
     n_similar = record_similar(con, similar)
@@ -1199,6 +1236,9 @@ def main(argv=None) -> int:
             for fp in {str(path), old_failed["path"] if old_failed else str(path)}:
                 con.execute("DELETE FROM failed WHERE path=?", (fp,))
             con.execute("DELETE FROM unread WHERE path=?", (str(path),))
+            if res.get("unread_pages"):          # документ в поиске, но страницы-сканы не распознаны (03.5)
+                con.execute("INSERT INTO unread(path, size, mtime, reason, kind, at) VALUES(?,?,?,?,?,?)",
+                            (str(path), size, mtime, res["unread_pages"], UNREAD_PAGES, now_human()))
             clear_mark(con)
             con.commit()
             xlsx = tables_xlsx_path(st, root, path)
@@ -1221,6 +1261,10 @@ def main(argv=None) -> int:
                 parts.append(f"текстовый слой скана стр.: {_ranges(layer_pages)}")
             if no_text:
                 parts.append(f"картинок без текста {no_text}")
+            if res.get("unread_pages"):
+                parts.append("не распознаны стр.: " + res["unread_pages"].split(":")[0].removeprefix("стр. ")
+                             + (" и др. — «Не прочитаны»" if res["unread_pages"].count("стр. ") > 1
+                                else " — «Не прочитаны»"))
             if res["pages"] >= 30:
                 print("\r" + " " * 40 + "\r", end="")      # стереть строку «страница N/M»
             print("    " + ", ".join(parts) + f" — {time.time() - t0:.1f} с")
@@ -1255,6 +1299,7 @@ def main(argv=None) -> int:
                 log.append(f"{path}\n    ОШИБКА:\n{traceback.format_exc()}")
             con.execute("INSERT OR REPLACE INTO failed(path, size, mtime, error, at) VALUES(?,?,?,?,?)",
                         (str(path), size, mtime, str(e), now_human()))
+            con.execute("DELETE FROM unread WHERE path=? AND kind=?", (str(path), UNREAD_PAGES))
             clear_mark(con)
             con.commit()
 

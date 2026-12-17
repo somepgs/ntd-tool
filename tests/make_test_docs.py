@@ -186,6 +186,30 @@ def build_scan_pdf(src: Path, path: Path, pages: int = 3, dpi: int = 200) -> Non
     out.save(path)
 
 
+def build_partly_scanned_pdf(src: Path, path: Path, dpi: int = 200) -> None:
+    """Документ, где сканы вперемешку с текстом (спецификация 03, 03.5): стр. 1 — текст, стр. 2 — скан текста,
+    стр. 3 — скан пустого листа (OCR не даст текста), стр. 4 — скан чертежа (линии без слов)."""
+    s = pymupdf.open(src)
+    out = pymupdf.open()
+    out.insert_pdf(s, from_page=0, to_page=0)
+    page = s[0]
+    w, h = page.rect.width, page.rect.height
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+    out.new_page(width=w, height=h).insert_image(pymupdf.Rect(0, 0, w, h), stream=pix.tobytes("jpg", jpg_quality=75))
+    blank = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, int(w * dpi / 72), int(h * dpi / 72)), False)
+    blank.clear_with(255)
+    out.new_page(width=w, height=h).insert_image(pymupdf.Rect(0, 0, w, h), stream=blank.tobytes("png"))
+    drawing = pymupdf.open()
+    dp = drawing.new_page(width=w, height=h)
+    for i in range(12):                                         # «чертёж»: рамка, оси и окружности
+        dp.draw_rect(pymupdf.Rect(40 + i * 10, 60 + i * 12, w - 40 - i * 10, h - 60 - i * 12), width=1.5)
+        dp.draw_circle(pymupdf.Point(w / 2, h / 2), 20 + i * 9, width=1)
+    dp.draw_line(pymupdf.Point(20, h / 2), pymupdf.Point(w - 20, h / 2), width=2)
+    dpix = dp.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+    out.new_page(width=w, height=h).insert_image(pymupdf.Rect(0, 0, w, h), stream=dpix.tobytes("jpg", jpg_quality=75))
+    out.save(path)
+
+
 def build_scan_layer_pdf(src: Path, path: Path, dpi: int = 150, layer_src: Path | None = None) -> None:
     """Скан с текстовым слоем, как у программ сканирования (NAPS2 и др.): картинка страницы во весь лист,
     под ней тот же текст невидимым (режим вывода 3) — по местам строк исходного PDF. layer_src — взять слой
