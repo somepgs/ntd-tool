@@ -194,6 +194,12 @@ checked = "выверено вручную"
     for part in ("Сканы (правильный текст", "Синтетические сканы", "Трудные участки", "Первая строка",
                  "выверено вручную", "fast:rus+eng:300:рамки", "Не измерены"):
         assert part in html, part
+    try:                                    # Pillow — только из tools/requirements-compare-ocr.txt
+        import PIL  # noqa: F401
+        assert "<h3>Синтетический <small>(synthetic" in html
+    except ImportError:
+        assert "Синтетический скан «Синтетический» не измеряется: нет библиотеки Pillow" in out
+        assert "Синтетический — нет библиотеки Pillow" in html
     assert "data:image/png;base64," in html                               # картинка участка
     assert "Склады" in html and "нефтепродуктов" in html
 

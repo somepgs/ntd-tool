@@ -14,7 +14,7 @@ tools/compare_ocr.py — сравнение вариантов OCR на скан
 Вариант — «модели:языки:dpi[:рамки]»: модели fast (папка tessdata программы) или best (tessdata_best);
 «рамки» — не убирать рамки таблиц перед OCR (программа убирает, 03.3). «rapid+best:rus+kaz+eng:300» — строки
 на странице ищет модель RapidOCR, читает их Tesseract; «rapidocr:cyrillic» — RapidOCR целиком (модели PP-OCRv5,
-скачивает сам RapidOCR). Для вариантов RapidOCR нужен отдельный набор библиотек:
+скачивает сам RapidOCR). Для вариантов RapidOCR и синтетических сканов (нужна Pillow) — отдельный набор библиотек:
     python -m pip install --require-hashes -r tools/requirements-compare-ocr.txt
 
 Набор — файл TOML (пути — абсолютные или от папки набора):
@@ -280,6 +280,14 @@ QUALITY = {   # синтетический скан: dpi сканера, нак�
 }
 
 
+def has_pillow() -> bool:
+    try:
+        import PIL  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def synthetic_scan(page, seed: int, quality: str = "обычный"):
     """Страница текстового PDF → «скан»: серая картинка с небольшим наклоном, шумом и сжатием JPEG, как у сканера.
     Возвращает (документ с одной страницей-картинкой, правильный текст страницы)."""
@@ -382,10 +390,16 @@ def run(set_path: Path, variants: list, out_dir: Path, log=print, jobs: int = 1)
         return str(q if q.is_absolute() else base / q)
 
     live = [v for v in variants if not v.skip]
-    samples = []
+    samples, not_measured = [], []
+    pillow = has_pillow()
     for s in data.get("sample", []):
         f = path_of(s["file"])
         synthetic = "" if not s.get("synthetic") else (s.get("quality") or "обычный")
+        if synthetic and not pillow:
+            why = "нет библиотеки Pillow (tools/requirements-compare-ocr.txt)"
+            not_measured.append((s.get("name", Path(f).stem), why))
+            log(f"Синтетический скан «{s.get('name', Path(f).stem)}» не измеряется: {why}")
+            continue
         with pymupdf.open(f) as doc:
             samples.append((s, f, synthetic, parse_pages(s.get("pages"), len(doc))))
     regions = [(r, path_of(r["file"])) for r in data.get("region", [])]
@@ -440,7 +454,7 @@ def run(set_path: Path, variants: list, out_dir: Path, log=print, jobs: int = 1)
             it.texts[v.name] = text
             it.scores[v.name] = score_text(text, set(words(r["truth"])), r["truth"])
         items.append(it)
-    report = write_report(items, variants, out_dir, set_path)
+    report = write_report(items, variants, out_dir, set_path, not_measured)
     return items, report
 
 
@@ -502,16 +516,16 @@ def _marked(text: str, vocab: set) -> str:
     return "".join(out)
 
 
-def write_report(items, variants, out_dir: Path, set_path: Path) -> Path:
+def write_report(items, variants, out_dir: Path, set_path: Path, not_measured=()) -> Path:
     head = ["Вариант", "доля верных слов", "доля найденных слов", "CER", "с/стр."]
     parts = ["<div class='note'>Доля верных слов — сколько распознанных слов есть в правильном тексте; доля "
              "найденных слов и CER (доля ошибочных символов, меньше — лучше) — только там, где правильный текст той "
              "же страницы или участка. Время — в этом компьютере; лучшее значение — зелёным. Распознанный текст "
              "— сверять с оригиналом.</div>"]
-    skipped = [v for v in variants if v.skip]
+    skipped = [(v.name, v.skip) for v in variants if v.skip] + list(not_measured)
     if skipped:
-        parts.append("<p><b>Не измерены:</b> " + "; ".join(f"{html.escape(v.name)} — {html.escape(v.skip)}"
-                                                              for v in skipped) + "</p>")
+        parts.append("<p><b>Не измерены:</b> " + "; ".join(f"{html.escape(n)} — {html.escape(why)}"
+                                                              for n, why in skipped) + "</p>")
     for title, kinds in (("Все страницы и участки", {"sample", "synthetic", "region"}),
                          ("Сканы (правильный текст — документ целиком)", {"sample"}),
                          ("Синтетические сканы (правильный текст — та же страница)", {"synthetic"}),
