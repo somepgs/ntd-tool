@@ -46,6 +46,7 @@ def write_config(path: Path, library, work: Path, ocr: bool = True) -> Path:
         "\n[ocr]\n"
         f"enabled = {'yes' if ocr else 'no'}\n"
         "languages = rus+kaz+eng\n"
+        f"cache = {work / 'ocr_cache'}\n"                # кэш распознанного — тоже во временной папке (03.6)
         "\n[search]\n"
         "open_report = no\n",
         encoding="utf-8")

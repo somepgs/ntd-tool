@@ -51,6 +51,7 @@ from ntd_common import (LAYER_TABLE_NOTE, OCR_TABLE_NOTE, NtdError, connect_db, 
 from ntd_formats import (COPIES_DIR, DJVU_EXTS, DOC_EXTS, EXCEL_EXTS, SIMILAR, UNREAD_FORMAT, UNREAD_PAGES, UNREAD_PROGRAM,
                          NeedProgram, close_word, copies_dir, extract_djvu, extract_doc, extract_excel,
                          similar_reason)
+from ntd_cache import open_cache, text_only_pdf, with_image
 from ntd_measures import find_measures
 from ntd_places import assign_places
 from ntd_query import ensure_dictionary, find_definitions, update_proposals
@@ -102,6 +103,7 @@ class ExtractOptions:
     scan_layer: str = "keep"    # скан с текстовым слоем: keep — брать слой, reocr — распознать заново (03.2)
     strip_rules: bool = True    # страница-скан: убрать рамки таблиц перед OCR (03.3; сравнение OCR 03.4 — ADR 0016)
     no_ocr_why: str = ""        # почему скан не распознан без OCR и что делать — для «Не прочитаны» (03.5)
+    ocr_cache: object = None    # кэш распознанного ntd_cache.OcrCache (03.6, ADR 0017); None — без кэша
 
     def __post_init__(self):
         self.no_ocr_why = self.no_ocr_why or NO_OCR_WHY
@@ -497,11 +499,30 @@ def _without_rules(pix):
 
 
 def _ocr_pdf(page, rect, opts: ExtractOptions, strip_rules: bool = False) -> bytes:
-    """Распознанная копия участка страницы (PDF с текстом OCR). strip_rules — убрать линейки перед OCR."""
+    """Распознанная копия участка страницы (PDF с текстом OCR). strip_rules — убрать линейки перед OCR.
+    С кэшем (03.6, ADR 0017): текст той же картинки берётся из кэша, картинка подкладывается под него заново."""
     pix = page.get_pixmap(clip=rect, dpi=opts.dpi)
     if strip_rules:
         pix = _without_rules(pix)
-    return pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
+    cache = opts.ocr_cache
+    key = cache.key(pix) if cache is not None else ""
+    if key:
+        text = cache.get(key)
+        if text is not None:
+            try:
+                data = with_image(text, pix)
+                cache.hits += 1
+                return data
+            except Exception:
+                pass                                # испорченная запись — распознать заново и переписать
+    data = pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
+    if key:
+        cache.misses += 1
+        try:
+            cache.put(key, text_only_pdf(data))
+        except Exception as e:
+            cache.problem = cache.problem or str(e)
+    return data
 
 
 def _ocr_lines(op, rect) -> list:
@@ -1225,8 +1246,12 @@ def main(argv=None) -> int:
         print(f"Файлов в форматах, которые программа не читает (.rtf, .odt, .ods, .xlsb): {n_similar} — список "
               "«Не прочитаны» во вкладке «Документы»")
     print(ocr_note)
+    cache_note = ""
+    if ocr_on and todo:                       # кэш распознанного (спецификация 03, 03.6; ADR 0017)
+        opts.ocr_cache, cache_note = open_cache(st, opts.langs, opts.tessdata)
+        print(cache_note)
     print("Таблицы: " + ("ищутся" if opts.tables else "не ищутся"))
-    log = [f"Индексация {now_human()}", ocr_note, ""]
+    log = [f"Индексация {now_human()}", ocr_note] + ([cache_note] if cache_note else []) + [""]
     t_all, errors, done, stopped = time.time(), [], 0, False
     waiting = []          # нет нужной программы или библиотеки — файл в «Не прочитаны», прочитается, когда появится
 
@@ -1314,6 +1339,16 @@ def main(argv=None) -> int:
             con.commit()
 
     close_word()                                  # свой Word (если запускался для .doc) — закрыть
+    cache = opts.ocr_cache
+    if cache is not None:
+        cache.close()
+        if cache.hits or cache.misses:
+            cache_note = (f"OCR: взято из кэша — {cache.hits}, распознано — {cache.misses} "
+                          "(страницы-сканы и картинки с текстом)")
+            if cache.problem:
+                cache_note += f" (кэш не всё сохранил: {cache.problem})"
+            print(cache_note)
+            log.append(cache_note)
     if done:
         con.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
         con.execute("INSERT INTO chunks_ctx(chunks_ctx) VALUES('optimize')")
