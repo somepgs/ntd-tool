@@ -121,6 +121,13 @@ def windows() -> list:
     return found
 
 
+def log_tail(path: Path, size: int = 3000) -> str:
+    """Конец журнала программы — в отчёт о сбое (что решила программа при запуске)."""
+    if not path.exists():
+        return f"{path.name}: файла нет"
+    return f"{path.name} (конец):\n" + path.read_text(encoding="utf-8", errors="replace")[-size:]
+
+
 def wait_for(cond, seconds: float, what: str, details=None):
     end = time.time() + seconds
     while time.time() < end:
@@ -476,7 +483,7 @@ def test_shortcut_opens_the_edge_window_the_program_ends_after_it_is_closed_and_
         """Двойной щелчок по ярлыку → (номер процесса, порт, окно Edge)."""
         os.startfile(str(lnk))
         info = wait_for(lambda: (lambda d: d if d and d["pid"] not in pids else None)(read_lock(lock)), 90,
-                        "программа не запустилась (нет нового .ntd_web.json)")
+                        "программа не запустилась (нет нового .ntd_web.json)", lambda: log_tail(logf))
         pids.append(info["pid"])
         assert process_name(info["pid"]) == "pythonw.exe"                 # без окна консоли
         with opener.open(f"http://127.0.0.1:{info['port']}/api/ping", timeout=10) as r:
