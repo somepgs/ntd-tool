@@ -159,3 +159,69 @@ def test_rebuilt_index_takes_scans_from_cache(lib, tmp_path):
     assert "OCR: взято из кэша — 4, распознано — 0" in third
     rc, check = run_tool("ntd_check.py", "--config", cfg)
     assert f"кэш распознанного: {tmp_path / 'ocr_cache'} — страниц и картинок: 4," in check
+
+
+def test_ocr_all_recognizes_again_and_unavailable_cache_does_not_stop_indexing(lib, tmp_path):
+    """--ocr-all — «распознать заново»: кэш не читается, только пополняется. Кэш недоступен — индексация идёт."""
+    cfg = write_config(tmp_path / "config.ini", lib["library"], tmp_path)
+    rc, out = run_tool("ntd_index.py", "--config", cfg)
+    assert rc == 0 and "OCR: взято из кэша — 0, распознано — 4" in out, out
+    rc, again = run_tool("ntd_index.py", "--config", cfg, "--only", "с таблицей", "--ocr-all")
+    assert rc == 0, again
+    assert re.search(r"OCR: взято из кэша — 0, распознано — [1-9]", again), again
+    blocker = tmp_path / "файл вместо папки"
+    blocker.write_text("x", encoding="utf-8")
+    cfg.write_text(re.sub(r"(?m)^cache = .*$", f"cache = {blocker}", cfg.read_text(encoding="utf-8")),
+                   encoding="utf-8")
+    rc, third = run_tool("ntd_index.py", "--config", cfg, "--force")
+    assert rc == 0, third
+    assert "Кэш распознанного недоступен" in third and "удалите папку кэша" in third
+    assert "OCR: взято из кэша" not in third and "ОШИБКА" not in third
+
+
+class _FailingCon:
+    """Соединение SQLite, которое падает на выбранной команде, — для проверки обработки ошибок кэша."""
+
+    def __init__(self, fail_on: str):
+        self.fail_on, self.calls, self.closed = fail_on, [], False
+
+    def execute(self, sql, *args):
+        self.calls.append(sql)
+        if self.fail_on in sql:
+            raise sqlite3.OperationalError("database is locked")
+        return self
+
+    def commit(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def test_cache_that_cannot_open_closes_its_connection(tmp_path, monkeypatch):
+    con = _FailingCon("journal_mode")
+    monkeypatch.setattr(ntd_cache.sqlite3, "connect", lambda *a, **kw: con)
+    with pytest.raises(sqlite3.OperationalError):
+        ntd_cache.OcrCache(tmp_path / "кэш", "вариант")
+    assert con.closed                                  # файл кэша не остаётся занятым
+
+
+def test_cache_stops_writing_after_an_error(tmp_path):
+    cache = ntd_cache.OcrCache(tmp_path / "кэш", "вариант")
+    cache.con.close()
+    cache.con = con = _FailingCon("INSERT")
+    cache.put("a", b"x")
+    cache.put("b", b"y")                               # после первой ошибки — не ждать блокировку на каждой странице
+    assert cache.problem == "database is locked"
+    assert sum("INSERT" in c for c in con.calls) == 1
+
+
+def test_models_fingerprint_without_tessdata_folder_and_cache_info_in_any_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("TESSDATA_PREFIX", str(TESSDATA))
+    assert "rus=-" not in ntd_cache.ocr_variant("rus", None, 300)   # модели из TESSDATA_PREFIX — тоже в ключе
+    folder = tmp_path / "кэш #1 %20"                   # знаки, которые в адресе file: значат другое
+    cache = ntd_cache.OcrCache(folder, "вариант")
+    cache.put("a", b"x")
+    cache.close()
+    n, size = ntd_cache.cache_info(folder)
+    assert n == 1 and size > 0

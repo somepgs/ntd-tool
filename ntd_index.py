@@ -506,15 +506,15 @@ def _ocr_pdf(page, rect, opts: ExtractOptions, strip_rules: bool = False) -> byt
         pix = _without_rules(pix)
     cache = opts.ocr_cache
     key = cache.key(pix) if cache is not None else ""
-    if key:
+    if key and cache.read:
         text = cache.get(key)
         if text is not None:
             try:
                 data = with_image(text, pix)
                 cache.hits += 1
                 return data
-            except Exception:
-                pass                                # испорченная запись — распознать заново и переписать
+            except Exception:                   # испорченная запись (не открылась как PDF) — распознать заново
+                pass                                # и переписать её
     data = pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
     if key:
         cache.misses += 1
@@ -1144,7 +1144,8 @@ def main(argv=None) -> int:
     ap.add_argument("--no-ocr", action="store_true", help="не распознавать сканы и картинки")
     ap.add_argument("--no-tables", action="store_true", help="не искать таблицы (быстрее)")
     ap.add_argument("--ocr-all", action="store_true",
-                    help="распознать все страницы заново (вместе с --only — для одного документа)")
+                    help="распознать все страницы заново, не беря текст из кэша распознанного "
+                         "(вместе с --only — для одного документа)")
     ap.add_argument("--config", help="другой файл настроек вместо config.ini")
     args = ap.parse_args(argv)
 
@@ -1248,7 +1249,7 @@ def main(argv=None) -> int:
     print(ocr_note)
     cache_note = ""
     if ocr_on and todo:                       # кэш распознанного (спецификация 03, 03.6; ADR 0017)
-        opts.ocr_cache, cache_note = open_cache(st, opts.langs, opts.tessdata)
+        opts.ocr_cache, cache_note = open_cache(st, opts.langs, opts.tessdata, read=not args.ocr_all)
         print(cache_note)
     print("Таблицы: " + ("ищутся" if opts.tables else "не ищутся"))
     log = [f"Индексация {now_human()}", ocr_note] + ([cache_note] if cache_note else []) + [""]
