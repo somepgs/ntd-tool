@@ -206,25 +206,31 @@ def turned(tmp_path_factory):
     m.story_pdf(m.blocks_html(TURN_BLOCKS), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
     path = root / "скан лёжа.pdf"
     m.build_turned_scan_pdf(src, path, turn=90)
-    return path
+    return {"path": path, "src": src}
 
 
 @needs_ocr
 def test_turned_scan_page_is_recognized_with_a_turn(turned):
     """Страница «лёжа» без поворота даёт обрывки букв; программа распознаёт её с поворотом, помечает это,
     а места строк — на исходной странице (подсветка в окне)."""
-    res = ntd_index.extract_pdf(turned, _ocr_opts())
+    res = ntd_index.extract_pdf(turned["path"], _ocr_opts())
     text = "\n".join(c["text"] for c in res["chunks"])
     assert "Мойку колёс самосвалов" in text and "Площадки для стоянки горной техники" in text
     assert any(ntd_index.TURNED_NOTE in w and w.startswith("стр. 1:") for w in res["warnings"]), res["warnings"]
     assert res["page_stats"][0]["ocr"]
-    with pymupdf.open(turned) as d:
+    with pymupdf.open(turned["path"]) as d:
         W, H = d[0].rect.width, d[0].rect.height
     boxes = [b for c in res["chunks"] if c["spans"] for b in json.loads(c["spans"]).values()]
     assert boxes and all(-2 <= x0 < x1 <= W + 2 and -2 <= y0 < y1 <= H + 2 for x0, y0, x1, y1 in boxes)
-    x0, y0, x1, y1 = next(b for c in res["chunks"] if "Мойку колёс" in c["text"]
-                          for b in json.loads(c["spans"]).values())
-    assert (y1 - y0) > 2 * (x1 - x0)                     # строка идёт поперёк страницы: узкая и высокая
+    got = pymupdf.Rect(next(b for c in res["chunks"] if "Мойку колёс" in c["text"]
+                            for b in json.loads(c["spans"]).values()))
+    assert got.height > 2 * got.width                    # строка идёт поперёк страницы: узкая и высокая
+    with pymupdf.open(turned["src"]) as d:               # где эта строка на повёрнутой странице на самом деле
+        mat = pymupdf.Matrix(1, 1).prerotate(90)
+        origin = (d[0].rect * mat).tl
+        want = pymupdf.Rect(d[0].search_for("Мойку колёс самосвалов")[0]) * mat
+    want = pymupdf.Rect(want.x0 - origin.x, want.y0 - origin.y, want.x1 - origin.x, want.y1 - origin.y)
+    assert want in got + (-8, -8, 8, 8), (got, want)       # фрагмент (весь п. 5.2) накрывает эти слова
 
 
 def test_words_share_tells_words_from_scraps():
@@ -246,6 +252,21 @@ def test_scrambled_scan_layer_is_recognized_again(scans, tmp_path):
     res = ntd_index.extract_pdf(path, _ocr_opts())
     assert res["page_stats"][0]["ocr"] == "битый текстовый слой"
     assert "Мойку колёс самосвалов" in "\n".join(c["text"] for c in res["chunks"])
+
+
+@needs_ocr
+def test_scanner_layer_of_short_tokens_stays_when_own_ocr_is_not_better(tmp_path):
+    """Слой сканера из коротких обозначений (таблица чисел и единиц) похож на обрывки, но свой OCR даёт то же
+    самое — тогда остаётся слой сканера, а не своё распознавание."""
+    src = tmp_path / "единицы.pdf"
+    row = "мм кг МПа кН м2 л/с 12,5 мм 30 кг 0,6 МПа 15 кН 4 м2 2,5 л/с " * 2
+    m.story_pdf(m.blocks_html([("p", row)] * 8), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
+    path = tmp_path / "слой единиц.pdf"
+    m.build_scan_layer_pdf(src, path, dpi=200)
+    res = ntd_index.extract_pdf(path, _ocr_opts())
+    assert ntd_index.layer_is_scrambled("\n".join(c["text"] for c in res["chunks"]))
+    assert res["page_stats"][0]["ocr"] == "" and res["page_stats"][0]["layer"]
+    assert {c["kind"] for c in res["chunks"]} == {"layer"}
 
 
 def test_second_pass_reports_progress(scans):

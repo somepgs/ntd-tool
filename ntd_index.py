@@ -363,7 +363,8 @@ def mark_text_under_page_image(page, lines, imgs) -> None:
 
     Программы сканирования пишут распознанный текст под картинку страницы либо невидимым (режим вывода 3),
     либо обычным шрифтом, а картинку кладут поверх — текста не видно (проверка 0.5.0 на ПК: так 33 PDF из 118
-    в библиотеке). Без этого страница читалась по тексту, а картинка-скан распознавалась ещё раз «вставкой»:
+    в библиотеке). Полупрозрачная картинка во весь лист поверх видимого текста (редко) тоже сделает его «слоем»:
+    текст остаётся в поиске, меняется только пометка «сверить с оригиналом». Без этого страница читалась по тексту, а картинка-скан распознавалась ещё раз «вставкой»:
     в индексе дубли, индексация в разы дольше. Порядок рисования — из журнала страницы (get_bboxlog): строка
     закрыта, если её текст нарисован раньше последней картинки во весь лист и не нарисован заново поверх."""
     W, H = page.rect.width, page.rect.height
@@ -758,13 +759,15 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             if not layer:                       # невидимый текст без картинки страницы — обычный текст, как раньше
                 for l in lines:
                     l.kind = "text"
-            full = ""
+            full, scrambled = "", False
             if opts.ocr_all:
                 full = "OCR по запросу"
             elif chars < 25 and (img_area >= 0.3 * W * H or (not imgs and _has_vector_text(page))):
                 full = "скан"
-            elif opts.ocr_bad and (text_layer_is_bad(body_text) or (layer and layer_is_scrambled(body_text))):
+            elif opts.ocr_bad and text_layer_is_bad(body_text):
                 full = "битый текстовый слой"
+            elif opts.ocr_bad and layer and layer_is_scrambled(body_text):     # слой сканера из обрывков букв
+                full, scrambled = "битый текстовый слой", True
             elif layer and opts.scan_layer == "reocr" and opts.ocr:     # без OCR — по слою: страница прочитана
                 full = "скан с текстовым слоем: распознан заново (настройка scan_text_layer)"
             if full and not opts.ocr:
@@ -775,14 +778,19 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             ocr_tables, turned = [], None
             if full:
                 try:
-                    (lines, ocr_tables, note, turned), imgs = ocr_page(page, opts), []
-                    if note:
-                        warnings.append(f"стр. {pno}: {note}")
-                    if turned:
-                        turned_pages.append(pno)
-                        W, H = turned["W"], turned["H"]     # строки и таблицы — в координатах повёрнутой копии
-                    if len(re.findall(r"[^\W_]", _seen_text(lines, ocr_tables))) < OCR_MIN_CHARS:
-                        unread.setdefault(PAGE_NO_TEXT, []).append(pno)     # почти ничего: лист, рисунок, чертёж
+                    o_lines, o_tables, note, o_turned = ocr_page(page, opts)
+                    if scrambled and (words_share(_seen_text(o_lines, o_tables))[0]
+                                      < words_share(body_text)[0] + OCR_TURN_GAIN):
+                        full = ""       # свой OCR не лучше слоя сканера (таблица из чисел и сокращений) — слой остаётся
+                    else:
+                        (lines, ocr_tables, turned), imgs = (o_lines, o_tables, o_turned), []
+                        if note:
+                            warnings.append(f"стр. {pno}: {note}")
+                        if turned:
+                            turned_pages.append(pno)
+                            W, H = turned["W"], turned["H"]     # строки и таблицы — в координатах повёрнутой копии
+                        if len(re.findall(r"[^\W_]", _seen_text(lines, ocr_tables))) < OCR_MIN_CHARS:
+                            unread.setdefault(PAGE_NO_TEXT, []).append(pno)  # почти ничего: лист, рисунок, чертёж
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
                     unread.setdefault(PAGE_OCR_ERROR, []).append(pno)
