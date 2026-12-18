@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Сканы и распознавание (спецификация 03): когда страницу распознавать заново, а когда брать её текст."""
+import json
 from pathlib import Path
 
 import pymupdf
@@ -154,6 +155,137 @@ def test_invisible_text_without_page_image_stays_ordinary_text(tmp_path):
     res = ntd_index.extract_pdf(path, ntd_index.ExtractOptions())
     assert {c["kind"] for c in res["chunks"]} == {"text"}
     assert not res["page_stats"][0]["layer"]
+
+
+@needs_ocr
+def test_text_under_page_image_is_a_scan_layer(scans, tmp_path):
+    """Текст обычным шрифтом, закрытый картинкой страницы (ABBYY и др.), — тоже текстовый слой скана: картинка
+    не распознаётся ещё раз «вставкой», дублей нет (проверка 0.5.0 на ПК: так 33 PDF из 118). Строка,
+    нарисованная поверх картинки (отметка сайта), остаётся обычным текстом."""
+    path = tmp_path / "слой под картинкой.pdf"
+    m.build_scan_layer_pdf(scans["root"] / "исходник.pdf", path, under_image=True, stamp="Отметка: документ действует")
+    with pymupdf.open(path) as d:                       # проверка самого файла: текст виден, но закрыт картинкой
+        kinds = [k for k, _ in d[0].get_bboxlog()]
+        assert "fill-text" in kinds and kinds.index("fill-text") < kinds.index("fill-image")
+    res = ntd_index.extract_pdf(path, _ocr_opts())
+    text = "\n".join(c["text"] for c in res["chunks"])
+    assert res["images"] == [] and "[ВСТАВКА" not in text and "[КАРТИНКА" not in text
+    assert text.count("Мойку колёс самосвалов") == 1
+    by_kind = {c["kind"] for c in res["chunks"] if "самосвалов" in c["text"]}
+    assert by_kind == {"layer"}
+    assert {c["kind"] for c in res["chunks"] if "Отметка" in c["text"]} == {"text"}
+    assert res["page_stats"][0]["layer"] and not res["page_stats"][0]["ocr"]
+
+
+def test_text_over_a_background_picture_stays_text(tmp_path):
+    """Картинка во весь лист нарисована раньше текста (фон, бланк) — текст виден: это обычный текст, не слой."""
+    path = tmp_path / "фон.pdf"
+    d = pymupdf.open()
+    page = d.new_page(width=m.A4.width, height=m.A4.height)
+    pix = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 300, 420), False)
+    pix.clear_with(240)
+    page.insert_image(page.rect, stream=pix.tobytes("png"))
+    tw = pymupdf.TextWriter(page.rect)
+    for i in range(3):
+        tw.append((70, 120 + 20 * i), SENTENCE[:80], font=pymupdf.Font("tiro"), fontsize=11)
+    tw.write_text(page)
+    d.save(path)
+    res = ntd_index.extract_pdf(path, ntd_index.ExtractOptions())
+    assert {c["kind"] for c in res["chunks"] if "Акт приёмки" in c["text"]} == {"text"}
+    assert not res["page_stats"][0]["layer"]
+
+
+TURN_BLOCKS = LAYER_BLOCKS + [("p", f"5.{i} " + SENTENCE * 2) for i in range(3, 9)]
+
+
+@pytest.fixture(scope="module")
+def turned(tmp_path_factory):
+    """Скан страницы, напечатанной вдоль листа: картинка повёрнута на 90°."""
+    root = tmp_path_factory.mktemp("turned")
+    src = root / "исходник.pdf"
+    m.story_pdf(m.blocks_html(TURN_BLOCKS), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
+    path = root / "скан лёжа.pdf"
+    m.build_turned_scan_pdf(src, path, turn=90)
+    return {"path": path, "src": src}
+
+
+@needs_ocr
+def test_turned_scan_page_is_recognized_with_a_turn(turned):
+    """Страница «лёжа» без поворота даёт обрывки букв; программа распознаёт её с поворотом, помечает это,
+    а места строк — на исходной странице (подсветка в окне)."""
+    res = ntd_index.extract_pdf(turned["path"], _ocr_opts())
+    text = "\n".join(c["text"] for c in res["chunks"])
+    assert "Мойку колёс самосвалов" in text and "Площадки для стоянки горной техники" in text
+    assert any(ntd_index.TURNED_NOTE in w and w.startswith("стр. 1:") for w in res["warnings"]), res["warnings"]
+    assert res["page_stats"][0]["ocr"]
+    with pymupdf.open(turned["path"]) as d:
+        W, H = d[0].rect.width, d[0].rect.height
+    boxes = [b for c in res["chunks"] if c["spans"] for b in json.loads(c["spans"]).values()]
+    assert boxes and all(-2 <= x0 < x1 <= W + 2 and -2 <= y0 < y1 <= H + 2 for x0, y0, x1, y1 in boxes)
+    got = pymupdf.Rect(next(b for c in res["chunks"] if "Мойку колёс" in c["text"]
+                            for b in json.loads(c["spans"]).values()))
+    assert got.height > 2 * got.width                    # строка идёт поперёк страницы: узкая и высокая
+    with pymupdf.open(turned["src"]) as d:               # где эта строка на повёрнутой странице на самом деле
+        mat = pymupdf.Matrix(1, 1).prerotate(90)
+        origin = (d[0].rect * mat).tl
+        want = pymupdf.Rect(d[0].search_for("Мойку колёс самосвалов")[0]) * mat
+    want = pymupdf.Rect(want.x0 - origin.x, want.y0 - origin.y, want.x1 - origin.x, want.y1 - origin.y)
+    assert want in got + (-8, -8, 8, 8), (got, want)       # фрагмент (весь п. 5.2) накрывает эти слова
+
+
+def test_words_share_tells_words_from_scraps():
+    assert ntd_index.words_share(SENTENCE * 3)[0] > 0.8
+    scraps = "шS X а» * о с; х к Q. Ю С О >>О х I - со о нX > чо ас шн -8 - 0) X X н -8- 0)X кXXсо со оа " * 3
+    assert ntd_index.words_share(scraps)[0] < ntd_index.OCR_TURN_BAD
+    assert ntd_index.layer_is_scrambled(scraps * 2) and not ntd_index.layer_is_scrambled(SENTENCE * 3)
+
+
+@needs_ocr
+def test_scrambled_scan_layer_is_recognized_again(scans, tmp_path):
+    """Слой программы сканирования из обрывков букв (она прочитала страницу боком) — «битый»: страница
+    распознаётся своим OCR."""
+    garbage = tmp_path / "обрывки.pdf"
+    scraps = "шS X а» * о с; х к Q. Ю С О >>О х I - со о нX > чо ас шн -8 - 0) X кXXсо"
+    m.story_pdf(m.blocks_html([("p", scraps)] * 6), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(garbage)
+    path = tmp_path / "слой обрывками.pdf"
+    m.build_scan_layer_pdf(scans["root"] / "исходник.pdf", path, layer_src=garbage)
+    res = ntd_index.extract_pdf(path, _ocr_opts())
+    assert res["page_stats"][0]["ocr"] == "битый текстовый слой"
+    assert "Мойку колёс самосвалов" in "\n".join(c["text"] for c in res["chunks"])
+
+
+@needs_ocr
+def test_scanner_layer_of_short_tokens_stays_when_own_ocr_is_not_better(tmp_path):
+    """Слой сканера из коротких обозначений (таблица чисел и единиц) похож на обрывки, но свой OCR даёт то же
+    самое — тогда остаётся слой сканера, а не своё распознавание."""
+    src = tmp_path / "единицы.pdf"
+    row = "мм кг МПа кН м2 л/с 12,5 мм 30 кг 0,6 МПа 15 кН 4 м2 2,5 л/с " * 2
+    m.story_pdf(m.blocks_html([("p", row)] * 8), header="ТЕСТ 9.99-997-2026 (тестовый скан)").save(src)
+    path = tmp_path / "слой единиц.pdf"
+    m.build_scan_layer_pdf(src, path, dpi=200)
+    res = ntd_index.extract_pdf(path, _ocr_opts())
+    assert ntd_index.layer_is_scrambled("\n".join(c["text"] for c in res["chunks"]))
+    assert res["page_stats"][0]["ocr"] == "" and res["page_stats"][0]["layer"]
+    assert {c["kind"] for c in res["chunks"]} == {"layer"}
+
+
+def test_second_pass_reports_progress(scans):
+    """После «страница N/N» второй проход (картинки, таблицы) тоже сообщает ход — иначе похоже на зависание."""
+    calls = []
+    ntd_index.extract_pdf(scans["layer"], ntd_index.ExtractOptions(), lambda pno, n, stage="страница": calls.append(stage))
+    assert calls == ["страница", ntd_index.PASS2_STAGE]
+
+
+def test_quiet_native_stderr_hides_only_what_is_written_inside(tmp_path):
+    """Служебные строки Tesseract в поток ошибок на время распознавания не попадают; после — поток как был."""
+    import subprocess
+    import sys
+    code = ("import os, sys; sys.path.insert(0, sys.argv[1]); import ntd_index\n"
+            "with ntd_index.quiet_native_stderr():\n    os.write(2, b'Line cannot be recognized!!\\n')\n"
+            "os.write(2, b'after\\n')\n")
+    p = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, timeout=120)
+    assert p.returncode == 0, p.stderr
+    assert b"after" in p.stderr and b"Line cannot" not in p.stderr
 
 
 def test_heading_of_scan_text_layer_is_a_clause_without_bold():

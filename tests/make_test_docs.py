@@ -210,10 +210,13 @@ def build_partly_scanned_pdf(src: Path, path: Path, dpi: int = 200) -> None:
     out.save(path)
 
 
-def build_scan_layer_pdf(src: Path, path: Path, dpi: int = 150, layer_src: Path | None = None) -> None:
+def build_scan_layer_pdf(src: Path, path: Path, dpi: int = 150, layer_src: Path | None = None,
+                         under_image: bool = False, stamp: str = "") -> None:
     """Скан с текстовым слоем, как у программ сканирования (NAPS2 и др.): картинка страницы во весь лист,
     под ней тот же текст невидимым (режим вывода 3) — по местам строк исходного PDF. layer_src — взять слой
-    из другого PDF (слой не совпадает с картинкой, как у плохо распознанного скана)."""
+    из другого PDF (слой не совпадает с картинкой, как у плохо распознанного скана). under_image — как у ABBYY
+    и др.: текст обычным шрифтом, а картинка страницы нарисована поверх и закрывает его. stamp — строка, видимая
+    поверх картинки (отметка сайта «Действующий» и т. п.), — нарисована после картинки."""
     s = pymupdf.open(src)
     ls = pymupdf.open(layer_src) if layer_src else s
     out = pymupdf.open()
@@ -221,14 +224,32 @@ def build_scan_layer_pdf(src: Path, path: Path, dpi: int = 150, layer_src: Path 
     for page, lpage in zip(s, ls):
         pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
         p = out.new_page(width=page.rect.width, height=page.rect.height)
-        p.insert_image(p.rect, stream=pix.tobytes("jpg", jpg_quality=75))
+        if not under_image:
+            p.insert_image(p.rect, stream=pix.tobytes("jpg", jpg_quality=75))
         tw = pymupdf.TextWriter(p.rect)
         for b in lpage.get_text("dict")["blocks"]:
             for ln in b.get("lines", []):
                 for sp in ln["spans"]:
                     if sp["text"].strip():
                         tw.append(sp["origin"], sp["text"], font=font, fontsize=sp["size"])
-        tw.write_text(p, render_mode=3)
+        tw.write_text(p, render_mode=0 if under_image else 3)
+        if under_image:
+            p.insert_image(p.rect, stream=pix.tobytes("jpg", jpg_quality=75))
+        if stamp:
+            tw = pymupdf.TextWriter(p.rect)
+            tw.append((70, p.rect.height * 0.6), stamp, font=font, fontsize=11)
+            tw.write_text(p)
+    out.save(path)
+
+
+def build_turned_scan_pdf(src: Path, path: Path, dpi: int = 200, turn: int = 90) -> None:
+    """Скан страницы, напечатанной вдоль листа (таблица «лёжа»): картинка страницы повёрнута на turn°."""
+    s = pymupdf.open(src)
+    out = pymupdf.open()
+    for page in s:
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(dpi / 72, dpi / 72).prerotate(turn), colorspace=pymupdf.csGRAY)
+        p = out.new_page(width=pix.width * 72 / dpi, height=pix.height * 72 / dpi)
+        p.insert_image(p.rect, stream=pix.tobytes("jpg", jpg_quality=80))
     out.save(path)
 
 
