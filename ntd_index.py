@@ -120,6 +120,8 @@ NO_LANGS_WHY = "скан не распознан: нет файлов языко
 OCR_MIN_CHARS = 10          # меньше букв и цифр распознано на странице-скане — «текст не распознан» (03.5)
 PAGE_NO_TEXT = "текст не распознан (возможно, пустой лист, рисунок или чертёж) — смотреть оригинал"
 PAGE_OCR_ERROR = "ошибка распознавания — смотреть оригинал; повторить: «Пересоздать индекс»"
+TURNED_NOTE = "страница напечатана вдоль листа — распознана с поворотом (авто, сверить с оригиналом)"
+PASS2_STAGE = "картинки и таблицы, страница"     # второй проход по страницам — для строки хода индексации
 
 
 class Line:
@@ -356,6 +358,36 @@ def page_images(page):
     return out
 
 
+def mark_text_under_page_image(page, lines, imgs) -> None:
+    """Текст, закрытый картинкой во весь лист, — тоже текстовый слой скана (спецификация 03, 03.2).
+
+    Программы сканирования пишут распознанный текст под картинку страницы либо невидимым (режим вывода 3),
+    либо обычным шрифтом, а картинку кладут поверх — текста не видно (проверка 0.5.0 на ПК: так 33 PDF из 118
+    в библиотеке). Без этого страница читалась по тексту, а картинка-скан распознавалась ещё раз «вставкой»:
+    в индексе дубли, индексация в разы дольше. Порядок рисования — из журнала страницы (get_bboxlog): строка
+    закрыта, если её текст нарисован раньше последней картинки во весь лист и не нарисован заново поверх."""
+    W, H = page.rect.width, page.rect.height
+    if not lines or not any(r.width * r.height >= 0.9 * W * H for r in imgs):
+        return
+    try:
+        log = page.get_bboxlog()
+    except Exception:
+        return
+    area = abs(page.rect)
+    last = max((i for i, (k, r) in enumerate(log)
+                if k == "fill-image" and abs(pymupdf.Rect(r) & page.rect) >= 0.9 * area), default=-1)
+    if last < 0:
+        return
+    under = [pymupdf.Rect(r) + (-1, -1, 1, 1) for k, r in log[:last] if "text" in k]
+    over = [pymupdf.Rect(r) + (-1, -1, 1, 1) for k, r in log[last + 1:] if "text" in k]
+    for ln in lines:
+        if ln.kind != "text":
+            continue
+        c = pymupdf.Point((ln.bbox[0] + ln.bbox[2]) / 2, (ln.bbox[1] + ln.bbox[3]) / 2)
+        if any(c in r for r in under) and not any(c in r for r in over):
+            ln.kind = "layer"
+
+
 def _inside(bbox, rect, tol=2.0) -> bool:
     xc, yc = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
     return rect[0] - tol <= xc <= rect[2] + tol and rect[1] - tol <= yc <= rect[3] + tol
@@ -498,10 +530,42 @@ def _without_rules(pix):
     return pymupdf.Pixmap(pymupdf.csRGB, out)
 
 
-def _ocr_pdf(page, rect, opts: ExtractOptions, strip_rules: bool = False) -> bytes:
-    """Распознанная копия участка страницы (PDF с текстом OCR). strip_rules — убрать линейки перед OCR.
+@contextlib.contextmanager
+def quiet_native_stderr():
+    """Tesseract пишет в консоль служебные строки по-английски («Line cannot be recognized!!», «Image too small
+    to scale!!») — это не ошибки, а человеку непонятно, что с ними делать (проверка 0.5.0 на ПК). На время
+    распознавания поток ошибок (2) уходит в никуда; не получилось (нет консоли) — всё как было."""
+    saved = None
+    try:
+        if sys.stderr is not None:
+            sys.stderr.flush()
+        saved = os.dup(2)
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, 2)
+        finally:
+            os.close(null)
+    except (OSError, ValueError):
+        if saved is not None:
+            os.close(saved)
+        saved = None
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.dup2(saved, 2)
+            os.close(saved)
+
+
+def _ocr_pdf(page, rect, opts: ExtractOptions, strip_rules: bool = False, turn: int = 0) -> bytes:
+    """Распознанная копия участка страницы (PDF с текстом OCR). strip_rules — убрать линейки перед OCR;
+    turn — повернуть картинку на 90/270° перед OCR (страница, напечатанная вдоль листа).
     С кэшем (03.6, ADR 0017): текст той же картинки берётся из кэша, картинка подкладывается под него заново."""
-    pix = page.get_pixmap(clip=rect, dpi=opts.dpi)
+    if turn:
+        pix = page.get_pixmap(matrix=_turn_matrix(opts.dpi, turn), clip=rect)
+        pix.set_dpi(opts.dpi, opts.dpi)
+    else:
+        pix = page.get_pixmap(clip=rect, dpi=opts.dpi)
     if strip_rules:
         pix = _without_rules(pix)
     cache = opts.ocr_cache
@@ -515,7 +579,8 @@ def _ocr_pdf(page, rect, opts: ExtractOptions, strip_rules: bool = False) -> byt
                 return data
             except Exception:                   # испорченная запись (не открылась как PDF) — распознать заново
                 pass                                # и переписать её
-    data = pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
+    with quiet_native_stderr():
+        data = pix.pdfocr_tobytes(language=opts.langs, tessdata=opts.tessdata)
     if key:
         cache.misses += 1
         try:
@@ -525,9 +590,18 @@ def _ocr_pdf(page, rect, opts: ExtractOptions, strip_rules: bool = False) -> byt
     return data
 
 
-def _ocr_lines(op, rect) -> list:
-    sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
+def _turn_matrix(dpi: int, turn: int):
+    return pymupdf.Matrix(dpi / 72, dpi / 72).prerotate(turn)
+
+
+def _ocr_lines(op, rect, to_page=None) -> list:
+    """Строки распознанной копии в координатах исходной страницы. to_page — матрица для повёрнутой страницы."""
     lines = []
+    if to_page is not None:
+        for ln in page_lines(op, _text_flags()):
+            lines.append(Line(ln.text, tuple(pymupdf.Rect(ln.bbox) * to_page), kind="ocr"))
+        return lines
+    sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
     for ln in page_lines(op, _text_flags()):
         x0, y0, x1, y1 = ln.bbox
         lines.append(Line(ln.text, (rect.x0 + x0 * sx, rect.y0 + y0 * sy,
@@ -541,26 +615,87 @@ def ocr_region(page, rect, opts: ExtractOptions) -> list:
         return _ocr_lines(od[0], rect)
 
 
-def ocr_page(page, opts: ExtractOptions) -> tuple:
-    """OCR страницы целиком (рамки таблиц убираются перед OCR, если opts.strip_rules): (строки, таблицы, пометка)
-    в координатах исходной страницы. Таблицы ищутся на распознанной странице так же, как на текстовой
-    (спецификация 03, 03.3); сбой поиска таблиц не отменяет распознанный текст — пометка говорит о нём, строки
-    таблиц остаются в тексте."""
+# Страница, напечатанная вдоль листа (таблица «лёжа»): распознанное — набор обрывков букв. Тогда страница
+# распознаётся ещё раз с поворотом и берётся тот вариант, где больше похожего на слова (проверка 0.5.0 на ПК).
+OCR_TURN_MIN_LETTERS = 100   # меньше букв — не проверяем (пустой лист, чертёж, числа)
+OCR_TURN_BAD = 0.3           # доля букв в «словах» ниже — пробуем повернуть
+OCR_TURN_GOOD = 0.85         # после поворота на 90° доля выше — 270° не пробуем
+OCR_TURN_GAIN = 0.3          # поворот берётся, только если он лучше на столько
+_VOWELS = set("аеёиоуыэюяaeiouyәіөүұ")
+
+
+def words_share(text: str) -> tuple:
+    """(доля букв в «словах», всего букв): слово — от 4 букв, с гласной и согласной, в обычном написании
+    (строчными, ПРОПИСНЫМИ или с прописной). У страницы, распознанной боком, — одиночные буквы и обрывки."""
+    toks = re.findall(r"[^\W\d_]+", text)
+    letters = sum(len(t) for t in toks)
+    good = sum(len(t) for t in toks if len(t) >= 4 and (t.islower() or t.isupper() or t.istitle())
+               and any(c in _VOWELS for c in t.lower()) and any(c not in _VOWELS for c in t.lower()))
+    return (good / letters if letters else 0.0), letters
+
+
+LAYER_BAD_SHARE = 0.5        # слой программы сканирования с долей «слов» ниже — обрывки (страница «лёжа»)
+
+
+def layer_is_scrambled(text: str) -> bool:
+    """Текстовый слой скана из обрывков букв: программа сканирования прочитала страницу «лёжа» боком
+    (проверка 0.5.0 на ПК, ГОСТ 1510-2022). Такую страницу лучше распознать своим OCR — с поворотом."""
+    share, letters = words_share(text)
+    return letters >= OCR_TURN_MIN_LETTERS and share < LAYER_BAD_SHARE
+
+
+def _ocr_page_once(page, opts: ExtractOptions, turn: int = 0) -> tuple:
+    """(строки, таблицы, пометка, сведения о повороте) — одно распознавание страницы. У повёрнутой страницы
+    строки и таблицы — в координатах повёрнутой копии (там строки горизонтальны и идут по порядку чтения),
+    turned — {"turn": угол, "W": ширина, "H": высота копии, "to_page": матрица в координаты страницы}."""
     rect = page.rect
-    tables, note = [], ""
-    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts, strip_rules=opts.strip_rules)) as od:
+    tables, note, turned = [], "", None
+    with pymupdf.open("pdf", _ocr_pdf(page, rect, opts, strip_rules=opts.strip_rules, turn=turn)) as od:
         op = od[0]
-        lines = _ocr_lines(op, rect)
+        if turn:
+            m = _turn_matrix(opts.dpi, turn)
+            box = (rect * m).irect
+            to_page = pymupdf.Matrix(opts.dpi / 72, opts.dpi / 72) * pymupdf.Matrix(1, 0, 0, 1, box.x0, box.y0) * ~m
+            turned = {"turn": turn, "W": op.rect.width, "H": op.rect.height, "to_page": to_page}
+            lines = _ocr_lines(op, op.rect)
+        else:
+            lines = _ocr_lines(op, rect)
         if opts.tables:
             try:
                 tables = extract_tables(op) or tables_from_layout(op)
-                sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
-                for t in tables:
-                    b = t["bbox"]
-                    t["bbox"] = (rect.x0 + b[0] * sx, rect.y0 + b[1] * sy, rect.x0 + b[2] * sx, rect.y0 + b[3] * sy)
+                if not turn:
+                    sx, sy = rect.width / op.rect.width, rect.height / op.rect.height
+                    for t in tables:
+                        b = t["bbox"]
+                        t["bbox"] = (rect.x0 + b[0] * sx, rect.y0 + b[1] * sy, rect.x0 + b[2] * sx, rect.y0 + b[3] * sy)
             except Exception as e:
                 tables, note = [], f"таблицы не найдены (ошибка разбора распознанной страницы: {e}) — строки таблиц остались в тексте"
-    return lines, tables, note
+    return lines, tables, note, turned
+
+
+def _seen_text(lines, tables) -> str:
+    return "\n".join([l.text for l in lines] + [" ".join(c for r in t["rows"] for c in r) for t in tables])
+
+
+def ocr_page(page, opts: ExtractOptions) -> tuple:
+    """OCR страницы целиком (рамки таблиц убираются перед OCR, если opts.strip_rules): (строки, таблицы, пометка,
+    поворот). Таблицы ищутся на распознанной странице так же, как на текстовой (спецификация 03, 03.3); сбой
+    поиска таблиц не отменяет распознанный текст — пометка говорит о нём, строки таблиц остаются в тексте.
+    Страница, распознанная боком (обрывки букв), распознаётся ещё раз с поворотом на 90° и 270°; поворот —
+    None или сведения о нём (см. _ocr_page_once)."""
+    best = _ocr_page_once(page, opts)
+    share, letters = words_share(_seen_text(best[0], best[1]))
+    if letters < OCR_TURN_MIN_LETTERS or share >= OCR_TURN_BAD:
+        return best
+    best_share = share
+    for turn in (90, 270):
+        res = _ocr_page_once(page, opts, turn)
+        s, _ = words_share(_seen_text(res[0], res[1]))
+        if s >= share + OCR_TURN_GAIN and s > best_share:
+            best, best_share = res, s
+        if best_share >= OCR_TURN_GOOD:
+            break
+    return best
 
 
 def _has_vector_text(page) -> bool:
@@ -601,7 +736,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             raise NtdError("PDF защищён паролем на открытие — пропущен")
         n = len(doc)
         # Проход 1: текст каждой страницы; страницы-сканы и «битый» текст — OCR целиком
-        pages, no_ocr_scans = [], []
+        pages, no_ocr_scans, turned_pages = [], [], []
         unread = {}                         # причина → страницы-сканы без распознанного текста (03.5)
         for pno, page in enumerate(doc, 1):
             if progress:
@@ -609,10 +744,13 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             W, H = page.rect.width, page.rect.height
             lines = page_lines(page, flags)
             imgs = page_images(page)
+            if not opts.page_is_scan:
+                mark_text_under_page_image(page, lines, imgs)
             body_text = "\n".join(l.text for l in lines if not _in_margin(l, H))
             chars = len(re.sub(r"\s", "", body_text))
             img_area = sum(r.width * r.height for r in imgs)
             # скан с текстовым слоем (спецификация 03, 03.2): картинка во всю страницу, под ней невидимый текст
+            # или текст, закрытый этой картинкой
             layer_chars = sum(len(re.sub(r"\s", "", l.text)) for l in lines
                               if l.kind == "layer" and not _in_margin(l, H))
             layer = (not opts.page_is_scan and layer_chars >= 25
@@ -625,7 +763,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 full = "OCR по запросу"
             elif chars < 25 and (img_area >= 0.3 * W * H or (not imgs and _has_vector_text(page))):
                 full = "скан"
-            elif opts.ocr_bad and text_layer_is_bad(body_text):
+            elif opts.ocr_bad and (text_layer_is_bad(body_text) or (layer and layer_is_scrambled(body_text))):
                 full = "битый текстовый слой"
             elif layer and opts.scan_layer == "reocr" and opts.ocr:     # без OCR — по слою: страница прочитана
                 full = "скан с текстовым слоем: распознан заново (настройка scan_text_layer)"
@@ -634,16 +772,17 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 if full == "скан":                      # страница без текста; «битый» слой — его текст остаётся
                     unread.setdefault(opts.no_ocr_why, []).append(pno)
                 full = ""
-            ocr_tables = []
+            ocr_tables, turned = [], None
             if full:
                 try:
-                    (lines, ocr_tables, note), imgs = ocr_page(page, opts), []
+                    (lines, ocr_tables, note, turned), imgs = ocr_page(page, opts), []
                     if note:
                         warnings.append(f"стр. {pno}: {note}")
-                    seen = "\n".join([l.text for l in lines] + [" ".join(c for r in t["rows"] for c in r)
-                                                                for t in ocr_tables])
-                    if len(re.findall(r"[^\W_]", seen)) < OCR_MIN_CHARS:      # почти ничего: лист, рисунок, чертёж
-                        unread.setdefault(PAGE_NO_TEXT, []).append(pno)
+                    if turned:
+                        turned_pages.append(pno)
+                        W, H = turned["W"], turned["H"]     # строки и таблицы — в координатах повёрнутой копии
+                    if len(re.findall(r"[^\W_]", _seen_text(lines, ocr_tables))) < OCR_MIN_CHARS:
+                        unread.setdefault(PAGE_NO_TEXT, []).append(pno)     # почти ничего: лист, рисунок, чертёж
                 except Exception as e:
                     warnings.append(f"стр. {pno}: ошибка OCR страницы: {e}")
                     unread.setdefault(PAGE_OCR_ERROR, []).append(pno)
@@ -652,9 +791,10 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                 # PDF-копия DjVu и скан с текстовым слоем: картинка во всю страницу под слоем — сама страница,
                 # а не вставка, распознавать её ещё раз не нужно
                 imgs = [r for r in imgs if r.width * r.height < 0.9 * W * H]
-            pages.append({"lines": lines, "imgs": imgs, "ocr": full, "layer": layer, "tables": ocr_tables})
+            pages.append({"lines": lines, "imgs": imgs, "ocr": full, "layer": layer, "tables": ocr_tables,
+                          "W": W, "H": H, "turned": turned})
         # Колонтитулы ищем по всем страницам, включая распознанные
-        hf = find_running_lines([p["lines"] for p in pages], [p.rect.height for p in doc])
+        hf = find_running_lines([p["lines"] for p in pages], [p["H"] for p in pages])
         # для определения обозначения: колонтитулы и верх первой страницы
         header_text = "\n".join(ln.text for p in pages[:6] for ln in p["lines"]
                                 if hf_key(ln.text) in hf)[:3000]
@@ -663,8 +803,11 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
         b = ChunkBuilder()
         # Проход 2: пункты, таблицы, картинки
         for pno, page in enumerate(doc, 1):
-            W, H = page.rect.width, page.rect.height
+            if progress:
+                progress(pno, n, PASS2_STAGE)
             P = pages[pno - 1]
+            W, H = P["W"], P["H"]
+            at = _to_page(P["turned"])          # повёрнутая страница: места — в координаты исходной страницы
             body = [ln for ln in P["lines"] if not (_in_margin(ln, H) and (
                 hf_key(ln.text) in hf or PAGE_NUM_RE.match(ln.text.strip())))]
             imgs = P["imgs"]
@@ -692,7 +835,7 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
             for _, _, typ, obj in events:
                 if typ == 0:
                     text = obj.text.strip()
-                    b.add_line(text, pno, obj.bbox, obj.kind, clause=detect_clause(text, obj.bold, obj.kind))
+                    b.add_line(text, pno, at(obj.bbox), obj.kind, clause=detect_clause(text, obj.bold, obj.kind))
                 elif typ == 1:
                     st["images"] += 1
                     status, txt = "not_ocr", ""
@@ -705,13 +848,13 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                             status = "no_text"
                     if status == "ocr":
                         b.add_marker(f"[ВСТАВКА-КАРТИНКА С ТЕКСТОМ (стр. {pno}): текст распознан OCR "
-                                     f"и вынесен в отдельный фрагмент — сверять с оригиналом]", pno, obj, page_kind)
-                        b.add_separate("ocr", b.current_clause(), txt, pno, obj)
+                                     f"и вынесен в отдельный фрагмент — сверять с оригиналом]", pno, at(obj), page_kind)
+                        b.add_separate("ocr", b.current_clause(), txt, pno, at(obj))
                     else:
                         st["images_no_text"] += 1
                         why = "OCR выключен" if status == "not_ocr" else "текст не распознан"
                         b.add_marker(f"[КАРТИНКА (стр. {pno}): формула, рисунок или схема — {why}; "
-                                     f"смотреть оригинал]", pno, obj, page_kind)
+                                     f"смотреть оригинал]", pno, at(obj), page_kind)
                     images_out.append((pno, obj.x0, obj.y0, obj.x1, obj.y1, status))
                 else:
                     st["tables"] += 1
@@ -720,8 +863,8 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                     head = f"{label or 'Таблица'} (стр. {pno})"
                     text = head + "\n" + "\n".join(" | ".join(r) for r in obj["rows"])
                     b.add_marker(f"[{label or 'ТАБЛИЦА'} (стр. {pno}) — вынесена в отдельный фрагмент "
-                                 f"и в Excel]", pno, obj["bbox"], page_kind)
-                    b.add_separate("table", clause, text, pno, obj["bbox"], note=table_note)
+                                 f"и в Excel]", pno, at(obj["bbox"]), page_kind)
+                    b.add_separate("table", clause, text, pno, at(obj["bbox"]), note=table_note)
                     tables_out.append({"page": pno, "label": label, "rows": obj["raw"]})
             page_stats.append(st)
         if no_ocr_scans:
@@ -729,9 +872,19 @@ def extract_pdf(path: Path, opts: ExtractOptions, progress=None) -> dict:
                             + _ranges(no_ocr_scans))
         if PAGE_NO_TEXT in unread:
             warnings.append(f"стр. {_ranges(unread[PAGE_NO_TEXT])}: {PAGE_NO_TEXT}")
+        if turned_pages:
+            warnings.append(f"стр. {_ranges(turned_pages)}: {TURNED_NOTE}")
     return {"pages": n, "chunks": b.result(), "page_stats": page_stats, "images": images_out,
             "tables": tables_out, "warnings": warnings, "first_text": first_text,
             "unread_pages": unread_pages_text(unread, n)}
+
+
+def _to_page(turned):
+    """Места на повёрнутой копии → места на исходной странице (для подсветки и картинки участка)."""
+    if not turned:
+        return lambda bbox: bbox
+    m = turned["to_page"]
+    return lambda bbox: tuple(pymupdf.Rect(bbox) * m)
 
 
 def unread_pages_text(unread: dict, n: int) -> str:
@@ -1261,9 +1414,10 @@ def main(argv=None) -> int:
         label = f"[{i}/{len(todo)}] {path.relative_to(root)}"
         print(label, flush=True)
 
-        def progress(pno, n):
+        def progress(pno, n, stage="страница"):
+            # второй проход (картинки, таблицы) идёт без нового «страница N/N» — иначе похоже на зависание
             if n >= 30 and (pno % 10 == 0 or pno == n):
-                print(f"\r    страница {pno}/{n}", end="", flush=True)
+                print(f"\r    {stage} {pno}/{n}    ", end="", flush=True)
         try:
             mark_started(con, path, size, mtime)
             res = extract_document(path, opts, progress)
